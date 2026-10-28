@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -146,7 +148,157 @@ func TestSessionMismatchIsRejected(t *testing.T) {
 	}
 }
 
+func TestRegisteredEndpointHeartbeat(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+
+	sendKeyMessage(t, connection, protocol.TypeRegister, 1, "heartbeat-key")
+	_ = readTestMessage(t, connection)
+	writeTestMessage(t, connection, protocol.Message{
+		Type:      protocol.TypePing,
+		RequestID: 2,
+	})
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypePong || result.RequestID != 2 {
+		t.Fatalf("heartbeat response = (%d, %d), want (TypePong, 2)", result.Type, result.RequestID)
+	}
+}
+
+func TestPairTimeoutIsReported(t *testing.T) {
+	address, stopServer := startTestServerWithTimeouts(t, 150*time.Millisecond, 2*time.Second)
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+
+	sendKeyMessage(t, connection, protocol.TypeRegister, 1, "timeout-key")
+	_ = readTestMessage(t, connection)
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypeError {
+		t.Fatalf("timeout response type = %d, want TypeError", result.Type)
+	}
+	if response := decodeErrorResponse(t, result); response.Code != "PAIR_TIMEOUT" {
+		t.Fatalf("timeout response code = %q, want PAIR_TIMEOUT", response.Code)
+	}
+}
+
+func TestIdleTimeoutIsReported(t *testing.T) {
+	address, stopServer := startTestServerWithTimeouts(t, 2*time.Second, 150*time.Millisecond)
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypeError {
+		t.Fatalf("timeout response type = %d, want TypeError", result.Type)
+	}
+	if response := decodeErrorResponse(t, result); response.Code != "IDLE_TIMEOUT" {
+		t.Fatalf("timeout response code = %q, want IDLE_TIMEOUT", response.Code)
+	}
+}
+
+func TestMaximumPayloadIsForwarded(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "large-payload-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	payload := bytes.Repeat([]byte{0xA5}, testMaximumPayload)
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 3,
+		SessionID: sessionID,
+		Payload:   payload,
+	})
+	result := readTestMessage(t, serverConnection)
+	if !bytes.Equal(result.Payload, payload) {
+		t.Fatalf("forwarded payload length = %d, want %d identical bytes", len(result.Payload), len(payload))
+	}
+}
+
+func TestConcurrentSessionsAreIsolated(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverA, clientA, sessionA := pairTestEndpoints(t, address, "isolation-key-a")
+	defer serverA.Close()
+	defer clientA.Close()
+	serverB, clientB, _ := pairTestEndpoints(t, address, "isolation-key-b")
+	defer serverB.Close()
+	defer clientB.Close()
+
+	payload := []byte("session-a-only")
+	writeTestMessage(t, clientA, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 3,
+		SessionID: sessionA,
+		Payload:   payload,
+	})
+	if result := readTestMessage(t, serverA); !bytes.Equal(result.Payload, payload) {
+		t.Fatalf("session A payload = %q, want %q", result.Payload, payload)
+	}
+
+	if err := serverB.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline() error = %v", err)
+	}
+	if _, err := protocol.Read(serverB, testMaximumPayload); err == nil {
+		t.Fatal("session B received session A data")
+	}
+}
+
+func TestHalfCloseNotifiesPeer(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, _ := pairTestEndpoints(t, address, "half-close-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	tcpConnection, ok := clientConnection.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("client connection type = %T, want *net.TCPConn", clientConnection)
+	}
+	if err := tcpConnection.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite() error = %v", err)
+	}
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeClose {
+		t.Fatalf("peer notification type = %d, want TypeClose", result.Type)
+	}
+}
+
+func TestRepeatedPairAndClose(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	const iterationCount = 20
+	for iteration := 0; iteration < iterationCount; iteration++ {
+		key := fmt.Sprintf("repeat-key-%02d", iteration)
+		serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, key)
+		writeTestMessage(t, clientConnection, protocol.Message{
+			Type:      protocol.TypeClose,
+			RequestID: uint64(iteration + 1),
+			SessionID: sessionID,
+		})
+		if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeClose {
+			t.Fatalf("iteration %d close type = %d, want TypeClose", iteration, result.Type)
+		}
+		clientConnection.Close()
+		serverConnection.Close()
+	}
+}
+
 func startTestServer(t *testing.T) (string, func()) {
+	t.Helper()
+	return startTestServerWithTimeouts(t, 5*time.Second, 5*time.Second)
+}
+
+func startTestServerWithTimeouts(t *testing.T, pairTimeout time.Duration, idleTimeout time.Duration) (string, func()) {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -156,7 +308,8 @@ func startTestServer(t *testing.T) (string, func()) {
 	relayServer, err := NewServer(Config{
 		Address:        listener.Addr().String(),
 		MaximumPayload: testMaximumPayload,
-		IdleTimeout:    5 * time.Second,
+		PairTimeout:    pairTimeout,
+		IdleTimeout:    idleTimeout,
 		WriteTimeout:   2 * time.Second,
 	}, log.New(io.Discard, "", 0))
 	if err != nil {
@@ -182,6 +335,34 @@ func startTestServer(t *testing.T) (string, func()) {
 		}
 	}
 	return listener.Addr().String(), stop
+}
+
+func pairTestEndpoints(t *testing.T, address string, key string) (net.Conn, net.Conn, [16]byte) {
+	t.Helper()
+
+	serverConnection := dialTestEndpoint(t, address)
+	clientConnection := dialTestEndpoint(t, address)
+	sendKeyMessage(t, serverConnection, protocol.TypeRegister, 1, key)
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
+		serverConnection.Close()
+		clientConnection.Close()
+		t.Fatalf("register response type = %d, want TypeRegisterOK", result.Type)
+	}
+
+	sendKeyMessage(t, clientConnection, protocol.TypeConnect, 2, key)
+	serverPair := readTestMessage(t, serverConnection)
+	clientPair := readTestMessage(t, clientConnection)
+	if serverPair.Type != protocol.TypePairOK || clientPair.Type != protocol.TypePairOK {
+		serverConnection.Close()
+		clientConnection.Close()
+		t.Fatalf("pair response types = (%d, %d), want TypePairOK", serverPair.Type, clientPair.Type)
+	}
+	if serverPair.SessionID != clientPair.SessionID {
+		serverConnection.Close()
+		clientConnection.Close()
+		t.Fatal("paired endpoints received different session IDs")
+	}
+	return serverConnection, clientConnection, serverPair.SessionID
 }
 
 func dialTestEndpoint(t *testing.T, address string) net.Conn {
@@ -226,4 +407,14 @@ func readTestMessage(t *testing.T, connection net.Conn) protocol.Message {
 		t.Fatalf("protocol.Read() error = %v", err)
 	}
 	return message
+}
+
+func decodeErrorResponse(t *testing.T, message protocol.Message) ErrorResponse {
+	t.Helper()
+
+	var response ErrorResponse
+	if err := json.Unmarshal(message.Payload, &response); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	return response
 }

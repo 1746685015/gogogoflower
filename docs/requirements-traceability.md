@@ -44,3 +44,15 @@
 | SPIKE-001 RDP Sharing 最小原型 | Verified on this machine | x64/x86 回环 probe exit 0 |
 | BUILD-001 Go/C++ 构建骨架 | Verified | Go test/vet；四种 Windows 构建 |
 | SEC-001 初始威胁模型 | Verified | `security-threat-model.md` |
+
+## M1 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| 协议分帧、版本与长度检查 | Verified | protocol unit/fuzz seeds |
+| 注册、配对与随机 session ID | Verified | session/relay tests |
+| 双向 tunnel 与会话隔离 | Verified | 双向、最大帧、并发隔离测试 |
+| 心跳、配对/空闲超时 | Verified | PING/PONG、PAIR_TIMEOUT、IDLE_TIMEOUT |
+| EOF、半关闭和重复清理 | Verified | CloseWrite 与 20 轮生命周期测试 |
+| Race 检查 | In Progress | GitHub Linux CI 已配置，等待本提交结果 |
+| 长稳与 1,000 轮资源增长 | Not Started | 后续专项压力报告 |

@@ -29,6 +29,7 @@ var errCloseRequested = errors.New("endpoint requested session close")
 type Config struct {
 	Address        string
 	MaximumPayload uint32
+	PairTimeout    time.Duration
 	IdleTimeout    time.Duration
 	WriteTimeout   time.Duration
 }
@@ -52,11 +53,13 @@ type Server struct {
 }
 
 type endpoint struct {
-	id          uint64
-	connection  net.Conn
-	writerMutex sync.Mutex
-	closeOnce   sync.Once
-	known       bool
+	id           uint64
+	connection   net.Conn
+	writerMutex  sync.Mutex
+	closeOnce    sync.Once
+	paired       atomic.Bool
+	registeredAt time.Time
+	known        bool
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -65,6 +68,9 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	}
 	if config.MaximumPayload == 0 {
 		return nil, errors.New("maximum payload must be greater than zero")
+	}
+	if config.PairTimeout <= 0 {
+		return nil, errors.New("pair timeout must be greater than zero")
 	}
 	if config.IdleTimeout <= 0 {
 		return nil, errors.New("idle timeout must be greater than zero")
@@ -124,13 +130,23 @@ func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
 	defer server.cleanupEndpoint(currentEndpoint)
 
 	for {
-		if err := currentEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
+		if err := currentEndpoint.connection.SetReadDeadline(currentEndpoint.readDeadline(server.config)); err != nil {
 			server.logger.Printf("endpoint %d read deadline failed: %v", currentEndpoint.id, err)
 			return
 		}
 
 		message, err := protocol.Read(currentEndpoint.connection, server.config.MaximumPayload)
 		if err != nil {
+			if isNetworkTimeout(err) {
+				code := "IDLE_TIMEOUT"
+				responseMessage := "endpoint was idle for too long"
+				if currentEndpoint.pairExpired(server.config) {
+					code = "PAIR_TIMEOUT"
+					responseMessage = "server was not paired before the deadline"
+				}
+				server.sendError(currentEndpoint, 0, code, responseMessage)
+				return
+			}
 			if !errors.Is(err, io.EOF) && !isExpectedNetworkClose(err) {
 				server.logger.Printf("endpoint %d protocol read failed: %v", currentEndpoint.id, err)
 				server.sendError(currentEndpoint, 0, "PROTOCOL_ERROR", "invalid or incomplete protocol message")
@@ -194,6 +210,7 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 	}
 
 	currentEndpoint.known = true
+	currentEndpoint.registeredAt = time.Now()
 	return currentEndpoint.send(server.config, protocol.Message{
 		Type:      protocol.TypeRegisterOK,
 		RequestID: message.RequestID,
@@ -229,6 +246,11 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		return nil
 	}
 	serverEndpoint := serverValue.(*endpoint)
+	currentEndpoint.paired.Store(true)
+	serverEndpoint.paired.Store(true)
+	if err := serverEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
+		return fmt.Errorf("extend paired server deadline: %w", err)
+	}
 
 	pairMessage := protocol.Message{
 		Type:      protocol.TypePairOK,
@@ -350,6 +372,26 @@ func (currentEndpoint *endpoint) close() {
 	})
 }
 
+func (currentEndpoint *endpoint) readDeadline(config Config) time.Time {
+	deadline := time.Now().Add(config.IdleTimeout)
+	if !currentEndpoint.known || currentEndpoint.paired.Load() || currentEndpoint.registeredAt.IsZero() {
+		return deadline
+	}
+
+	pairDeadline := currentEndpoint.registeredAt.Add(config.PairTimeout)
+	if pairDeadline.Before(deadline) {
+		return pairDeadline
+	}
+	return deadline
+}
+
+func (currentEndpoint *endpoint) pairExpired(config Config) bool {
+	return currentEndpoint.known &&
+		!currentEndpoint.paired.Load() &&
+		!currentEndpoint.registeredAt.IsZero() &&
+		!time.Now().Before(currentEndpoint.registeredAt.Add(config.PairTimeout))
+}
+
 func decodeKey(payload []byte) (string, error) {
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.DisallowUnknownFields()
@@ -381,6 +423,11 @@ func isExpectedNetworkClose(err error) bool {
 	if errors.Is(err, net.ErrClosed) {
 		return true
 	}
+	var networkError net.Error
+	return errors.As(err, &networkError) && networkError.Timeout()
+}
+
+func isNetworkTimeout(err error) bool {
 	var networkError net.Error
 	return errors.As(err, &networkError) && networkError.Timeout()
 }

@@ -1,4 +1,5 @@
 # Relay listener. Public deployment must add authenticated transport security.
 RELAY_ADDRESS=127.0.0.1:39090
 RELAY_MAX_PAYLOAD=65536
+RELAY_PAIR_TIMEOUT=120s
 RELAY_IDLE_TIMEOUT=120s

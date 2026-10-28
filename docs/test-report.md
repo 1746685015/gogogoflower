@@ -15,9 +15,12 @@
 | 测试 | 结果 | 说明 |
 | --- | --- | --- |
 | `go test ./...` | PASS | protocol、session、relay |
+| `go test -count=3 ./...` | PASS | 新增生命周期测试连续执行三轮 |
+| Protocol fuzz 10s | PASS | 约 155 万次执行，无崩溃 |
 | `go vet ./...` | PASS | 无报告 |
 | `go build ./cmd/relay` | PASS | 生成物已由 `.gitignore` 排除 |
-| `go test -race ./...` | NOT RUN | 当前便携 Go 的 CGO_ENABLED=0，命令明确拒绝执行 |
+| `go test -race ./...`（本机） | NOT RUN | 当前便携 Go 的 CGO_ENABLED=0，命令明确拒绝执行 |
+| `go test -race ./...`（Linux CI） | Pending | 本提交已加入 CI 门禁，以 Actions 结果为证据 |
 | x64 Debug build | PASS | host/viewer/loopback |
 | x64 Release build | PASS | host/viewer/loopback |
 | x86 Debug build | PASS | host/viewer/loopback |
@@ -26,6 +29,12 @@
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
 | x86 loopback Viewer Connect probe | PASS | exit 0 |
+| Relay pair/idle timeout | PASS | 返回 PAIR_TIMEOUT / IDLE_TIMEOUT |
+| Relay heartbeat | PASS | 注册后 PING/PONG |
+| Relay maximum payload | PASS | 65,536 字节完整转发 |
+| Relay concurrent session isolation | PASS | 非目标 session 无数据 |
+| Relay TCP half-close | PASS | 对端收到 CLOSE |
+| Relay repeated lifecycle | PASS | 连续 20 轮 |
 
 ## 结果解释
 

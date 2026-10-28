@@ -1,6 +1,6 @@
 # Remote Desktop Course Project
 
-这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前提交完成了 M0 技术可行性验证，并实现了可测试的 Relay 核心；完整 UI、跨网 RDP 隧道、权限审批、文件传输等功能仍按里程碑继续开发。
+这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前提交完成了 M0 技术可行性验证，并实现了可测试的 M1 Relay；完整 UI、跨网 RDP 隧道、权限审批、文件传输等功能仍按里程碑继续开发。
 
 ## 当前状态
 
@@ -10,7 +10,8 @@
 | Go 控制协议与消息分帧 | Verified | 单元测试、畸形帧与长度限制测试 |
 | Server 注册、Client 配对 | Verified | Relay 集成测试 |
 | 会话 ID 校验与双向数据帧转发 | Verified | 双向转发和 session mismatch 测试 |
-| Graceful shutdown、空闲/写超时 | Implemented | 代码与集成测试关停路径 |
+| Graceful shutdown、配对/空闲/写超时 | Verified | 超时错误码与关停集成测试 |
+| 心跳、半关闭、多会话隔离 | Verified | PING/PONG、CloseWrite、并发 session 测试 |
 | RDP Sharing Session / invitation | Verified on this machine | x64/x86 回环探针 |
 | Viewer COM 创建与本机 invitation 接受 | Verified on this machine | x64/x86 回环探针 |
 | 原生图形 UI 与跨网远控闭环 | Not Started | 后续 M2/M3 |

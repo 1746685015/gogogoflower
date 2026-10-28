@@ -17,6 +17,7 @@ import (
 const (
 	defaultAddress        = "127.0.0.1:39090"
 	defaultMaximumPayload = 64 * 1024
+	defaultPairTimeout    = 2 * time.Minute
 	defaultIdleTimeout    = 2 * time.Minute
 	defaultWriteTimeout   = 10 * time.Second
 )
@@ -33,12 +34,18 @@ func main() {
 		envDuration("RELAY_IDLE_TIMEOUT", defaultIdleTimeout),
 		"connection idle timeout",
 	)
+	pairTimeout := flag.Duration(
+		"pair-timeout",
+		envDuration("RELAY_PAIR_TIMEOUT", defaultPairTimeout),
+		"maximum time a registered server waits for pairing",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "relay ", log.Ldate|log.Ltime|log.LUTC)
 	relayServer, err := relay.NewServer(relay.Config{
 		Address:        *address,
 		MaximumPayload: uint32(*maximumPayload),
+		PairTimeout:    *pairTimeout,
 		IdleTimeout:    *idleTimeout,
 		WriteTimeout:   defaultWriteTimeout,
 	}, logger)

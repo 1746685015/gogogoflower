@@ -119,3 +119,24 @@ func TestWriteRejectsLargePayload(t *testing.T) {
 		t.Fatalf("Write() error = %v, want ErrPayloadTooLarge", err)
 	}
 }
+
+func FuzzRead(f *testing.F) {
+	var seed bytes.Buffer
+	if err := Write(&seed, Message{
+		Type:      TypeTunnelData,
+		RequestID: 7,
+		SessionID: [16]byte{1, 2, 3},
+		Payload:   []byte("seed"),
+	}, 1024); err != nil {
+		f.Fatalf("Write() error = %v", err)
+	}
+	f.Add(seed.Bytes())
+	f.Add([]byte("not a frame"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 4096 {
+			t.Skip()
+		}
+		_, _ = Read(bytes.NewReader(data), 1024)
+	})
+}

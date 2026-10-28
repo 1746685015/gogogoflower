@@ -17,6 +17,8 @@ go build -o relay.exe ./cmd/relay
 ./relay.exe -address 127.0.0.1:39090
 ```
 
+可使用 `-pair-timeout` 和 `-idle-timeout` 调整配对等待及连接空闲截止时间。生产参数必须结合真实弱网测试，不应通过无限放大超时掩盖失效连接。
+
 3. 用 Ctrl+C 停止；服务通过 Context 关闭 listener 和活动连接。
 
 可使用 `config.example` 中的环境变量。示例不含真实 KEY 或凭据。

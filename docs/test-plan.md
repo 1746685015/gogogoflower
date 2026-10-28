@@ -21,6 +21,11 @@
 - REGISTER / CONNECT / PAIR_OK。
 - Client → Server 与 Server → Client 数据帧。
 - session ID 不匹配时不转发。
+- 两个并发 session 之间不串线。
+- 最大允许 payload 完整转发。
+- PING/PONG、配对超时和空闲超时。
+- TCP 半关闭通知对端。
+- 连续 20 轮注册、配对、关闭与清理。
 - 重复注册和不存在 Server 的明确错误。
 - Context 取消后 listener、连接和 goroutine 回收。
 
@@ -31,13 +36,13 @@
 - SharingSession 创建、`Open()`、invitation 非空。
 - invitation 不输出的同机 Viewer `Connect()` 调用。
 
+Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
+
 ## 下一批测试
 
-- `go test -race ./...`。
-- 连续 1,000 次注册/配对/断开。
-- 两个以上并行 session 的隔离测试。
-- 慢头、慢 payload、写阻塞和半关闭。
-- fuzz protocol decoder。
+- 连续 1,000 次注册/配对/断开和资源曲线。
+- 慢头、慢 payload 与写阻塞。
+- 持续 fuzz protocol decoder。
 - Relay 进程终止与重启。
 - Windows GUI 消息泵下的真实 Viewer 画面。
 - 局域网双机与公网中转。
