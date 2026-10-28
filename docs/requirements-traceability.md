@@ -54,5 +54,5 @@
 | 双向 tunnel 与会话隔离 | Verified | 双向、最大帧、并发隔离测试 |
 | 心跳、配对/空闲超时 | Verified | PING/PONG、PAIR_TIMEOUT、IDLE_TIMEOUT |
 | EOF、半关闭和重复清理 | Verified | CloseWrite 与 20 轮生命周期测试 |
-| Race 检查 | In Progress | GitHub Linux CI 已配置，等待本提交结果 |
+| Race 检查 | Verified | CI run 40699132150 |
 | 长稳与 1,000 轮资源增长 | Not Started | 后续专项压力报告 |

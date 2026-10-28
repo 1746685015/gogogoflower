@@ -20,7 +20,7 @@
 | `go vet ./...` | PASS | 无报告 |
 | `go build ./cmd/relay` | PASS | 生成物已由 `.gitignore` 排除 |
 | `go test -race ./...`（本机） | NOT RUN | 当前便携 Go 的 CGO_ENABLED=0，命令明确拒绝执行 |
-| `go test -race ./...`（Linux CI） | Pending | 本提交已加入 CI 门禁，以 Actions 结果为证据 |
+| `go test -race ./...`（Linux CI） | PASS | [CI run 40699132150](https://github.com/1746685015/gogogoflower/actions/runs/40699132150) |
 | x64 Debug build | PASS | host/viewer/loopback |
 | x64 Release build | PASS | host/viewer/loopback |
 | x86 Debug build | PASS | host/viewer/loopback |
