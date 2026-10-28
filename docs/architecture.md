@@ -3,13 +3,14 @@
 ## 当前边界
 
 ```text
-Client Win32 probe              Server Win32 probe
-RDP Viewer COM                 RDP Sharing COM
-        |                            |
-        +----- future tunnel --------+
-                     |
-              Go Relay service
-      protocol / registry / session / routing
+Client Win32 UI                    Server Win32 UI
+UI thread + Viewer probe           UI thread + Sharing probe
+        |                                  |
+background RDSRelayConnection    background RDSRelayConnection
+        +---------- framed TCP -----------+
+                         |
+                  Go Relay service
+          protocol / registry / session / routing
 ```
 
 当前 Windows 原型只验证同机 RDP Sharing API 可用性；Relay 当前转发自定义的 `TUNNEL_DATA` 帧，尚未把真实 RDP 传输流接入 Relay。
@@ -23,6 +24,8 @@ RDP Viewer COM                 RDP Sharing COM
 | Relay Server | 连接生命周期、消息白名单、超时、双向路由 | 解析桌面内容 |
 | Sharing Probe | COM 初始化、SharingSession、Open、invitation | 网络发布、长期凭证存储 |
 | Viewer Probe | Viewer COM 创建和 invitation 连接调用 | ActiveX 图形承载、完整桌面窗口 |
+| Relay Connection | 后台 DNS/TCP、握手、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
+| Win32 UI | 配置输入、状态/错误/活动日志、窗口生命周期 | 网络线程内直接操作控件 |
 
 ## Relay 并发模型
 
@@ -34,15 +37,16 @@ RDP Viewer COM                 RDP Sharing COM
 
 ## Windows 线程与资源模型
 
-- 目前每个探针只在主 STA 线程使用 COM 对象。
+- 每个 RDP 探针只在主 STA 线程使用 COM 对象。
 - `RDSComApartment` 负责配对 `CoInitializeEx` / `CoUninitialize`。
 - WRL `ComPtr` 管理 COM 引用；`RDSScopedBStr` 管理 BSTR。
 - invitation 不打印，回环测试使用后在字符串缓冲区清零。
-- 后续 GUI 必须让 UI 线程只处理窗口消息，网络 I/O 放后台线程，并通过窗口消息/队列返回结果。
+- Client/Server UI 线程只处理窗口消息；阻塞 Winsock I/O 在可取消工作线程中执行。
+- 后台结果复制后通过私有 `WM_APP` 消息送回 UI，窗口销毁时先关闭 socket 再 `join` 工作线程。
+- socket、线程、COM 和 BSTR 均由单一所有者或 RAII 对象管理。
 
 ## 下一阶段
 
-1. M1：补心跳策略、配对等待超时、持续压力/故障测试。
-2. M2：建立 Client/Server 纯 Win32 窗口和后台网络线程。
-3. M3：设计本地回环 socket 与 Relay 数据通道的 RDP transport stream 适配。
-4. 完成观看/控制权限分离后，才进入多人、命令和文件任务。
+1. M3：设计本地回环 socket 与 Relay 数据通道的 RDP transport stream 适配。
+2. 将 invitation 安全地封装到控制消息，不写日志或命令行。
+3. 完成观看/控制权限分离后，再进入多人、命令和文件任务。

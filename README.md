@@ -1,6 +1,6 @@
 # Remote Desktop Course Project
 
-这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前提交完成了 M0 技术可行性验证，并实现了可测试的 M1 Relay；完整 UI、跨网 RDP 隧道、权限审批、文件传输等功能仍按里程碑继续开发。
+这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0 技术可行性验证、可测试的 M1 Relay，以及 M2 原生 Win32 界面和异步 Relay 客户端骨架；跨网 RDP 隧道、权限审批、文件传输等功能仍按里程碑继续开发。
 
 ## 当前状态
 
@@ -14,7 +14,9 @@
 | 心跳、半关闭、多会话隔离 | Verified | PING/PONG、CloseWrite、并发 session 测试 |
 | RDP Sharing Session / invitation | Verified on this machine | x64/x86 回环探针 |
 | Viewer COM 创建与本机 invitation 接受 | Verified on this machine | x64/x86 回环探针 |
-| 原生图形 UI 与跨网远控闭环 | Not Started | 后续 M2/M3 |
+| Client/Server 原生图形 UI | Verified on this machine | x64/x86 启停烟测、后台 Relay 联调 |
+| C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
+| 跨网远控闭环 | Not Started | 后续 M3 |
 | 多人控制权、文件、命令、录屏 | Not Started | 后续 M4-M6 |
 
 状态定义见 [需求追踪矩阵](docs/requirements-traceability.md)。只有实际运行过验收步骤的项目才标记为 Verified。
@@ -22,9 +24,9 @@
 ## 目录
 
 - `relay-go/`：TCP Relay、协议、会话管理与自动化测试。
-- `common-win32/`：COM/BSTR 的 RAII 公共代码。
-- `server-win32/`：RDP Sharing 主机可行性原型。
-- `client-win32/`：RDP Viewer 可行性原型。
+- `common-win32/`：COM/BSTR、Relay 协议/连接和原生 UI 公共代码。
+- `server-win32/`：RDP Sharing 主机探针和 Server 图形程序。
+- `client-win32/`：RDP Viewer 探针和 Client 图形程序。
 - `tests/acceptance/`：不输出 invitation 的本机回环探针。
 - `docs/`：架构、协议、安全、部署、兼容性和测试证据。
 
@@ -65,6 +67,23 @@ cmake --build --preset windows-x86-release
 ```
 
 `rdp_viewer_probe --connect-stdin` 可从标准输入接收 invitation；不要把 invitation 放到命令行、日志、截图或仓库中。
+
+运行 M2 图形程序：
+
+```powershell
+./out/build/windows-x64/server-win32/Debug/remote_server.exe
+./out/build/windows-x64/client-win32/Debug/remote_client.exe
+```
+
+运行自动化验收：
+
+```powershell
+ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
+./tools/test-relay-integration.ps1
+./tools/test-ui-smoke.ps1
+```
+
+Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 探针完成真实 TCP 配对；UI 烟测会验证两个窗口能够创建并在五秒内优雅关闭。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
 
 ## 已验证环境
 

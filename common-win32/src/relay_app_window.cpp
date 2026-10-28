@@ -1,0 +1,485 @@
+/*
+ * File: relay_app_window.cpp
+ * Created by: Codex
+ * Created on: 2026-10-28
+ * Purpose: Implement the native Win32 Relay connection window.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "remote/relay_app_window.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <cwchar>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace
+{
+constexpr wchar_t WINDOW_CLASS_NAME[] = L"RDSRelayApplicationWindow";
+constexpr UINT RELAY_EVENT_MESSAGE = WM_APP + 1U;
+constexpr int CONNECT_CONTROL_ID = 1001;
+constexpr int EXIT_MENU_ID = 2001;
+constexpr int CONNECT_MENU_ID = 2002;
+constexpr int DISCONNECT_MENU_ID = 2003;
+constexpr int ABOUT_MENU_ID = 2004;
+
+std::wstring WindowText(HWND window)
+{
+	const int length = GetWindowTextLengthW(window);
+	if (length <= 0)
+		return std::wstring();
+
+	std::vector<wchar_t> buffer(static_cast<std::size_t>(length) + 1U, L'\0');
+	if (GetWindowTextW(window, buffer.data(), static_cast<int>(buffer.size())) <= 0)
+		return std::wstring();
+	return std::wstring(buffer.data());
+}
+
+void ApplyDefaultFont(HWND window)
+{
+	SendMessageW(
+		window,
+		WM_SETFONT,
+		reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+		TRUE);
+}
+}
+
+namespace remote
+{
+RDSRelayAppWindow::RDSRelayAppWindow(RDSRelayRole role)
+	: m_role(role)
+	, m_instance(nullptr)
+	, m_window(nullptr)
+	, m_addressLabel(nullptr)
+	, m_addressEdit(nullptr)
+	, m_portLabel(nullptr)
+	, m_portEdit(nullptr)
+	, m_keyLabel(nullptr)
+	, m_keyEdit(nullptr)
+	, m_connectButton(nullptr)
+	, m_statusLabel(nullptr)
+	, m_logEdit(nullptr)
+	, m_dpi(96)
+	, m_connection(this)
+{
+}
+
+RDSRelayAppWindow::~RDSRelayAppWindow()
+{
+	m_connection.stop();
+}
+
+int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
+{
+	if (instance == nullptr)
+		return ERROR_INVALID_PARAMETER;
+	m_instance = instance;
+
+	WNDCLASSEXW windowClass = {};
+	windowClass.cbSize = sizeof(windowClass);
+	windowClass.style = CS_HREDRAW | CS_VREDRAW;
+	windowClass.lpfnWndProc = &RDSRelayAppWindow::windowProcedure;
+	windowClass.hInstance = instance;
+	windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+	windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+	windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+	windowClass.lpszClassName = WINDOW_CLASS_NAME;
+	windowClass.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
+	if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+		return static_cast<int>(GetLastError());
+
+	const wchar_t *title = m_role == RDSRelayRole::ServerRelayRole
+		? L"Remote Desktop Server"
+		: L"Remote Desktop Client";
+	m_window = CreateWindowExW(
+		0,
+		WINDOW_CLASS_NAME,
+		title,
+		WS_OVERLAPPEDWINDOW,
+		CW_USEDEFAULT,
+		CW_USEDEFAULT,
+		900,
+		620,
+		nullptr,
+		nullptr,
+		instance,
+		this);
+	if (m_window == nullptr)
+		return static_cast<int>(GetLastError());
+
+	HDC deviceContext = GetDC(m_window);
+	if (deviceContext != nullptr)
+	{
+		m_dpi = GetDeviceCaps(deviceContext, LOGPIXELSX);
+		ReleaseDC(m_window, deviceContext);
+	}
+	if (!createControls() || !createApplicationMenu())
+		return static_cast<int>(GetLastError());
+
+	ShowWindow(m_window, showCommand);
+	UpdateWindow(m_window);
+	return ERROR_SUCCESS;
+}
+
+int RDSRelayAppWindow::run()
+{
+	MSG message = {};
+	while (true)
+	{
+		const BOOL result = GetMessageW(&message, nullptr, 0, 0);
+		if (result == 0)
+			return static_cast<int>(message.wParam);
+		if (result == -1)
+			return static_cast<int>(GetLastError());
+
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+}
+
+void RDSRelayAppWindow::onRelayEvent(const RDSRelayEvent &event)
+{
+	std::unique_ptr<RDSRelayEvent> eventCopy =
+		std::make_unique<RDSRelayEvent>(event);
+	if (PostMessageW(
+		m_window,
+		RELAY_EVENT_MESSAGE,
+		0,
+		reinterpret_cast<LPARAM>(eventCopy.get())) != FALSE)
+		eventCopy.release();
+}
+
+LRESULT CALLBACK RDSRelayAppWindow::windowProcedure(
+	HWND window,
+	UINT message,
+	WPARAM wordParameter,
+	LPARAM longParameter)
+{
+	RDSRelayAppWindow *application = reinterpret_cast<RDSRelayAppWindow *>(
+		GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (message == WM_NCCREATE)
+	{
+		CREATESTRUCTW *createData = reinterpret_cast<CREATESTRUCTW *>(longParameter);
+		application = static_cast<RDSRelayAppWindow *>(createData->lpCreateParams);
+		application->m_window = window;
+		SetWindowLongPtrW(
+			window,
+			GWLP_USERDATA,
+			reinterpret_cast<LONG_PTR>(application));
+	}
+	if (application != nullptr)
+		return application->handleMessage(message, wordParameter, longParameter);
+	return DefWindowProcW(window, message, wordParameter, longParameter);
+}
+
+LRESULT RDSRelayAppWindow::handleMessage(
+	UINT message,
+	WPARAM wordParameter,
+	LPARAM longParameter)
+{
+	switch (message)
+	{
+	case WM_COMMAND:
+	{
+		const int command = LOWORD(wordParameter);
+		if (command == CONNECT_CONTROL_ID || command == CONNECT_MENU_ID)
+			toggleConnection();
+		else if (command == DISCONNECT_MENU_ID)
+			disconnectFromRelay();
+		else if (command == EXIT_MENU_ID)
+			DestroyWindow(m_window);
+		else if (command == ABOUT_MENU_ID)
+		{
+			MessageBoxW(
+				m_window,
+				L"Native Win32 shell for the Remote Desktop course project.",
+				L"About",
+				MB_OK | MB_ICONINFORMATION);
+		}
+		return 0;
+	}
+	case WM_SIZE:
+		layoutControls(LOWORD(longParameter), HIWORD(longParameter));
+		return 0;
+	case RELAY_EVENT_MESSAGE:
+	{
+		std::unique_ptr<RDSRelayEvent> event(
+			reinterpret_cast<RDSRelayEvent *>(longParameter));
+		if (event)
+			handleRelayEvent(*event);
+		return 0;
+	}
+	case WM_CLOSE:
+		DestroyWindow(m_window);
+		return 0;
+	case WM_DESTROY:
+		m_connection.stop();
+		PostQuitMessage(0);
+		return 0;
+	default:
+		return DefWindowProcW(m_window, message, wordParameter, longParameter);
+	}
+}
+
+bool RDSRelayAppWindow::createControls()
+{
+	m_addressLabel = CreateWindowExW(
+		0, L"STATIC", L"Relay address", WS_CHILD | WS_VISIBLE,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_addressEdit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1",
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_portLabel = CreateWindowExW(
+		0, L"STATIC", L"Port", WS_CHILD | WS_VISIBLE,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_portEdit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", L"39090",
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_keyLabel = CreateWindowExW(
+		0, L"STATIC", L"Pairing key", WS_CHILD | WS_VISIBLE,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_keyEdit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", L"",
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_connectButton = CreateWindowExW(
+		0, L"BUTTON",
+		m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect",
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+		0, 0, 0, 0, m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONNECT_CONTROL_ID)),
+		m_instance,
+		nullptr);
+	m_statusLabel = CreateWindowExW(
+		0, L"STATIC", L"Disconnected", WS_CHILD | WS_VISIBLE | SS_LEFT,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_logEdit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", L"",
+		WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE
+			| ES_AUTOVSCROLL | ES_READONLY,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+
+	const std::array<HWND, 9> controls = {
+		m_addressLabel,
+		m_addressEdit,
+		m_portLabel,
+		m_portEdit,
+		m_keyLabel,
+		m_keyEdit,
+		m_connectButton,
+		m_statusLabel,
+		m_logEdit
+	};
+	if (std::any_of(controls.begin(), controls.end(), [](HWND control) {
+		return control == nullptr;
+	}))
+		return false;
+
+	for (HWND control : controls)
+		ApplyDefaultFont(control);
+	SendMessageW(m_addressEdit, EM_SETLIMITTEXT, 255, 0);
+	SendMessageW(m_portEdit, EM_SETLIMITTEXT, 5, 0);
+	SendMessageW(m_keyEdit, EM_SETLIMITTEXT, 128, 0);
+
+	RECT clientArea = {};
+	GetClientRect(m_window, &clientArea);
+	layoutControls(clientArea.right, clientArea.bottom);
+	SetFocus(m_keyEdit);
+	appendLog(L"Application initialized. Enter a non-secret test pairing key.");
+	return true;
+}
+
+bool RDSRelayAppWindow::createApplicationMenu()
+{
+	HMENU applicationMenu = CreateMenu();
+	HMENU fileMenu = CreatePopupMenu();
+	HMENU sessionMenu = CreatePopupMenu();
+	HMENU helpMenu = CreatePopupMenu();
+	if (applicationMenu == nullptr || fileMenu == nullptr
+		|| sessionMenu == nullptr || helpMenu == nullptr)
+		return false;
+
+	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"E&xit");
+	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"&Connect / Register");
+	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
+	AppendMenuW(helpMenu, MF_STRING, ABOUT_MENU_ID, L"&About");
+	AppendMenuW(
+		applicationMenu,
+		MF_POPUP,
+		reinterpret_cast<UINT_PTR>(fileMenu),
+		L"&File");
+	AppendMenuW(
+		applicationMenu,
+		MF_POPUP,
+		reinterpret_cast<UINT_PTR>(sessionMenu),
+		L"&Session");
+	AppendMenuW(
+		applicationMenu,
+		MF_POPUP,
+		reinterpret_cast<UINT_PTR>(helpMenu),
+		L"&Help");
+	return SetMenu(m_window, applicationMenu) != FALSE;
+}
+
+void RDSRelayAppWindow::layoutControls(int width, int height)
+{
+	if (m_addressLabel == nullptr)
+		return;
+
+	const int margin = scaled(12);
+	const int labelHeight = scaled(20);
+	const int editHeight = scaled(25);
+	const int buttonWidth = scaled(105);
+	const int addressWidth = std::max(scaled(140), width / 4);
+	const int portWidth = scaled(85);
+	const int keyWidth = std::max(scaled(160), width / 4);
+	int x = margin;
+	const int labelY = margin;
+	const int editY = labelY + labelHeight;
+
+	MoveWindow(m_addressLabel, x, labelY, addressWidth, labelHeight, TRUE);
+	MoveWindow(m_addressEdit, x, editY, addressWidth, editHeight, TRUE);
+	x += addressWidth + margin;
+	MoveWindow(m_portLabel, x, labelY, portWidth, labelHeight, TRUE);
+	MoveWindow(m_portEdit, x, editY, portWidth, editHeight, TRUE);
+	x += portWidth + margin;
+	MoveWindow(m_keyLabel, x, labelY, keyWidth, labelHeight, TRUE);
+	MoveWindow(m_keyEdit, x, editY, keyWidth, editHeight, TRUE);
+	x += keyWidth + margin;
+	MoveWindow(m_connectButton, x, editY, buttonWidth, editHeight, TRUE);
+
+	const int statusY = editY + editHeight + margin;
+	MoveWindow(m_statusLabel, margin, statusY, width - 2 * margin, labelHeight, TRUE);
+	const int logY = statusY + labelHeight + margin;
+	MoveWindow(
+		m_logEdit,
+		margin,
+		logY,
+		std::max(0, width - 2 * margin),
+		std::max(0, height - logY - margin),
+		TRUE);
+}
+
+void RDSRelayAppWindow::toggleConnection()
+{
+	if (m_connection.isRunning())
+		disconnectFromRelay();
+	else
+		connectToRelay();
+}
+
+void RDSRelayAppWindow::connectToRelay()
+{
+	const std::wstring address = WindowText(m_addressEdit);
+	const std::wstring portText = WindowText(m_portEdit);
+	const std::wstring key = WindowText(m_keyEdit);
+	wchar_t *end = nullptr;
+	const unsigned long parsedPort = std::wcstoul(portText.c_str(), &end, 10);
+	if (address.empty() || portText.empty() || end == nullptr || *end != L'\0'
+		|| parsedPort == 0 || parsedPort > 65535)
+	{
+		MessageBoxW(m_window, L"Enter a valid Relay address and port.", L"Invalid input", MB_OK | MB_ICONWARNING);
+		return;
+	}
+
+	const int result = m_connection.start(
+		m_role,
+		address,
+		static_cast<std::uint16_t>(parsedPort),
+		key);
+	if (result != ERROR_SUCCESS)
+	{
+		MessageBoxW(
+			m_window,
+			L"Connection could not start. The pairing key must contain 8-128 letters, digits, '-' or '_'.",
+			L"Connection error",
+			MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	setConnectionControlsEnabled(false);
+	SetWindowTextW(m_connectButton, L"Disconnect");
+	appendLog(L"Background connection task started.");
+}
+
+void RDSRelayAppWindow::disconnectFromRelay()
+{
+	m_connection.stop();
+	setConnectionControlsEnabled(true);
+	SetWindowTextW(
+		m_connectButton,
+		m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
+	setStatus(L"Disconnected");
+}
+
+void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
+{
+	appendLog(event.message);
+	setStatus(event.message);
+	if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
+	{
+		m_connection.stop();
+		setConnectionControlsEnabled(true);
+		SetWindowTextW(
+			m_connectButton,
+			m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
+	}
+}
+
+void RDSRelayAppWindow::appendLog(const std::wstring &message)
+{
+	const std::wstring line = message + L"\r\n";
+	SendMessageW(m_logEdit, EM_SETSEL, static_cast<WPARAM>(-1), static_cast<LPARAM>(-1));
+	SendMessageW(
+		m_logEdit,
+		EM_REPLACESEL,
+		FALSE,
+		reinterpret_cast<LPARAM>(line.c_str()));
+}
+
+void RDSRelayAppWindow::setConnectionControlsEnabled(bool enabled)
+{
+	EnableWindow(m_addressEdit, enabled ? TRUE : FALSE);
+	EnableWindow(m_portEdit, enabled ? TRUE : FALSE);
+	EnableWindow(m_keyEdit, enabled ? TRUE : FALSE);
+}
+
+void RDSRelayAppWindow::setStatus(const std::wstring &status)
+{
+	SetWindowTextW(m_statusLabel, status.c_str());
+}
+
+int RDSRelayAppWindow::scaled(int value) const
+{
+	return MulDiv(value, m_dpi, 96);
+}
+
+int RunRelayApplication(
+	HINSTANCE instance,
+	int showCommand,
+	RDSRelayRole role)
+{
+	SetProcessDPIAware();
+	RDSRelayAppWindow application(role);
+	const int result = application.init(instance, showCommand);
+	if (result != ERROR_SUCCESS)
+	{
+		MessageBoxW(
+			nullptr,
+			L"The application window could not be initialized.",
+			L"Startup error",
+			MB_OK | MB_ICONERROR);
+		return result;
+	}
+	return application.run();
+}
+}

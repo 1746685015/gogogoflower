@@ -1,0 +1,29 @@
+#include <windows.h>
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEFLAGSMASK 0x3fL
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+	BLOCK "StringFileInfo"
+	BEGIN
+		BLOCK "040904b0"
+		BEGIN
+			VALUE "CompanyName", "Remote Desktop contributors\0"
+			VALUE "FileDescription", "Remote Desktop Server\0"
+			VALUE "FileVersion", "0.2.0\0"
+			VALUE "InternalName", "remote_server\0"
+			VALUE "OriginalFilename", "remote_server.exe\0"
+			VALUE "ProductName", "Remote Desktop Course Project\0"
+			VALUE "ProductVersion", "0.2.0\0"
+		END
+	END
+	BLOCK "VarFileInfo"
+	BEGIN
+		VALUE "Translation", 0x0409, 1200
+	END
+END
+

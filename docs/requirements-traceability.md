@@ -10,7 +10,7 @@
 
 | 验收 ID | 需求 | 当前状态 | 实现位置 | 当前证据 / 下一验收 |
 | --- | --- | --- | --- | --- |
-| A1 | 三端跑通 | In Progress | `relay-go`、两个 Win32 probe | 三组件可独立构建；尚未端到端跨进程 |
+| A1 | 三端跑通 | In Progress | `relay-go`、`remote_client`、`remote_server` | 两个 C++ 端点已通过真实 Relay 配对；RDP 数据尚未接入 |
 | A2 | 远程看桌面 | In Progress | Sharing/Viewer probe | 同机 invitation API 回环通过；无画面窗口 |
 | A3 | 远程键鼠 | Not Started | 计划 permission + RDP events | 授权前后对比 |
 | A4 | 侧信道指令 | Not Started | 计划 command task | 请求 ID、授权、结果、审计 |
@@ -28,11 +28,11 @@
 | B2 | 固定 KEY/常驻 | In Progress | Relay REGISTER | 当前仅内存 KEY；常驻和撤销未实现 |
 | C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
-| C3 | 原生 UI | Not Started | 计划 Win32 UI | 当前仅控制台 |
+| C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
 | C4 | 差环境 | Not Started | compatibility tests | 至少一种受限环境 |
 | C5 | 弱网 | Not Started | weak-network tests | 参数和结果报告 |
 | C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
-| C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED | 协议端有错误码；UI 尚无 |
+| C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED、Win32 UI | Relay 连接错误和状态在 UI 可见；后续功能错误待补 |
 | C8 | 中转规模 | In Progress | Relay | 单/多隔离逻辑已有；缺压力数据 |
 
 ## M0 追踪
@@ -56,3 +56,15 @@
 | EOF、半关闭和重复清理 | Verified | CloseWrite 与 20 轮生命周期测试 |
 | Race 检查 | Verified | CI run 40699132150 |
 | 长稳与 1,000 轮资源增长 | Not Started | 后续专项压力报告 |
+
+## M2 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| Client/Server 原生窗口与 `.rc` | Verified on this machine | 四种构建；`test-ui-smoke.ps1` |
+| 地址、端口和配对凭证输入 | Implemented | 原生 EDIT 控件与输入校验 |
+| 状态、错误和活动日志 | Implemented | 后台事件经 `PostMessage` 投递到 UI |
+| 后台 Winsock 生命周期 | Verified on this machine | 双端 Relay 集成探针与窗口关闭烟测 |
+| C++/Go 协议兼容 | Verified on this machine | `relay_protocol_tests` 和真实 TCP 配对 |
+| x64/x86 Debug/Release | Verified on this machine | 2026-10-28 本机构建矩阵 |
+| 可视截图 | Blocked | computer-use 拒绝启动本地新编译程序；需人工补录 |

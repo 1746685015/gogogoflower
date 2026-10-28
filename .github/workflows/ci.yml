@@ -26,6 +26,18 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: relay-go/go.mod
       - run: cmake --preset windows-x64
       - run: cmake --build --preset windows-x64-debug
       - run: cmake --build --preset windows-x64-release
+      - run: ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
+      - run: ./tools/test-relay-integration.ps1
+      - run: ./tools/test-ui-smoke.ps1
+      - run: cmake --preset windows-x86
+      - run: cmake --build --preset windows-x86-debug
+      - run: cmake --build --preset windows-x86-release
+      - run: ctest --test-dir out/build/windows-x86 -C Debug --output-on-failure
+      - run: ./tools/test-relay-integration.ps1 -Architecture x86 -Port 39191
+      - run: ./tools/test-ui-smoke.ps1 -Architecture x86

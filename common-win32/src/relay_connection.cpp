@@ -1,0 +1,659 @@
+/*
+ * File: relay_connection.cpp
+ * Created by: Codex
+ * Created on: 2026-10-28
+ * Purpose: Implement asynchronous Winsock communication with the Go Relay.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "remote/relay_connection.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cwctype>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include "remote/relay_protocol.h"
+
+namespace
+{
+constexpr long CONNECT_TIMEOUT_SECONDS = 5;
+constexpr long SELECT_INTERVAL_SECONDS = 1;
+constexpr long HEARTBEAT_INTERVAL_SECONDS = 30;
+
+struct RDSAddressInfoDeleter
+{
+	void operator()(ADDRINFOA *addressInfo) const
+	{
+		if (addressInfo != nullptr)
+			freeaddrinfo(addressInfo);
+	}
+};
+
+bool WideToUtf8(const std::wstring &value, std::string *utf8Value)
+{
+	if (utf8Value == nullptr)
+		return false;
+	utf8Value->clear();
+	if (value.empty())
+		return true;
+
+	const int requiredSize = WideCharToMultiByte(
+		CP_UTF8,
+		WC_ERR_INVALID_CHARS,
+		value.data(),
+		static_cast<int>(value.size()),
+		nullptr,
+		0,
+		nullptr,
+		nullptr);
+	if (requiredSize <= 0)
+		return false;
+
+	utf8Value->resize(static_cast<std::size_t>(requiredSize));
+	const int convertedSize = WideCharToMultiByte(
+		CP_UTF8,
+		WC_ERR_INVALID_CHARS,
+		value.data(),
+		static_cast<int>(value.size()),
+		utf8Value->data(),
+		requiredSize,
+		nullptr,
+		nullptr);
+	return convertedSize == requiredSize;
+}
+
+std::wstring Utf8ToWide(const std::vector<std::uint8_t> &value)
+{
+	if (value.empty())
+		return std::wstring();
+	if (value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+		return L"Relay response is too large to display.";
+
+	const char *text = reinterpret_cast<const char *>(value.data());
+	const int textLength = static_cast<int>(value.size());
+	const int requiredSize = MultiByteToWideChar(
+		CP_UTF8,
+		MB_ERR_INVALID_CHARS,
+		text,
+		textLength,
+		nullptr,
+		0);
+	if (requiredSize <= 0)
+		return L"Relay returned an invalid UTF-8 response.";
+
+	std::wstring wideValue(static_cast<std::size_t>(requiredSize), L'\0');
+	const int convertedSize = MultiByteToWideChar(
+		CP_UTF8,
+		MB_ERR_INVALID_CHARS,
+		text,
+		textLength,
+		wideValue.data(),
+		requiredSize);
+	if (convertedSize != requiredSize)
+		return L"Relay response conversion failed.";
+	return wideValue;
+}
+
+bool IsValidKey(const std::wstring &key)
+{
+	if (key.size() < 8U || key.size() > 128U)
+		return false;
+
+	for (wchar_t character : key)
+	{
+		const bool isAsciiLetter =
+			(character >= L'A' && character <= L'Z')
+			|| (character >= L'a' && character <= L'z');
+		const bool isAsciiDigit = character >= L'0' && character <= L'9';
+		if (!isAsciiLetter && !isAsciiDigit && character != L'-' && character != L'_')
+			return false;
+	}
+	return true;
+}
+
+std::wstring NetworkErrorMessage(const wchar_t *operation, int errorCode)
+{
+	return std::wstring(operation) + L" failed with Winsock error " + std::to_wstring(errorCode) + L".";
+}
+}
+
+namespace remote
+{
+RDSRelayEvent::RDSRelayEvent()
+	: type(RDSRelayEventType::StatusRelayEventType)
+	, message()
+{
+}
+
+RDSRelayEvent::RDSRelayEvent(
+	RDSRelayEventType eventType,
+	const std::wstring &eventMessage)
+	: type(eventType)
+	, message(eventMessage)
+{
+}
+
+IRDSRelayConnectionObserver::~IRDSRelayConnectionObserver() = default;
+
+class RDSRelayConnection::RDSRelayConnectionData
+{
+public:
+	explicit RDSRelayConnectionData(IRDSRelayConnectionObserver *observer);
+	~RDSRelayConnectionData();
+
+	int start(
+		RDSRelayRole role,
+		const std::wstring &host,
+		std::uint16_t port,
+		const std::wstring &key);
+	void stop();
+	bool isRunning() const;
+
+private:
+	RDSRelayConnectionData(const RDSRelayConnectionData &) = delete;
+	RDSRelayConnectionData &operator=(const RDSRelayConnectionData &) = delete;
+
+	void run();
+	int connectSocket();
+	int sendHandshake();
+	int eventLoop();
+	int handleFrame(const RDSRelayFrame &frame, bool *shouldClose);
+	int sendFrame(const RDSRelayFrame &frame);
+	int receiveFrame(RDSRelayFrame *frame);
+	int sendAll(const std::vector<std::uint8_t> &data);
+	int receiveAll(std::uint8_t *data, std::size_t size);
+	SOCKET socketValue() const;
+	void setSocket(SOCKET socketValue);
+	void closeSocket();
+	void notify(RDSRelayEventType type, const std::wstring &message) const;
+
+	IRDSRelayConnectionObserver *m_observer;
+	std::atomic<bool> m_running;
+	std::atomic<bool> m_stopRequested;
+	mutable std::mutex m_socketMutex;
+	SOCKET m_socket;
+	std::thread m_worker;
+	RDSRelayRole m_role;
+	std::wstring m_host;
+	std::uint16_t m_port;
+	std::wstring m_key;
+	std::uint64_t m_nextRequestId;
+	std::array<std::uint8_t, 16> m_sessionId;
+};
+
+RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
+	IRDSRelayConnectionObserver *observer)
+	: m_observer(observer)
+	, m_running(false)
+	, m_stopRequested(false)
+	, m_socketMutex()
+	, m_socket(INVALID_SOCKET)
+	, m_worker()
+	, m_role(RDSRelayRole::ClientRelayRole)
+	, m_host()
+	, m_port(0)
+	, m_key()
+	, m_nextRequestId(1)
+	, m_sessionId()
+{
+}
+
+RDSRelayConnection::RDSRelayConnectionData::~RDSRelayConnectionData()
+{
+	stop();
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::start(
+	RDSRelayRole role,
+	const std::wstring &host,
+	std::uint16_t port,
+	const std::wstring &key)
+{
+	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidKey(key))
+		return ERROR_INVALID_PARAMETER;
+	if (m_running.load())
+		return ERROR_BUSY;
+	if (m_worker.joinable())
+		m_worker.join();
+
+	m_role = role;
+	m_host = host;
+	m_port = port;
+	m_key = key;
+	m_nextRequestId = 1;
+	m_sessionId.fill(0);
+	m_stopRequested.store(false);
+	m_running.store(true);
+	try
+	{
+		m_worker = std::thread(&RDSRelayConnectionData::run, this);
+	}
+	catch (const std::system_error &)
+	{
+		m_running.store(false);
+		return ERROR_NOT_ENOUGH_MEMORY;
+	}
+	return ERROR_SUCCESS;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::stop()
+{
+	m_stopRequested.store(true);
+	closeSocket();
+	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
+		m_worker.join();
+	m_running.store(false);
+}
+
+bool RDSRelayConnection::RDSRelayConnectionData::isRunning() const
+{
+	return m_running.load();
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::run()
+{
+	notify(RDSRelayEventType::ConnectingRelayEventType, L"Connecting to Relay...");
+
+	WSADATA winsockData = {};
+	int result = WSAStartup(MAKEWORD(2, 2), &winsockData);
+	if (result != ERROR_SUCCESS)
+	{
+		notify(
+			RDSRelayEventType::ErrorRelayEventType,
+			NetworkErrorMessage(L"WSAStartup", result));
+		m_running.store(false);
+		return;
+	}
+
+	result = connectSocket();
+	if (result == ERROR_SUCCESS && !m_stopRequested.load())
+	{
+		notify(RDSRelayEventType::ConnectedRelayEventType, L"TCP connection established.");
+		result = sendHandshake();
+	}
+	if (result == ERROR_SUCCESS && !m_stopRequested.load())
+		result = eventLoop();
+
+	if (result != ERROR_SUCCESS && !m_stopRequested.load())
+	{
+		notify(
+			RDSRelayEventType::ErrorRelayEventType,
+			NetworkErrorMessage(L"Relay connection", result));
+	}
+
+	closeSocket();
+	WSACleanup();
+	m_running.store(false);
+	notify(RDSRelayEventType::DisconnectedRelayEventType, L"Relay connection closed.");
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
+{
+	std::string utf8Host;
+	if (!WideToUtf8(m_host, &utf8Host))
+		return WSAEINVAL;
+	const std::string portText = std::to_string(m_port);
+
+	ADDRINFOA hints = {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+
+	ADDRINFOA *rawAddressInfo = nullptr;
+	int result = getaddrinfo(utf8Host.c_str(), portText.c_str(), &hints, &rawAddressInfo);
+	if (result != ERROR_SUCCESS)
+		return result;
+	std::unique_ptr<ADDRINFOA, RDSAddressInfoDeleter> addressInfo(rawAddressInfo);
+
+	for (ADDRINFOA *currentAddress = addressInfo.get();
+		currentAddress != nullptr && !m_stopRequested.load();
+		currentAddress = currentAddress->ai_next)
+	{
+		const SOCKET candidate = socket(
+			currentAddress->ai_family,
+			currentAddress->ai_socktype,
+			currentAddress->ai_protocol);
+		if (candidate == INVALID_SOCKET)
+		{
+			result = WSAGetLastError();
+			continue;
+		}
+		setSocket(candidate);
+
+		u_long nonBlocking = 1;
+		if (ioctlsocket(candidate, FIONBIO, &nonBlocking) == SOCKET_ERROR)
+		{
+			result = WSAGetLastError();
+			closeSocket();
+			continue;
+		}
+
+		result = connect(
+			candidate,
+			currentAddress->ai_addr,
+			static_cast<int>(currentAddress->ai_addrlen));
+		if (result == SOCKET_ERROR)
+		{
+			result = WSAGetLastError();
+			if (result != WSAEWOULDBLOCK && result != WSAEINPROGRESS)
+			{
+				closeSocket();
+				continue;
+			}
+
+			fd_set writeSet;
+			fd_set exceptionSet;
+			FD_ZERO(&writeSet);
+			FD_ZERO(&exceptionSet);
+			FD_SET(candidate, &writeSet);
+			FD_SET(candidate, &exceptionSet);
+			timeval timeout = {CONNECT_TIMEOUT_SECONDS, 0};
+			const int selection = select(0, nullptr, &writeSet, &exceptionSet, &timeout);
+			if (selection <= 0 || FD_ISSET(candidate, &exceptionSet))
+			{
+				result = selection == 0 ? WSAETIMEDOUT : WSAGetLastError();
+				closeSocket();
+				continue;
+			}
+
+			int socketError = ERROR_SUCCESS;
+			int socketErrorSize = sizeof(socketError);
+			if (getsockopt(
+				candidate,
+				SOL_SOCKET,
+				SO_ERROR,
+				reinterpret_cast<char *>(&socketError),
+				&socketErrorSize) == SOCKET_ERROR
+				|| socketError != ERROR_SUCCESS)
+			{
+				result = socketError == ERROR_SUCCESS ? WSAGetLastError() : socketError;
+				closeSocket();
+				continue;
+			}
+		}
+
+		nonBlocking = 0;
+		if (ioctlsocket(candidate, FIONBIO, &nonBlocking) == SOCKET_ERROR)
+		{
+			result = WSAGetLastError();
+			closeSocket();
+			continue;
+		}
+		return ERROR_SUCCESS;
+	}
+
+	if (m_stopRequested.load())
+		return WSA_OPERATION_ABORTED;
+	return result == ERROR_SUCCESS ? WSAECONNREFUSED : result;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendHandshake()
+{
+	std::string utf8Key;
+	if (!WideToUtf8(m_key, &utf8Key))
+		return WSAEINVAL;
+
+	const std::string payloadText = std::string("{\"Key\":\"") + utf8Key + "\"}";
+	RDSRelayFrame frame;
+	frame.type = m_role == RDSRelayRole::ServerRelayRole
+		? RDSRelayMessageType::RegisterRelayMessageType
+		: RDSRelayMessageType::ConnectRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	frame.payload.assign(payloadText.begin(), payloadText.end());
+	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
+{
+	std::chrono::steady_clock::time_point nextHeartbeat =
+		std::chrono::steady_clock::now()
+		+ std::chrono::seconds(HEARTBEAT_INTERVAL_SECONDS);
+	while (!m_stopRequested.load())
+	{
+		const SOCKET currentSocket = socketValue();
+		if (currentSocket == INVALID_SOCKET)
+			return WSAENOTSOCK;
+
+		fd_set readSet;
+		FD_ZERO(&readSet);
+		FD_SET(currentSocket, &readSet);
+		timeval timeout = {SELECT_INTERVAL_SECONDS, 0};
+		const int selection = select(0, &readSet, nullptr, nullptr, &timeout);
+		if (selection == SOCKET_ERROR)
+			return WSAGetLastError();
+
+		if (selection > 0 && FD_ISSET(currentSocket, &readSet))
+		{
+			RDSRelayFrame frame;
+			int result = receiveFrame(&frame);
+			if (result != ERROR_SUCCESS)
+				return result;
+
+			bool shouldClose = false;
+			result = handleFrame(frame, &shouldClose);
+			if (result != ERROR_SUCCESS || shouldClose)
+				return result;
+		}
+
+		if (std::chrono::steady_clock::now() >= nextHeartbeat)
+		{
+			RDSRelayFrame heartbeat;
+			heartbeat.type = RDSRelayMessageType::PingRelayMessageType;
+			heartbeat.requestId = m_nextRequestId++;
+			heartbeat.sessionId = m_sessionId;
+			const int result = sendFrame(heartbeat);
+			if (result != ERROR_SUCCESS)
+				return result;
+			nextHeartbeat = std::chrono::steady_clock::now()
+				+ std::chrono::seconds(HEARTBEAT_INTERVAL_SECONDS);
+		}
+	}
+	return ERROR_SUCCESS;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
+	const RDSRelayFrame &frame,
+	bool *shouldClose)
+{
+	if (shouldClose == nullptr)
+		return WSAEINVAL;
+	*shouldClose = false;
+
+	switch (frame.type)
+	{
+	case RDSRelayMessageType::RegisterOkRelayMessageType:
+		notify(RDSRelayEventType::RegisteredRelayEventType, L"Server registered; waiting for a client.");
+		break;
+	case RDSRelayMessageType::PairOkRelayMessageType:
+		m_sessionId = frame.sessionId;
+		notify(RDSRelayEventType::PairedRelayEventType, L"Relay pairing completed.");
+		break;
+	case RDSRelayMessageType::PongRelayMessageType:
+		break;
+	case RDSRelayMessageType::TunnelDataRelayMessageType:
+		notify(RDSRelayEventType::StatusRelayEventType, L"Tunnel data received.");
+		break;
+	case RDSRelayMessageType::PairFailedRelayMessageType:
+	case RDSRelayMessageType::ErrorRelayMessageType:
+		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
+		*shouldClose = true;
+		break;
+	case RDSRelayMessageType::CloseRelayMessageType:
+		notify(RDSRelayEventType::StatusRelayEventType, L"Relay closed the current session.");
+		*shouldClose = true;
+		break;
+	default:
+		return WSAEPROTONOSUPPORT;
+	}
+	return ERROR_SUCCESS;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendFrame(const RDSRelayFrame &frame)
+{
+	std::vector<std::uint8_t> encodedFrame;
+	const RDSRelayProtocolResult result = EncodeRelayFrame(
+		frame,
+		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		&encodedFrame);
+	if (result != RDSRelayProtocolResult::SuccessRelayProtocolResult)
+		return WSAEMSGSIZE;
+	return sendAll(encodedFrame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::receiveFrame(RDSRelayFrame *frame)
+{
+	if (frame == nullptr)
+		return WSAEINVAL;
+
+	std::array<std::uint8_t, RELAY_HEADER_SIZE> encodedHeader = {};
+	int result = receiveAll(encodedHeader.data(), encodedHeader.size());
+	if (result != ERROR_SUCCESS)
+		return result;
+
+	RDSRelayHeader header;
+	if (DecodeRelayHeader(
+		encodedHeader,
+		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		&header) != RDSRelayProtocolResult::SuccessRelayProtocolResult)
+		return WSAEPROTONOSUPPORT;
+
+	frame->type = header.type;
+	frame->requestId = header.requestId;
+	frame->sessionId = header.sessionId;
+	frame->payload.resize(header.payloadLength);
+	if (frame->payload.empty())
+		return ERROR_SUCCESS;
+	return receiveAll(frame->payload.data(), frame->payload.size());
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendAll(
+	const std::vector<std::uint8_t> &data)
+{
+	std::size_t totalSent = 0;
+	while (totalSent < data.size() && !m_stopRequested.load())
+	{
+		const SOCKET currentSocket = socketValue();
+		if (currentSocket == INVALID_SOCKET)
+			return WSAENOTSOCK;
+
+		const std::size_t remaining = data.size() - totalSent;
+		const int chunkSize = static_cast<int>((std::min<std::size_t>)(
+			remaining,
+			static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+		const int sent = send(
+			currentSocket,
+			reinterpret_cast<const char *>(data.data() + totalSent),
+			chunkSize,
+			0);
+		if (sent == SOCKET_ERROR)
+			return WSAGetLastError();
+		if (sent == 0)
+			return WSAECONNRESET;
+		totalSent += static_cast<std::size_t>(sent);
+	}
+	return m_stopRequested.load() ? WSA_OPERATION_ABORTED : ERROR_SUCCESS;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::receiveAll(
+	std::uint8_t *data,
+	std::size_t size)
+{
+	if (data == nullptr && size > 0)
+		return WSAEINVAL;
+
+	std::size_t totalReceived = 0;
+	while (totalReceived < size && !m_stopRequested.load())
+	{
+		const SOCKET currentSocket = socketValue();
+		if (currentSocket == INVALID_SOCKET)
+			return WSAENOTSOCK;
+
+		const std::size_t remaining = size - totalReceived;
+		const int chunkSize = static_cast<int>((std::min<std::size_t>)(
+			remaining,
+			static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+		const int received = recv(
+			currentSocket,
+			reinterpret_cast<char *>(data + totalReceived),
+			chunkSize,
+			0);
+		if (received == SOCKET_ERROR)
+			return WSAGetLastError();
+		if (received == 0)
+			return WSAECONNRESET;
+		totalReceived += static_cast<std::size_t>(received);
+	}
+	return m_stopRequested.load() ? WSA_OPERATION_ABORTED : ERROR_SUCCESS;
+}
+
+SOCKET RDSRelayConnection::RDSRelayConnectionData::socketValue() const
+{
+	std::lock_guard<std::mutex> lock(m_socketMutex);
+	return m_socket;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::setSocket(SOCKET socketValue)
+{
+	std::lock_guard<std::mutex> lock(m_socketMutex);
+	m_socket = socketValue;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::closeSocket()
+{
+	std::lock_guard<std::mutex> lock(m_socketMutex);
+	if (m_socket == INVALID_SOCKET)
+		return;
+
+	shutdown(m_socket, SD_BOTH);
+	closesocket(m_socket);
+	m_socket = INVALID_SOCKET;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::notify(
+	RDSRelayEventType type,
+	const std::wstring &message) const
+{
+	if (m_observer != nullptr)
+		m_observer->onRelayEvent(RDSRelayEvent(type, message));
+}
+
+RDSRelayConnection::RDSRelayConnection(IRDSRelayConnectionObserver *observer)
+	: m_data(std::make_unique<RDSRelayConnectionData>(observer))
+{
+}
+
+RDSRelayConnection::~RDSRelayConnection() = default;
+
+int RDSRelayConnection::start(
+	RDSRelayRole role,
+	const std::wstring &host,
+	std::uint16_t port,
+	const std::wstring &key)
+{
+	return m_data->start(role, host, port, key);
+}
+
+void RDSRelayConnection::stop()
+{
+	m_data->stop();
+}
+
+bool RDSRelayConnection::isRunning() const
+{
+	return m_data->isRunning();
+}
+}
