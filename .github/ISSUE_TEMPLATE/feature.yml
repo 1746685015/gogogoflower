@@ -1,0 +1,20 @@
+name: Feature
+description: Track an implementation task with evidence.
+title: "[AREA] "
+body:
+  - type: textarea
+    attributes:
+      label: Goal and scope
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Acceptance criteria
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Dependencies and risks
+  - type: textarea
+    attributes:
+      label: Test evidence

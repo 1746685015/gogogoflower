@@ -1,0 +1,17 @@
+.vs/
+.idea/
+.vscode/
+.toolcache/
+out/
+build/
+bin/
+obj/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+*.log
+*.tmp
+*.part
+relay-go/relay
+relay-go/relay.exe

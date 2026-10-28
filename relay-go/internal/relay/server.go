@@ -1,0 +1,386 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	"github.com/1746685015/gogogoflower/relay-go/internal/protocol"
+	"github.com/1746685015/gogogoflower/relay-go/internal/session"
+)
+
+const (
+	minimumKeyLength = 8
+	maximumKeyLength = 128
+)
+
+var errCloseRequested = errors.New("endpoint requested session close")
+
+type Config struct {
+	Address        string
+	MaximumPayload uint32
+	IdleTimeout    time.Duration
+	WriteTimeout   time.Duration
+}
+
+type KeyRequest struct {
+	Key string
+}
+
+type ErrorResponse struct {
+	Code    string
+	Message string
+}
+
+type Server struct {
+	config    Config
+	logger    *log.Logger
+	sessions  *session.Manager
+	nextID    atomic.Uint64
+	endpoints sync.Map
+	waitGroup sync.WaitGroup
+}
+
+type endpoint struct {
+	id          uint64
+	connection  net.Conn
+	writerMutex sync.Mutex
+	closeOnce   sync.Once
+	known       bool
+}
+
+func NewServer(config Config, logger *log.Logger) (*Server, error) {
+	if config.Address == "" {
+		return nil, errors.New("relay address is required")
+	}
+	if config.MaximumPayload == 0 {
+		return nil, errors.New("maximum payload must be greater than zero")
+	}
+	if config.IdleTimeout <= 0 {
+		return nil, errors.New("idle timeout must be greater than zero")
+	}
+	if config.WriteTimeout <= 0 {
+		return nil, errors.New("write timeout must be greater than zero")
+	}
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+
+	return &Server{
+		config:   config,
+		logger:   logger,
+		sessions: session.NewManager(),
+	}, nil
+}
+
+func (server *Server) ListenAndServe(ctx context.Context) error {
+	listener, err := net.Listen("tcp", server.config.Address)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", server.config.Address, err)
+	}
+	return server.Serve(ctx, listener)
+}
+
+func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
+	stopContextClose := context.AfterFunc(ctx, func() {
+		_ = listener.Close()
+		server.closeAllEndpoints()
+	})
+	defer stopContextClose()
+	defer server.waitGroup.Wait()
+
+	server.logger.Printf("relay listening on %s", listener.Addr())
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("accept relay connection: %w", err)
+		}
+
+		currentEndpoint := &endpoint{
+			id:         server.nextID.Add(1),
+			connection: connection,
+		}
+		server.endpoints.Store(currentEndpoint.id, currentEndpoint)
+		server.waitGroup.Add(1)
+		go server.serveEndpoint(currentEndpoint)
+	}
+}
+
+func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
+	defer server.waitGroup.Done()
+	defer server.cleanupEndpoint(currentEndpoint)
+
+	for {
+		if err := currentEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
+			server.logger.Printf("endpoint %d read deadline failed: %v", currentEndpoint.id, err)
+			return
+		}
+
+		message, err := protocol.Read(currentEndpoint.connection, server.config.MaximumPayload)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !isExpectedNetworkClose(err) {
+				server.logger.Printf("endpoint %d protocol read failed: %v", currentEndpoint.id, err)
+				server.sendError(currentEndpoint, 0, "PROTOCOL_ERROR", "invalid or incomplete protocol message")
+			}
+			return
+		}
+
+		if err := server.handleMessage(currentEndpoint, message); err != nil {
+			if !errors.Is(err, errCloseRequested) {
+				server.logger.Printf("endpoint %d message handling failed: %v", currentEndpoint.id, err)
+			}
+			return
+		}
+	}
+}
+
+func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.Message) error {
+	switch message.Type {
+	case protocol.TypeRegister:
+		return server.handleRegister(currentEndpoint, message)
+	case protocol.TypeConnect:
+		return server.handleConnect(currentEndpoint, message)
+	case protocol.TypePing:
+		if !currentEndpoint.known {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_REGISTERED", "endpoint must register or connect first")
+			return nil
+		}
+		return currentEndpoint.send(server.config, protocol.Message{
+			Type:      protocol.TypePong,
+			RequestID: message.RequestID,
+			SessionID: message.SessionID,
+		})
+	case protocol.TypeTunnelData:
+		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeClose:
+		server.notifyPeer(currentEndpoint, message)
+		return errCloseRequested
+	default:
+		server.sendError(currentEndpoint, message.RequestID, "UNEXPECTED_MESSAGE", "message is not allowed from this endpoint")
+		return nil
+	}
+}
+
+func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol.Message) error {
+	if currentEndpoint.known {
+		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
+		return nil
+	}
+
+	key, err := decodeKey(message.Payload)
+	if err != nil {
+		server.sendError(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
+		return nil
+	}
+	if err := server.sessions.Register(key, currentEndpoint.id); err != nil {
+		if errors.Is(err, session.ErrDuplicateKey) {
+			server.sendError(currentEndpoint, message.RequestID, "DUPLICATE_KEY", "server key is already registered")
+			return nil
+		}
+		return fmt.Errorf("register endpoint: %w", err)
+	}
+
+	currentEndpoint.known = true
+	return currentEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeRegisterOK,
+		RequestID: message.RequestID,
+	})
+}
+
+func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.Message) error {
+	if currentEndpoint.known {
+		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
+		return nil
+	}
+
+	key, err := decodeKey(message.Payload)
+	if err != nil {
+		server.sendPairFailed(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
+		return nil
+	}
+
+	sessionID, serverID, err := server.sessions.Pair(key, currentEndpoint.id)
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) || errors.Is(err, session.ErrAlreadyPaired) {
+			server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server is not available")
+			return nil
+		}
+		return fmt.Errorf("pair endpoint: %w", err)
+	}
+
+	currentEndpoint.known = true
+	serverValue, exists := server.endpoints.Load(serverID)
+	if !exists {
+		server.sessions.Remove(currentEndpoint.id)
+		server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server disconnected")
+		return nil
+	}
+	serverEndpoint := serverValue.(*endpoint)
+
+	pairMessage := protocol.Message{
+		Type:      protocol.TypePairOK,
+		RequestID: message.RequestID,
+		SessionID: sessionID,
+	}
+	if err := serverEndpoint.send(server.config, pairMessage); err != nil {
+		return fmt.Errorf("notify server endpoint: %w", err)
+	}
+	if err := currentEndpoint.send(server.config, pairMessage); err != nil {
+		return fmt.Errorf("notify client endpoint: %w", err)
+	}
+
+	server.logger.Printf("paired endpoints %d and %d", serverEndpoint.id, currentEndpoint.id)
+	return nil
+}
+
+func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protocol.Message) error {
+	peerID, sessionID, exists := server.sessions.Peer(currentEndpoint.id)
+	if !exists {
+		server.sendError(currentEndpoint, message.RequestID, "NOT_PAIRED", "endpoint has no active session")
+		return nil
+	}
+	if message.SessionID != sessionID {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "message does not belong to the active session")
+		return nil
+	}
+
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return errors.New("paired endpoint is unavailable")
+	}
+	peerEndpoint := peerValue.(*endpoint)
+	if err := peerEndpoint.send(server.config, message); err != nil {
+		return fmt.Errorf("forward tunnel data: %w", err)
+	}
+	return nil
+}
+
+func (server *Server) notifyPeer(currentEndpoint *endpoint, message protocol.Message) {
+	peerID, sessionID, exists := server.sessions.Peer(currentEndpoint.id)
+	if !exists {
+		return
+	}
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return
+	}
+
+	peerEndpoint := peerValue.(*endpoint)
+	_ = peerEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeClose,
+		RequestID: message.RequestID,
+		SessionID: sessionID,
+	})
+}
+
+func (server *Server) sendError(currentEndpoint *endpoint, requestID uint64, code string, message string) {
+	payload, err := json.Marshal(ErrorResponse{Code: code, Message: message})
+	if err != nil {
+		return
+	}
+	_ = currentEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeError,
+		RequestID: requestID,
+		Payload:   payload,
+	})
+}
+
+func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64, code string, message string) {
+	payload, err := json.Marshal(ErrorResponse{Code: code, Message: message})
+	if err != nil {
+		return
+	}
+	_ = currentEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypePairFailed,
+		RequestID: requestID,
+		Payload:   payload,
+	})
+}
+
+func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
+	peerID := server.sessions.Remove(currentEndpoint.id)
+	server.endpoints.Delete(currentEndpoint.id)
+	currentEndpoint.close()
+
+	if peerID == 0 {
+		return
+	}
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return
+	}
+	peerEndpoint := peerValue.(*endpoint)
+	_ = peerEndpoint.send(server.config, protocol.Message{Type: protocol.TypeClose})
+	peerEndpoint.close()
+}
+
+func (server *Server) closeAllEndpoints() {
+	server.endpoints.Range(func(_, value any) bool {
+		value.(*endpoint).close()
+		return true
+	})
+}
+
+func (currentEndpoint *endpoint) send(config Config, message protocol.Message) error {
+	currentEndpoint.writerMutex.Lock()
+	defer currentEndpoint.writerMutex.Unlock()
+
+	if err := currentEndpoint.connection.SetWriteDeadline(time.Now().Add(config.WriteTimeout)); err != nil {
+		return err
+	}
+	return protocol.Write(currentEndpoint.connection, message, config.MaximumPayload)
+}
+
+func (currentEndpoint *endpoint) close() {
+	currentEndpoint.closeOnce.Do(func() {
+		_ = currentEndpoint.connection.Close()
+	})
+}
+
+func decodeKey(payload []byte) (string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+
+	var request KeyRequest
+	if err := decoder.Decode(&request); err != nil {
+		return "", errors.New("key request must be valid JSON")
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return "", errors.New("key request must contain one JSON value")
+	}
+
+	key := request.Key
+	if len(key) < minimumKeyLength || len(key) > maximumKeyLength {
+		return "", fmt.Errorf("key length must be between %d and %d bytes", minimumKeyLength, maximumKeyLength)
+	}
+	if strings.TrimSpace(key) != key {
+		return "", errors.New("key must not have leading or trailing whitespace")
+	}
+	for _, character := range key {
+		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && character != '-' && character != '_' {
+			return "", errors.New("key contains an unsupported character")
+		}
+	}
+	return key, nil
+}
+
+func isExpectedNetworkClose(err error) bool {
+	if errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var networkError net.Error
+	return errors.As(err, &networkError) && networkError.Timeout()
+}

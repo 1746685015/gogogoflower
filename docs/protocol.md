@@ -1,0 +1,69 @@
+# Relay 控制协议 v1
+
+## 传输与字节序
+
+- TCP 字节流。
+- 所有多字节整数使用网络字节序（big endian）。
+- 每条消息由 36 字节固定头和 payload 组成。
+- 当前最大 payload 默认 65,536 字节，启动参数可降低或调整。
+
+## 固定头
+
+| 偏移 | 长度 | 字段 | 说明 |
+| ---: | ---: | --- | --- |
+| 0 | 4 | Magic | ASCII `RDS1` |
+| 4 | 2 | Version | 当前为 1 |
+| 6 | 2 | Type | 消息类型 |
+| 8 | 4 | Length | payload 字节数 |
+| 12 | 8 | Request ID | 请求/响应关联 |
+| 20 | 16 | Session ID | 配对前全零，配对后必须匹配 |
+
+读取端使用完整读取语义。错误 Magic、版本、类型、超长 payload 和截断 payload 都会拒绝；不会把不完整消息交给业务层。
+
+## 消息类型
+
+| 数值 | 类型 | 方向 | Payload |
+| ---: | --- | --- | --- |
+| 1 | REGISTER | Server → Relay | JSON `{"Key":"..."}` |
+| 2 | REGISTER_OK | Relay → Server | 空 |
+| 3 | CONNECT | Client → Relay | JSON `{"Key":"..."}` |
+| 4 | PAIR_OK | Relay → 两端 | 空；session ID 在头中 |
+| 5 | PAIR_FAILED | Relay → Client | 错误 JSON |
+| 6 | PING | Endpoint → Relay | 空 |
+| 7 | PONG | Relay → Endpoint | 空 |
+| 8 | TUNNEL_DATA | 已配对端点 ↔ Relay | 不透明字节 |
+| 9 | CLOSE | 双向 | 空 |
+| 10 | ERROR | Relay → Endpoint | 错误 JSON |
+
+错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
+
+## KEY 约束
+
+- 8 至 128 字节。
+- 只允许 Unicode 字母、数字、连字符和下划线。
+- 不允许首尾空白。
+- 同一时刻不能重复注册。
+- KEY 只用于当前原型的配对查找，不是公网安全认证机制。
+
+## 状态
+
+Server：
+
+```text
+Connected -> REGISTER -> Waiting -> PAIR_OK -> Paired -> CLOSE/EOF
+```
+
+Client：
+
+```text
+Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
+```
+
+配对后 `TUNNEL_DATA` 的 session ID 必须完全一致，否则返回 `SESSION_MISMATCH`，且数据不会转发。任何一端断开会移除双方会话并关闭对端连接。
+
+## 当前限制与后续版本
+
+- 控制和 tunnel 数据目前共用一条分帧连接。
+- 当前是一对一配对；多人会话尚未实现。
+- PING/PONG 已实现，主动心跳调度和独立配对等待超时仍待实现。
+- 协议未提供 TLS；公网部署必须先增加服务身份验证与加密。

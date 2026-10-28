@@ -1,0 +1,41 @@
+/*
+ * File: rdp_sharing_probe.h
+ * Created by: Codex
+ * Created on: 2026-10-28
+ * Purpose: Exercise the Windows RDP Sharing session APIs.
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef SERVER_WIN32_RDP_SHARING_PROBE_H_
+#define SERVER_WIN32_RDP_SHARING_PROBE_H_
+
+#include <windows.h>
+#include <rdpencomapi.h>
+#include <wrl/client.h>
+
+#include <string>
+
+namespace remote
+{
+class RDSSharingProbe
+{
+public:
+	RDSSharingProbe();
+	~RDSSharingProbe();
+
+	HRESULT init();
+	HRESULT open();
+	HRESULT createInvitation(std::wstring *connectionString);
+	void close();
+	bool isOpen() const;
+
+private:
+	RDSSharingProbe(const RDSSharingProbe &) = delete;
+	RDSSharingProbe &operator=(const RDSSharingProbe &) = delete;
+
+	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
+	bool m_isOpen;
+};
+}
+
+#endif // SERVER_WIN32_RDP_SHARING_PROBE_H_

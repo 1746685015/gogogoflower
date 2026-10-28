@@ -1,0 +1,46 @@
+# 需求追踪矩阵
+
+状态定义：
+
+- Not Started：尚未开始。
+- In Progress：已有部分代码或原型，但未满足完整验收。
+- Blocked：有明确外部阻塞。
+- Implemented：代码已实现，但未按完整验收标准实测。
+- Verified：已在记录的环境执行验收并通过。
+
+| 验收 ID | 需求 | 当前状态 | 实现位置 | 当前证据 / 下一验收 |
+| --- | --- | --- | --- | --- |
+| A1 | 三端跑通 | In Progress | `relay-go`、两个 Win32 probe | 三组件可独立构建；尚未端到端跨进程 |
+| A2 | 远程看桌面 | In Progress | Sharing/Viewer probe | 同机 invitation API 回环通过；无画面窗口 |
+| A3 | 远程键鼠 | Not Started | 计划 permission + RDP events | 授权前后对比 |
+| A4 | 侧信道指令 | Not Started | 计划 command task | 请求 ID、授权、结果、审计 |
+| A5 | 工具下发 | Not Started | 计划 transfer/downloader | 校验与用户确认 |
+| B0 | 远程终端 | Not Started | 计划 terminal task | 超时、中断、输出 |
+| B0 | VS 远程调试 | Not Started | 计划 debug workflow | 断点、单步、变量 |
+| B0 | 远程 AI 辅助 | Not Started | 计划 diagnostics workflow | 建议、人工确认、复核 |
+| B1 | 文件传输 | Not Started | 计划 transfer | 双向、校验、续传 |
+| B1 | 文件映射 | Not Started | 待 ADR | 等价方案演示 |
+| B1 | 备份上传 | Not Started | 计划 backup task | 范围确认、校验 |
+| B1 | 权限切换 | Not Started | 计划 permission/session | 低权限与授权重连 |
+| B2 | 录屏 | Not Started | 计划 recorder | 录像与回放 |
+| B2 | 多人同连 | Not Started | 计划 relay session | 两 Client、单控制者 |
+| B2 | 双屏 | Not Started | 计划 display/viewer | 显示器枚举与切换 |
+| B2 | 固定 KEY/常驻 | In Progress | Relay REGISTER | 当前仅内存 KEY；常驻和撤销未实现 |
+| C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
+| C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
+| C3 | 原生 UI | Not Started | 计划 Win32 UI | 当前仅控制台 |
+| C4 | 差环境 | Not Started | compatibility tests | 至少一种受限环境 |
+| C5 | 弱网 | Not Started | weak-network tests | 参数和结果报告 |
+| C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
+| C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED | 协议端有错误码；UI 尚无 |
+| C8 | 中转规模 | In Progress | Relay | 单/多隔离逻辑已有；缺压力数据 |
+
+## M0 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| DOC-001 需求矩阵 | Verified | 本文件 |
+| ARCH-001 架构/状态机 | Verified | `architecture.md`、`protocol.md` |
+| SPIKE-001 RDP Sharing 最小原型 | Verified on this machine | x64/x86 回环 probe exit 0 |
+| BUILD-001 Go/C++ 构建骨架 | Verified | Go test/vet；四种 Windows 构建 |
+| SEC-001 初始威胁模型 | Verified | `security-threat-model.md` |
