@@ -8,6 +8,7 @@
 
 #include <windows.h>
 
+#include "app/client_session_controller.h"
 #include "remote/relay_app_window.h"
 
 int WINAPI wWinMain(
@@ -16,9 +17,11 @@ int WINAPI wWinMain(
 	PWSTR,
 	int showCommand)
 {
+	remote::RDSClientSessionController controller;
 	return remote::RunRelayApplication(
 		instance,
 		showCommand,
-		remote::RDSRelayRole::ClientRelayRole);
+		remote::RDSRelayRole::ClientRelayRole,
+		&controller);
 }
 

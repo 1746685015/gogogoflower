@@ -33,6 +33,15 @@ cmake --build --preset windows-x64-debug
 
 探针只用于开发验证，不应作为常驻服务。
 
+启动真实 M3 UI 时，先启动 Relay，再分别启动 `remote_server.exe` 和 `remote_client.exe`。两端填写相同的非敏感测试配对 KEY；Client 默认只有观看权限。只有被控端用户点击 **Grant control** 后，参与者才会升为键鼠交互权限；点击 **Pause control** 或 **Disconnect** 可立即撤回。
+
+自动化同机验收：
+
+```powershell
+./tools/test-rdp-transport-integration.ps1
+./tools/test-ui-rdp-integration.ps1 -Iterations 3
+```
+
 ## 局域网阶段
 
 在完成端点认证前，仅限受控实验网络：

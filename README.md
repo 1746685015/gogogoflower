@@ -1,6 +1,6 @@
 # Remote Desktop Course Project
 
-这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0 技术可行性验证、可测试的 M1 Relay，以及 M2 原生 Win32 界面和异步 Relay 客户端骨架；跨网 RDP 隧道、权限审批、文件传输等功能仍按里程碑继续开发。
+这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0-M2 工程骨架，以及 M3 的同机 Relay 端到端 RDP 会话、原生 Viewer 承载和控制权限切换。多人会话、命令与文件任务等功能仍按后续里程碑继续开发。
 
 ## 当前状态
 
@@ -16,7 +16,11 @@
 | Viewer COM 创建与本机 invitation 接受 | Verified on this machine | x64/x86 回环探针 |
 | Client/Server 原生图形 UI | Verified on this machine | x64/x86 启停烟测、后台 Relay 联调 |
 | C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
-| 跨网远控闭环 | Not Started | 后续 M3 |
+| Relay 承载真实 RDP 字节流 | Verified on this machine | 自定义 transport 单元测试、双进程探针、三轮 UI 闭环 |
+| invitation 安全转发 | Verified on this machine | Server-only `INVITATION` 控制帧与权限测试 |
+| Client 内嵌 Viewer | Verified on this machine | `AtlAxWin` ActiveX 宿主与 UI 集成验收 |
+| 观看/键鼠权限切换 | Verified on this machine | Server 明确授权与暂停，默认只读 |
+| 局域网/公网双机闭环 | Not Tested | 仍需独立机器和安全部署前置条件 |
 | 多人控制权、文件、命令、录屏 | Not Started | 后续 M4-M6 |
 
 状态定义见 [需求追踪矩阵](docs/requirements-traceability.md)。只有实际运行过验收步骤的项目才标记为 Verified。
@@ -81,9 +85,19 @@ cmake --build --preset windows-x86-release
 ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
 ./tools/test-relay-integration.ps1
 ./tools/test-ui-smoke.ps1
+./tools/test-rdp-transport-integration.ps1
+./tools/test-ui-rdp-integration.ps1 -Iterations 3
 ```
 
-Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 探针完成真实 TCP 配对；UI 烟测会验证两个窗口能够创建并在五秒内优雅关闭。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
+Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 完成真实 TCP 配对。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、已认证参与者、控制授权/撤回和优雅退出，并连续运行三轮。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
+
+## M3 可视证据
+
+下图由同一套 UI 集成脚本生成；配对 KEY 已由密码控件遮蔽。Client 图中的空白区域是 `PrintWindow` 对 ActiveX 图形表面的捕获限制，自动化测试另外验证了 `AtlAxWin` 子窗口和 Server 已认证参与者。
+
+![Server permission evidence](docs/evidence/m3-server-permission.png)
+
+![Client Viewer evidence](docs/evidence/m3-client-viewer.png)
 
 ## 已验证环境
 

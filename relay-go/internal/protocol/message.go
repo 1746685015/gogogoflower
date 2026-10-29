@@ -34,6 +34,7 @@ const (
 	TypeTunnelData
 	TypeClose
 	TypeError
+	TypeInvitation
 )
 
 type Message struct {
@@ -44,7 +45,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeError
+	return messageType >= TypeRegister && messageType <= TypeInvitation
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

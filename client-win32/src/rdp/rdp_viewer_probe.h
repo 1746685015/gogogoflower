@@ -24,7 +24,14 @@ public:
 	~RDSViewerProbe();
 
 	HRESULT init();
+	HRESULT initHosted(HWND parentWindow);
 	HRESULT connect(const std::wstring &connectionString);
+	HRESULT setTransportStream(IRDPSRAPITransportStream *stream);
+	HRESULT connectUsingTransportStream(
+		IRDPSRAPITransportStream *stream,
+		const std::wstring &connectionString,
+		const std::wstring &viewerName);
+	void resize(int width, int height);
 	void disconnect();
 	bool isConnected() const;
 
@@ -33,6 +40,8 @@ private:
 	RDSViewerProbe &operator=(const RDSViewerProbe &) = delete;
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIViewer> m_viewer;
+	HMODULE m_atlModule;
+	HWND m_hostWindow;
 	bool m_isConnected;
 };
 }

@@ -26,6 +26,13 @@ public:
 	HRESULT init();
 	HRESULT open();
 	HRESULT createInvitation(std::wstring *connectionString);
+	HRESULT connectUsingTransportStream(
+		IRDPSRAPITransportStream *stream,
+		const std::wstring &groupName,
+		const std::wstring &attendeeName);
+	HRESULT setAttendeeControlLevel(
+		CTRL_LEVEL controlLevel,
+		int *changedAttendees);
 	void close();
 	bool isOpen() const;
 

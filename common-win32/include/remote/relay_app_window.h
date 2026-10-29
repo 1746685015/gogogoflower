@@ -13,20 +13,28 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "remote/relay_app_controller.h"
 #include "remote/relay_connection.h"
 
 namespace remote
 {
-class RDSRelayAppWindow : public IRDSRelayConnectionObserver
+class RDSRelayAppWindow
+	: public IRDSRelayConnectionObserver
+	, public IRDSRelayInvitationObserver
 {
 public:
-	explicit RDSRelayAppWindow(RDSRelayRole role);
+	RDSRelayAppWindow(
+		RDSRelayRole role,
+		IRDSRelayApplicationController *controller);
 	virtual ~RDSRelayAppWindow() override;
 
 	int init(HINSTANCE instance, int showCommand);
 	int run();
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
+	virtual void onRelayInvitation(
+		const std::vector<std::uint8_t> &invitation) override;
 
 private:
 	RDSRelayAppWindow(const RDSRelayAppWindow &) = delete;
@@ -48,6 +56,8 @@ private:
 	void connectToRelay();
 	void disconnectFromRelay();
 	void handleRelayEvent(const RDSRelayEvent &event);
+	void handleInvitation(std::vector<std::uint8_t> *invitation);
+	void toggleControlPermission();
 	void appendLog(const std::wstring &message);
 	void setConnectionControlsEnabled(bool enabled);
 	void setStatus(const std::wstring &status);
@@ -63,16 +73,20 @@ private:
 	HWND m_keyLabel;
 	HWND m_keyEdit;
 	HWND m_connectButton;
+	HWND m_controlButton;
 	HWND m_statusLabel;
+	HWND m_sessionHost;
 	HWND m_logEdit;
 	int m_dpi;
 	RDSRelayConnection m_connection;
+	IRDSRelayApplicationController *m_controller;
 };
 
 int RunRelayApplication(
 	HINSTANCE instance,
 	int showCommand,
-	RDSRelayRole role);
+	RDSRelayRole role,
+	IRDSRelayApplicationController *controller);
 }
 
 #endif // REMOTE_RELAY_APP_WINDOW_H_

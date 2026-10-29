@@ -60,6 +60,7 @@ type endpoint struct {
 	paired       atomic.Bool
 	registeredAt time.Time
 	known        bool
+	serverRole   bool
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -181,6 +182,12 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 		})
 	case protocol.TypeTunnelData:
 		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeInvitation:
+		if !currentEndpoint.serverRole {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only the server endpoint can send an invitation")
+			return nil
+		}
+		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeClose:
 		server.notifyPeer(currentEndpoint, message)
 		return errCloseRequested
@@ -210,6 +217,7 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 	}
 
 	currentEndpoint.known = true
+	currentEndpoint.serverRole = true
 	currentEndpoint.registeredAt = time.Now()
 	return currentEndpoint.send(server.config, protocol.Message{
 		Type:      protocol.TypeRegisterOK,

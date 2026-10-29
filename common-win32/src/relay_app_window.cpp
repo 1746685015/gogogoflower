@@ -9,21 +9,28 @@
 #include "remote/relay_app_window.h"
 
 #include <windows.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
+#include <iomanip>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#include "remote/com_apartment.h"
 
 namespace
 {
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"RDSRelayApplicationWindow";
 constexpr UINT RELAY_EVENT_MESSAGE = WM_APP + 1U;
+constexpr UINT RELAY_INVITATION_MESSAGE = WM_APP + 2U;
 constexpr int CONNECT_CONTROL_ID = 1001;
+constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
 constexpr int DISCONNECT_MENU_ID = 2003;
@@ -49,11 +56,21 @@ void ApplyDefaultFont(HWND window)
 		reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
 		TRUE);
 }
+
+std::wstring HresultMessage(const wchar_t *operation, HRESULT result)
+{
+	std::wostringstream message;
+	message << operation << L" failed with HRESULT 0x"
+		<< std::hex << std::uppercase << static_cast<unsigned long>(result) << L".";
+	return message.str();
+}
 }
 
 namespace remote
 {
-RDSRelayAppWindow::RDSRelayAppWindow(RDSRelayRole role)
+RDSRelayAppWindow::RDSRelayAppWindow(
+	RDSRelayRole role,
+	IRDSRelayApplicationController *controller)
 	: m_role(role)
 	, m_instance(nullptr)
 	, m_window(nullptr)
@@ -64,15 +81,21 @@ RDSRelayAppWindow::RDSRelayAppWindow(RDSRelayRole role)
 	, m_keyLabel(nullptr)
 	, m_keyEdit(nullptr)
 	, m_connectButton(nullptr)
+	, m_controlButton(nullptr)
 	, m_statusLabel(nullptr)
+	, m_sessionHost(nullptr)
 	, m_logEdit(nullptr)
 	, m_dpi(96)
 	, m_connection(this)
+	, m_controller(controller)
 {
+	m_connection.setInvitationObserver(this);
 }
 
 RDSRelayAppWindow::~RDSRelayAppWindow()
 {
+	if (m_controller != nullptr)
+		m_controller->stop();
 	m_connection.stop();
 }
 
@@ -122,6 +145,12 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 	}
 	if (!createControls() || !createApplicationMenu())
 		return static_cast<int>(GetLastError());
+	if (m_controller != nullptr)
+	{
+		const HRESULT result = m_controller->initialize(m_sessionHost);
+		if (FAILED(result))
+			return static_cast<int>(result);
+	}
 
 	ShowWindow(m_window, showCommand);
 	UpdateWindow(m_window);
@@ -154,6 +183,19 @@ void RDSRelayAppWindow::onRelayEvent(const RDSRelayEvent &event)
 		0,
 		reinterpret_cast<LPARAM>(eventCopy.get())) != FALSE)
 		eventCopy.release();
+}
+
+void RDSRelayAppWindow::onRelayInvitation(
+	const std::vector<std::uint8_t> &invitation)
+{
+	std::unique_ptr<std::vector<std::uint8_t>> invitationCopy =
+		std::make_unique<std::vector<std::uint8_t>>(invitation);
+	if (PostMessageW(
+		m_window,
+		RELAY_INVITATION_MESSAGE,
+		0,
+		reinterpret_cast<LPARAM>(invitationCopy.get())) != FALSE)
+		invitationCopy.release();
 }
 
 LRESULT CALLBACK RDSRelayAppWindow::windowProcedure(
@@ -191,6 +233,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		const int command = LOWORD(wordParameter);
 		if (command == CONNECT_CONTROL_ID || command == CONNECT_MENU_ID)
 			toggleConnection();
+		else if (command == CONTROL_PERMISSION_ID)
+			toggleControlPermission();
 		else if (command == DISCONNECT_MENU_ID)
 			disconnectFromRelay();
 		else if (command == EXIT_MENU_ID)
@@ -216,10 +260,19 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			handleRelayEvent(*event);
 		return 0;
 	}
+	case RELAY_INVITATION_MESSAGE:
+	{
+		std::unique_ptr<std::vector<std::uint8_t>> invitation(
+			reinterpret_cast<std::vector<std::uint8_t> *>(longParameter));
+		handleInvitation(invitation.get());
+		return 0;
+	}
 	case WM_CLOSE:
 		DestroyWindow(m_window);
 		return 0;
 	case WM_DESTROY:
+		if (m_controller != nullptr)
+			m_controller->stop();
 		m_connection.stop();
 		PostQuitMessage(0);
 		return 0;
@@ -259,8 +312,19 @@ bool RDSRelayAppWindow::createControls()
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONNECT_CONTROL_ID)),
 		m_instance,
 		nullptr);
+	m_controlButton = CreateWindowExW(
+		0, L"BUTTON", L"Grant control",
+		WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		0, 0, 0, 0, m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONTROL_PERMISSION_ID)),
+		m_instance,
+		nullptr);
 	m_statusLabel = CreateWindowExW(
 		0, L"STATIC", L"Disconnected", WS_CHILD | WS_VISIBLE | SS_LEFT,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_sessionHost = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"STATIC", L"Waiting for a remote desktop session...",
+		WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_CENTER,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_logEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -268,7 +332,7 @@ bool RDSRelayAppWindow::createControls()
 			| ES_AUTOVSCROLL | ES_READONLY,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 
-	const std::array<HWND, 9> controls = {
+	const std::array<HWND, 11> controls = {
 		m_addressLabel,
 		m_addressEdit,
 		m_portLabel,
@@ -276,7 +340,9 @@ bool RDSRelayAppWindow::createControls()
 		m_keyLabel,
 		m_keyEdit,
 		m_connectButton,
+		m_controlButton,
 		m_statusLabel,
+		m_sessionHost,
 		m_logEdit
 	};
 	if (std::any_of(controls.begin(), controls.end(), [](HWND control) {
@@ -286,6 +352,8 @@ bool RDSRelayAppWindow::createControls()
 
 	for (HWND control : controls)
 		ApplyDefaultFont(control);
+	if (m_controller != nullptr && m_controller->supportsControlToggle())
+		ShowWindow(m_controlButton, SW_SHOW);
 	SendMessageW(m_addressEdit, EM_SETLIMITTEXT, 255, 0);
 	SendMessageW(m_portEdit, EM_SETLIMITTEXT, 5, 0);
 	SendMessageW(m_keyEdit, EM_SETLIMITTEXT, 128, 0);
@@ -358,8 +426,40 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 	MoveWindow(m_connectButton, x, editY, buttonWidth, editHeight, TRUE);
 
 	const int statusY = editY + editHeight + margin;
-	MoveWindow(m_statusLabel, margin, statusY, width - 2 * margin, labelHeight, TRUE);
-	const int logY = statusY + labelHeight + margin;
+	const bool showControlButton = m_controller != nullptr
+		&& m_controller->supportsControlToggle();
+	const int controlWidth = showControlButton ? scaled(120) : 0;
+	MoveWindow(
+		m_statusLabel,
+		margin,
+		statusY,
+		std::max(0, width - 2 * margin - controlWidth - (showControlButton ? margin : 0)),
+		labelHeight,
+		TRUE);
+	if (showControlButton)
+	{
+		MoveWindow(
+			m_controlButton,
+			std::max(margin, width - margin - controlWidth),
+			statusY - scaled(3),
+			controlWidth,
+			editHeight,
+			TRUE);
+	}
+
+	const int sessionY = statusY + editHeight + margin;
+	const int logHeight = (std::min)(scaled(150), (std::max)(scaled(90), height / 4));
+	const int logY = (std::max)(sessionY, height - margin - logHeight);
+	const int sessionHeight = (std::max)(0, logY - sessionY - margin);
+	MoveWindow(
+		m_sessionHost,
+		margin,
+		sessionY,
+		(std::max)(0, width - 2 * margin),
+		sessionHeight,
+		TRUE);
+	if (m_controller != nullptr)
+		m_controller->resize((std::max)(0, width - 2 * margin), sessionHeight);
 	MoveWindow(
 		m_logEdit,
 		margin,
@@ -413,6 +513,8 @@ void RDSRelayAppWindow::connectToRelay()
 
 void RDSRelayAppWindow::disconnectFromRelay()
 {
+	if (m_controller != nullptr)
+		m_controller->stop();
 	m_connection.stop();
 	setConnectionControlsEnabled(true);
 	SetWindowTextW(
@@ -425,14 +527,72 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 {
 	appendLog(event.message);
 	setStatus(event.message);
-	if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
+	if (event.type == RDSRelayEventType::PairedRelayEventType
+		&& m_controller != nullptr)
 	{
+		const HRESULT result = m_controller->onPaired(&m_connection);
+		if (FAILED(result))
+		{
+			appendLog(HresultMessage(L"RDP session setup", result));
+			setStatus(L"RDP session setup failed.");
+		}
+		else
+		{
+			appendLog(L"RDP transport is ready.");
+			setStatus(L"Remote desktop transport is ready.");
+		}
+	}
+	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
+	{
+		if (m_controller != nullptr)
+			m_controller->stop();
 		m_connection.stop();
 		setConnectionControlsEnabled(true);
 		SetWindowTextW(
 			m_connectButton,
 			m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
 	}
+}
+
+void RDSRelayAppWindow::handleInvitation(
+	std::vector<std::uint8_t> *invitation)
+{
+	if (invitation == nullptr)
+		return;
+
+	HRESULT result = E_NOTIMPL;
+	if (m_controller != nullptr)
+		result = m_controller->onInvitation(&m_connection, *invitation);
+	if (!invitation->empty())
+		SecureZeroMemory(invitation->data(), invitation->size());
+	invitation->clear();
+
+	if (FAILED(result))
+	{
+		appendLog(L"RDP invitation was rejected or could not be opened.");
+		setStatus(L"Remote desktop connection failed.");
+		return;
+	}
+	appendLog(L"RDP Viewer connected through the Relay transport.");
+	setStatus(L"Remote desktop connected (view-only by default).");
+}
+
+void RDSRelayAppWindow::toggleControlPermission()
+{
+	if (m_controller == nullptr || !m_controller->supportsControlToggle())
+		return;
+
+	std::wstring status;
+	std::wstring nextButtonLabel;
+	const HRESULT result = m_controller->toggleControl(&status, &nextButtonLabel);
+	if (FAILED(result))
+	{
+		appendLog(L"No connected viewer is available for a permission change.");
+		return;
+	}
+	appendLog(status);
+	setStatus(status);
+	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
 }
 
 void RDSRelayAppWindow::appendLog(const std::wstring &message)
@@ -466,10 +626,15 @@ int RDSRelayAppWindow::scaled(int value) const
 int RunRelayApplication(
 	HINSTANCE instance,
 	int showCommand,
-	RDSRelayRole role)
+	RDSRelayRole role,
+	IRDSRelayApplicationController *controller)
 {
 	SetProcessDPIAware();
-	RDSRelayAppWindow application(role);
+	RDSComApartment apartment(COINIT_APARTMENTTHREADED);
+	if (!apartment.isInitialized())
+		return static_cast<int>(apartment.result());
+
+	RDSRelayAppWindow application(role, controller);
 	const int result = application.init(instance, showCommand);
 	if (result != ERROR_SUCCESS)
 	{

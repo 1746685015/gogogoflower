@@ -1,0 +1,40 @@
+/*
+ * File: relay_app_controller.h
+ * Created by: Codex
+ * Created on: 2026-10-29
+ * Purpose: Define role-specific RDP session hooks for the shared Win32 window.
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef REMOTE_RELAY_APP_CONTROLLER_H_
+#define REMOTE_RELAY_APP_CONTROLLER_H_
+
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+#include "remote/relay_connection.h"
+
+namespace remote
+{
+class IRDSRelayApplicationController
+{
+public:
+	virtual ~IRDSRelayApplicationController();
+
+	virtual HRESULT initialize(HWND sessionHost) = 0;
+	virtual HRESULT onPaired(RDSRelayConnection *connection) = 0;
+	virtual HRESULT onInvitation(
+		RDSRelayConnection *connection,
+		const std::vector<std::uint8_t> &invitation) = 0;
+	virtual void stop() = 0;
+	virtual void resize(int width, int height) = 0;
+	virtual bool supportsControlToggle() const = 0;
+	virtual HRESULT toggleControl(
+		std::wstring *status,
+		std::wstring *nextButtonLabel) = 0;
+};
+}
+
+#endif // REMOTE_RELAY_APP_CONTROLLER_H_

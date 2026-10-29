@@ -28,3 +28,7 @@
 - 公网、局域网双机和弱网场景。
 
 因此当前不能宣称“已支持 Windows 7+ 全系列”。后续需要在实际目标环境逐项追加日期、commit、构建和运行证据。
+
+## M3 API 边界
+
+当前端到端 transport 使用 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`。该接口的系统最低版本是 Windows 10 / Windows Server 2016，因此虽然工程仍能生成 x86/x64 目标，M3 远控闭环不能据此宣称兼容 Windows 7。Windows 7 需要另行实现本地 TCP bridge/invitation 地址映射并在真实系统验收。

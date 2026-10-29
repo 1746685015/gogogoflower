@@ -31,7 +31,8 @@ enum class RDSRelayMessageType : std::uint16_t
 	PongRelayMessageType,
 	TunnelDataRelayMessageType,
 	CloseRelayMessageType,
-	ErrorRelayMessageType
+	ErrorRelayMessageType,
+	InvitationRelayMessageType
 };
 
 enum class RDSRelayProtocolResult

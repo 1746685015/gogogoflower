@@ -10,9 +10,9 @@
 
 | 验收 ID | 需求 | 当前状态 | 实现位置 | 当前证据 / 下一验收 |
 | --- | --- | --- | --- | --- |
-| A1 | 三端跑通 | In Progress | `relay-go`、`remote_client`、`remote_server` | 两个 C++ 端点已通过真实 Relay 配对；RDP 数据尚未接入 |
-| A2 | 远程看桌面 | In Progress | Sharing/Viewer probe | 同机 invitation API 回环通过；无画面窗口 |
-| A3 | 远程键鼠 | Not Started | 计划 permission + RDP events | 授权前后对比 |
+| A1 | 三端跑通 | Verified on this machine | `relay-go`、`remote_client`、`remote_server` | 三轮独立进程 UI + Relay + RDP 闭环；未做双机公网 |
+| A2 | 远程看桌面 | Implemented | hosted Viewer + RDP transport | ActiveX 与已认证参与者已自动验证；仍需人工画面截图 |
+| A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
 | A4 | 侧信道指令 | Not Started | 计划 command task | 请求 ID、授权、结果、审计 |
 | A5 | 工具下发 | Not Started | 计划 transfer/downloader | 校验与用户确认 |
 | B0 | 远程终端 | Not Started | 计划 terminal task | 超时、中断、输出 |
@@ -67,4 +67,15 @@
 | 后台 Winsock 生命周期 | Verified on this machine | 双端 Relay 集成探针与窗口关闭烟测 |
 | C++/Go 协议兼容 | Verified on this machine | `relay_protocol_tests` 和真实 TCP 配对 |
 | x64/x86 Debug/Release | Verified on this machine | 2026-10-28 本机构建矩阵 |
-| 可视截图 | Blocked | computer-use 拒绝启动本地新编译程序；需人工补录 |
+| 可视截图 | Verified on this machine | `docs/evidence/`；KEY 已遮蔽，ActiveX 像素表面受 `PrintWindow` 限制 |
+
+## M3 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| invitation 经控制通道传递 | Verified on this machine | `INVITATION` 仅允许 Server；Go/C++ 测试 |
+| RDP 字节经 Relay 双向传输 | Verified on this machine | `test-rdp-transport-integration.ps1` |
+| Client 内嵌 Viewer | Verified on this machine | UI 脚本检查 `AtlAxWin` 子窗口 |
+| 观看/控制分离 | Verified on this machine | 默认只读，Server 授权后可交互，再暂停为只读 |
+| 连续重连与资源释放 | Verified on this machine | `test-ui-rdp-integration.ps1 -Iterations 3` |
+| 局域网/公网双机 | Not Started | 需要独立机器和安全传输前置项 |

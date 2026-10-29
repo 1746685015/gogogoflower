@@ -149,6 +149,10 @@ RDSRelayEvent::RDSRelayEvent(
 
 IRDSRelayConnectionObserver::~IRDSRelayConnectionObserver() = default;
 
+IRDSRelayDataObserver::~IRDSRelayDataObserver() = default;
+
+IRDSRelayInvitationObserver::~IRDSRelayInvitationObserver() = default;
+
 class RDSRelayConnection::RDSRelayConnectionData
 {
 public:
@@ -162,6 +166,10 @@ public:
 		const std::wstring &key);
 	void stop();
 	bool isRunning() const;
+	void setDataObserver(IRDSRelayDataObserver *observer);
+	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
+	int sendTunnelData(const std::vector<std::uint8_t> &data);
+	int sendInvitation(const std::vector<std::uint8_t> &invitation);
 
 private:
 	RDSRelayConnectionData(const RDSRelayConnectionData &) = delete;
@@ -185,14 +193,19 @@ private:
 	std::atomic<bool> m_running;
 	std::atomic<bool> m_stopRequested;
 	mutable std::mutex m_socketMutex;
+	mutable std::mutex m_sendMutex;
+	mutable std::mutex m_dataObserverMutex;
 	SOCKET m_socket;
 	std::thread m_worker;
 	RDSRelayRole m_role;
 	std::wstring m_host;
 	std::uint16_t m_port;
 	std::wstring m_key;
-	std::uint64_t m_nextRequestId;
+	std::atomic<std::uint64_t> m_nextRequestId;
+	std::atomic<bool> m_paired;
 	std::array<std::uint8_t, 16> m_sessionId;
+	IRDSRelayDataObserver *m_dataObserver;
+	IRDSRelayInvitationObserver *m_invitationObserver;
 };
 
 RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
@@ -201,6 +214,8 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_running(false)
 	, m_stopRequested(false)
 	, m_socketMutex()
+	, m_sendMutex()
+	, m_dataObserverMutex()
 	, m_socket(INVALID_SOCKET)
 	, m_worker()
 	, m_role(RDSRelayRole::ClientRelayRole)
@@ -208,7 +223,10 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_port(0)
 	, m_key()
 	, m_nextRequestId(1)
+	, m_paired(false)
 	, m_sessionId()
+	, m_dataObserver(nullptr)
+	, m_invitationObserver(nullptr)
 {
 }
 
@@ -235,6 +253,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_port = port;
 	m_key = key;
 	m_nextRequestId = 1;
+	m_paired.store(false);
 	m_sessionId.fill(0);
 	m_stopRequested.store(false);
 	m_running.store(true);
@@ -262,6 +281,54 @@ void RDSRelayConnection::RDSRelayConnectionData::stop()
 bool RDSRelayConnection::RDSRelayConnectionData::isRunning() const
 {
 	return m_running.load();
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::setDataObserver(
+	IRDSRelayDataObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	m_dataObserver = observer;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::setInvitationObserver(
+	IRDSRelayInvitationObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	m_invitationObserver = observer;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
+	const std::vector<std::uint8_t> &data)
+{
+	if (data.empty() || data.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+		return WSAEMSGSIZE;
+	if (!m_paired.load())
+		return WSAENOTCONN;
+
+	RDSRelayFrame frame;
+	frame.type = RDSRelayMessageType::TunnelDataRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	frame.sessionId = m_sessionId;
+	frame.payload = data;
+	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendInvitation(
+	const std::vector<std::uint8_t> &invitation)
+{
+	if (invitation.empty() || invitation.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+		return WSAEMSGSIZE;
+	if (m_role != RDSRelayRole::ServerRelayRole)
+		return WSAEACCES;
+	if (!m_paired.load())
+		return WSAENOTCONN;
+
+	RDSRelayFrame frame;
+	frame.type = RDSRelayMessageType::InvitationRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	frame.sessionId = m_sessionId;
+	frame.payload = invitation;
+	return sendFrame(frame);
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::run()
@@ -296,6 +363,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 	}
 
 	closeSocket();
+	m_paired.store(false);
 	WSACleanup();
 	m_running.store(false);
 	notify(RDSRelayEventType::DisconnectedRelayEventType, L"Relay connection closed.");
@@ -480,13 +548,25 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		break;
 	case RDSRelayMessageType::PairOkRelayMessageType:
 		m_sessionId = frame.sessionId;
+		m_paired.store(true);
 		notify(RDSRelayEventType::PairedRelayEventType, L"Relay pairing completed.");
 		break;
 	case RDSRelayMessageType::PongRelayMessageType:
 		break;
 	case RDSRelayMessageType::TunnelDataRelayMessageType:
-		notify(RDSRelayEventType::StatusRelayEventType, L"Tunnel data received.");
+	{
+		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+		if (m_dataObserver != nullptr)
+			m_dataObserver->onRelayData(frame.payload);
 		break;
+	}
+	case RDSRelayMessageType::InvitationRelayMessageType:
+	{
+		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+		if (m_invitationObserver != nullptr)
+			m_invitationObserver->onRelayInvitation(frame.payload);
+		break;
+	}
 	case RDSRelayMessageType::PairFailedRelayMessageType:
 	case RDSRelayMessageType::ErrorRelayMessageType:
 		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
@@ -504,6 +584,7 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 
 int RDSRelayConnection::RDSRelayConnectionData::sendFrame(const RDSRelayFrame &frame)
 {
+	std::lock_guard<std::mutex> lock(m_sendMutex);
 	std::vector<std::uint8_t> encodedFrame;
 	const RDSRelayProtocolResult result = EncodeRelayFrame(
 		frame,
@@ -655,5 +736,27 @@ void RDSRelayConnection::stop()
 bool RDSRelayConnection::isRunning() const
 {
 	return m_data->isRunning();
+}
+
+void RDSRelayConnection::setDataObserver(IRDSRelayDataObserver *observer)
+{
+	m_data->setDataObserver(observer);
+}
+
+void RDSRelayConnection::setInvitationObserver(
+	IRDSRelayInvitationObserver *observer)
+{
+	m_data->setInvitationObserver(observer);
+}
+
+int RDSRelayConnection::sendTunnelData(const std::vector<std::uint8_t> &data)
+{
+	return m_data->sendTunnelData(data);
+}
+
+int RDSRelayConnection::sendInvitation(
+	const std::vector<std::uint8_t> &invitation)
+{
+	return m_data->sendInvitation(invitation);
 }
 }

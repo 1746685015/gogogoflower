@@ -34,6 +34,7 @@
 | 8 | TUNNEL_DATA | 已配对端点 ↔ Relay | 不透明字节 |
 | 9 | CLOSE | 双向 | 空 |
 | 10 | ERROR | Relay → Endpoint | 错误 JSON |
+| 11 | INVITATION | Server → Relay → Client | 不透明 UTF-8 invitation；禁止记录 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
 
@@ -59,7 +60,7 @@ Client：
 Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 ```
 
-配对后 `TUNNEL_DATA` 的 session ID 必须完全一致，否则返回 `SESSION_MISMATCH`，且数据不会转发。任何一端断开会移除双方会话并关闭对端连接。
+配对后 `TUNNEL_DATA` 和 `INVITATION` 的 session ID 必须完全一致，否则返回 `SESSION_MISMATCH`，且数据不会转发。`INVITATION` 仅允许 Server 发送；Client 伪造该消息会收到 `NOT_AUTHORIZED`。任何一端断开会移除双方会话并关闭对端连接。
 
 ## 心跳与超时
 
@@ -73,5 +74,6 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 
 - 控制和 tunnel 数据目前共用一条分帧连接。
 - 当前是一对一配对；多人会话尚未实现。
-- Relay 已支持 PING/PONG；Client/Server 的主动心跳调度将在 M2 网络模块实现。
+- Relay 和 C++ Client/Server 已支持主动 PING/PONG。
+- `INVITATION` 与 `TUNNEL_DATA` 已接入 M3 RDP transport；Relay 不记录或解析其内容。
 - 协议未提供 TLS；公网部署必须先增加服务身份验证与加密。

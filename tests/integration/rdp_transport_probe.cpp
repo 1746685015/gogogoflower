@@ -1,0 +1,408 @@
+/*
+ * File: rdp_transport_probe.cpp
+ * Created by: Codex
+ * Created on: 2026-10-28
+ * Purpose: Verify RDP Sharing can exchange protocol bytes through the Relay transport stream.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <windows.h>
+#include <wrl/client.h>
+#include <wrl/implements.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "rdp/rdp_sharing_probe.h"
+#include "rdp/rdp_viewer_probe.h"
+#include "remote/com_apartment.h"
+#include "remote/rdp_transport_stream.h"
+#include "remote/relay_connection.h"
+
+namespace
+{
+class RDSRdpRelayObserver final
+	: public remote::IRDSRelayConnectionObserver
+	, public remote::IRDSRelayInvitationObserver
+{
+public:
+	RDSRdpRelayObserver();
+	virtual ~RDSRdpRelayObserver() override;
+
+	virtual void onRelayEvent(const remote::RDSRelayEvent &event) override;
+	virtual void onRelayInvitation(
+		const std::vector<std::uint8_t> &invitation) override;
+	bool isPaired() const;
+	bool hasFailed() const;
+	bool hasInvitation() const;
+	std::vector<std::uint8_t> takeInvitation();
+
+private:
+	std::atomic<bool> m_paired;
+	std::atomic<bool> m_failed;
+	mutable std::mutex m_mutex;
+	std::vector<std::uint8_t> m_invitation;
+};
+
+RDSRdpRelayObserver::RDSRdpRelayObserver()
+	: m_paired(false)
+	, m_failed(false)
+	, m_mutex()
+	, m_invitation()
+{
+}
+
+void RDSRdpRelayObserver::onRelayInvitation(
+	const std::vector<std::uint8_t> &invitation)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_invitation = invitation;
+}
+
+RDSRdpRelayObserver::~RDSRdpRelayObserver() = default;
+
+void RDSRdpRelayObserver::onRelayEvent(const remote::RDSRelayEvent &event)
+{
+	if (event.type == remote::RDSRelayEventType::PairedRelayEventType)
+		m_paired.store(true);
+	else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
+		m_failed.store(true);
+	else if (event.type == remote::RDSRelayEventType::DisconnectedRelayEventType
+		&& !m_paired.load())
+		m_failed.store(true);
+}
+
+bool RDSRdpRelayObserver::isPaired() const
+{
+	return m_paired.load();
+}
+
+bool RDSRdpRelayObserver::hasFailed() const
+{
+	return m_failed.load();
+}
+
+bool RDSRdpRelayObserver::hasInvitation() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return !m_invitation.empty();
+}
+
+std::vector<std::uint8_t> RDSRdpRelayObserver::takeInvitation()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	std::vector<std::uint8_t> invitation;
+	invitation.swap(m_invitation);
+	return invitation;
+}
+
+bool ParsePort(const wchar_t *text, std::uint16_t *port)
+{
+	if (text == nullptr || port == nullptr)
+		return false;
+	wchar_t *end = nullptr;
+	const unsigned long parsedPort = std::wcstoul(text, &end, 10);
+	if (end == text || *end != L'\0' || parsedPort == 0 || parsedPort > 65535)
+		return false;
+	*port = static_cast<std::uint16_t>(parsedPort);
+	return true;
+}
+
+bool WaitWithMessages(
+	const std::function<bool()> &completed,
+	const std::function<bool()> &failed,
+	std::chrono::seconds timeout)
+{
+	const std::chrono::steady_clock::time_point deadline =
+		std::chrono::steady_clock::now() + timeout;
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		if (completed())
+			return true;
+		if (failed())
+			return false;
+
+		MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+		MSG message = {};
+		while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&message);
+			DispatchMessageW(&message);
+		}
+	}
+	return completed();
+}
+
+void PrintFailure(const wchar_t *operation, HRESULT result)
+{
+	std::wcerr << operation << L" failed with HRESULT 0x"
+		<< std::hex << std::uppercase << static_cast<unsigned long>(result) << L"\n";
+}
+
+bool WideToUtf8(const std::wstring &value, std::vector<std::uint8_t> *utf8Value)
+{
+	if (utf8Value == nullptr || value.empty())
+		return false;
+	const int requiredSize = WideCharToMultiByte(
+		CP_UTF8,
+		WC_ERR_INVALID_CHARS,
+		value.data(),
+		static_cast<int>(value.size()),
+		nullptr,
+		0,
+		nullptr,
+		nullptr);
+	if (requiredSize <= 0)
+		return false;
+	utf8Value->resize(static_cast<std::size_t>(requiredSize));
+	return WideCharToMultiByte(
+		CP_UTF8,
+		WC_ERR_INVALID_CHARS,
+		value.data(),
+		static_cast<int>(value.size()),
+		reinterpret_cast<char *>(utf8Value->data()),
+		requiredSize,
+		nullptr,
+		nullptr) == requiredSize;
+}
+
+bool Utf8ToWide(const std::vector<std::uint8_t> &value, std::wstring *wideValue)
+{
+	if (wideValue == nullptr || value.empty())
+		return false;
+	const char *text = reinterpret_cast<const char *>(value.data());
+	const int textSize = static_cast<int>(value.size());
+	const int requiredSize = MultiByteToWideChar(
+		CP_UTF8,
+		MB_ERR_INVALID_CHARS,
+		text,
+		textSize,
+		nullptr,
+		0);
+	if (requiredSize <= 0)
+		return false;
+	wideValue->resize(static_cast<std::size_t>(requiredSize));
+	return MultiByteToWideChar(
+		CP_UTF8,
+		MB_ERR_INVALID_CHARS,
+		text,
+		textSize,
+		wideValue->data(),
+		requiredSize) == requiredSize;
+}
+
+void ClearSensitiveBytes(std::vector<std::uint8_t> *value)
+{
+	if (value == nullptr || value->empty())
+		return;
+	SecureZeroMemory(value->data(), value->size());
+	value->clear();
+}
+
+void ClearSensitiveString(std::wstring *value)
+{
+	if (value == nullptr || value->empty())
+		return;
+	SecureZeroMemory(value->data(), value->size() * sizeof(wchar_t));
+	value->clear();
+}
+}
+
+int wmain(int argumentCount, wchar_t *arguments[])
+{
+	if (argumentCount != 5)
+	{
+		std::wcerr << L"Usage: rdp_transport_probe <server|client> <host> <port> <test-key>\n";
+		return 1;
+	}
+
+	remote::RDSRelayRole role;
+	const std::wstring roleText(arguments[1]);
+	if (roleText == L"server")
+		role = remote::RDSRelayRole::ServerRelayRole;
+	else if (roleText == L"client")
+		role = remote::RDSRelayRole::ClientRelayRole;
+	else
+		return 2;
+
+	std::uint16_t port = 0;
+	if (!ParsePort(arguments[3], &port))
+		return 3;
+
+	remote::RDSComApartment apartment(COINIT_APARTMENTTHREADED);
+	if (!apartment.isInitialized())
+	{
+		PrintFailure(L"CoInitializeEx", apartment.result());
+		return 4;
+	}
+
+	RDSRdpRelayObserver observer;
+	remote::RDSRelayConnection connection(&observer);
+	connection.setInvitationObserver(&observer);
+	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
+		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&connection);
+	if (!stream)
+		return 7;
+	const int startResult = connection.start(role, arguments[2], port, arguments[4]);
+	if (startResult != ERROR_SUCCESS)
+		return 8;
+
+	const bool paired = WaitWithMessages(
+		[&observer]() { return observer.isPaired(); },
+		[&observer]() { return observer.hasFailed(); },
+		std::chrono::seconds(10));
+	if (!paired)
+	{
+		stream->detachConnection();
+		connection.stop();
+		return 9;
+	}
+
+	remote::RDSSharingProbe sharingProbe;
+	remote::RDSViewerProbe viewerProbe;
+	HWND viewerParent = nullptr;
+	HRESULT result = S_OK;
+	if (role == remote::RDSRelayRole::ServerRelayRole)
+		result = sharingProbe.init();
+	else
+	{
+		viewerParent = CreateWindowExW(
+			0,
+			L"STATIC",
+			L"RDP transport probe host",
+			WS_OVERLAPPED,
+			CW_USEDEFAULT,
+			CW_USEDEFAULT,
+			800,
+			600,
+			nullptr,
+			nullptr,
+			GetModuleHandleW(nullptr),
+			nullptr);
+		if (viewerParent == nullptr)
+			result = HRESULT_FROM_WIN32(GetLastError());
+		else
+			result = viewerProbe.initHosted(viewerParent);
+	}
+	if (FAILED(result))
+	{
+		PrintFailure(L"RDP COM initialization", result);
+		stream->detachConnection();
+		connection.stop();
+		return 5;
+	}
+	std::wcerr << L"RDP COM host initialized.\n";
+	if (role == remote::RDSRelayRole::ServerRelayRole)
+	{
+		result = sharingProbe.open();
+		if (FAILED(result))
+		{
+			PrintFailure(L"IRDPSRAPISharingSession::Open", result);
+			stream->detachConnection();
+			connection.stop();
+			return 6;
+		}
+	}
+
+	std::wstring connectionString;
+	if (role == remote::RDSRelayRole::ServerRelayRole)
+	{
+		result = sharingProbe.createInvitation(&connectionString);
+		std::vector<std::uint8_t> encodedInvitation;
+		if (FAILED(result) || !WideToUtf8(connectionString, &encodedInvitation))
+		{
+			ClearSensitiveString(&connectionString);
+			stream->detachConnection();
+			connection.stop();
+			return 12;
+		}
+		ClearSensitiveString(&connectionString);
+		const int invitationResult = connection.sendInvitation(encodedInvitation);
+		ClearSensitiveBytes(&encodedInvitation);
+		if (invitationResult != ERROR_SUCCESS)
+		{
+			stream->detachConnection();
+			connection.stop();
+			return 12;
+		}
+	}
+	else
+	{
+		const bool invitationReceived = WaitWithMessages(
+			[&observer]() { return observer.hasInvitation(); },
+			[&observer]() { return observer.hasFailed(); },
+			std::chrono::seconds(10));
+		std::vector<std::uint8_t> encodedInvitation = observer.takeInvitation();
+		if (!invitationReceived || !Utf8ToWide(encodedInvitation, &connectionString))
+		{
+			ClearSensitiveBytes(&encodedInvitation);
+			stream->detachConnection();
+			connection.stop();
+			return 12;
+		}
+		ClearSensitiveBytes(&encodedInvitation);
+	}
+
+	if (role == remote::RDSRelayRole::ServerRelayRole)
+	{
+		result = sharingProbe.connectUsingTransportStream(
+			stream.Get(),
+			L"RelayViewers",
+			L"RelayViewer");
+	}
+	else
+	{
+		result = viewerProbe.connectUsingTransportStream(
+			stream.Get(),
+			connectionString,
+			L"RelayViewer");
+	}
+	ClearSensitiveString(&connectionString);
+	if (FAILED(result))
+	{
+		PrintFailure(L"RDP custom transport connection", result);
+		stream->detachConnection();
+		connection.stop();
+		return 10;
+	}
+	std::wcerr << L"RDP custom transport accepted.\n";
+
+	const bool exchangedRdpBytes = WaitWithMessages(
+		[&stream]() {
+			return stream->bytesSent() > 0 && stream->bytesReceived() > 0;
+		},
+		[&observer]() { return observer.hasFailed(); },
+		std::chrono::seconds(20));
+	std::wcerr << L"RDP byte wait completed; sent=" << stream->bytesSent()
+		<< L", received=" << stream->bytesReceived() << L".\n";
+
+	std::wcerr << L"Disconnecting RDP objects.\n";
+	viewerProbe.disconnect();
+	std::wcerr << L"Viewer disconnected.\n";
+	if (viewerParent != nullptr)
+		DestroyWindow(viewerParent);
+	sharingProbe.close();
+	std::wcerr << L"Sharing session closed.\n";
+	stream->Close();
+	stream->detachConnection();
+	connection.stop();
+	std::wcerr << L"Relay transport stopped.\n";
+	if (!exchangedRdpBytes)
+	{
+		std::wcerr << L"RDP stack did not exchange bidirectional transport bytes; sent="
+			<< stream->bytesSent() << L", received=" << stream->bytesReceived() << L".\n";
+		return 11;
+	}
+
+	std::wcout << L"RDP Relay transport probe passed; bytes sent="
+		<< stream->bytesSent() << L", received=" << stream->bytesReceived() << L".\n";
+	return 0;
+}

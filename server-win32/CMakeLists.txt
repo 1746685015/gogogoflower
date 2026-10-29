@@ -1,19 +1,29 @@
-add_executable(rdp_host_probe
-	src/app/main.cpp
+add_library(remote_rdp_host STATIC
 	src/rdp/rdp_sharing_probe.cpp
 	src/rdp/rdp_sharing_probe.h
 )
 
-target_include_directories(rdp_host_probe PRIVATE src)
+target_include_directories(remote_rdp_host PUBLIC src)
+target_compile_definitions(remote_rdp_host PUBLIC UNICODE _UNICODE)
+target_compile_options(remote_rdp_host PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(remote_rdp_host PUBLIC remote_common)
+
+add_executable(rdp_host_probe
+	src/app/main.cpp
+)
+
 target_compile_definitions(rdp_host_probe PRIVATE UNICODE _UNICODE)
 target_compile_options(rdp_host_probe PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(rdp_host_probe PRIVATE remote_common)
+target_link_libraries(rdp_host_probe PRIVATE remote_rdp_host)
 
 add_executable(remote_server WIN32
 	resources/remote_server.rc
+	src/app/server_session_controller.cpp
+	src/app/server_session_controller.h
 	src/app/ui_main.cpp
 )
 
 target_compile_definitions(remote_server PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_server PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_server PRIVATE remote_ui)
+target_include_directories(remote_server PRIVATE src)
+target_link_libraries(remote_server PRIVATE remote_rdp_host remote_ui)

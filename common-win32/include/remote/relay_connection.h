@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace remote
 {
@@ -48,6 +49,20 @@ public:
 	virtual void onRelayEvent(const RDSRelayEvent &event) = 0;
 };
 
+class IRDSRelayDataObserver
+{
+public:
+	virtual ~IRDSRelayDataObserver();
+	virtual void onRelayData(const std::vector<std::uint8_t> &data) = 0;
+};
+
+class IRDSRelayInvitationObserver
+{
+public:
+	virtual ~IRDSRelayInvitationObserver();
+	virtual void onRelayInvitation(const std::vector<std::uint8_t> &invitation) = 0;
+};
+
 class RDSRelayConnection
 {
 public:
@@ -61,6 +76,10 @@ public:
 		const std::wstring &key);
 	void stop();
 	bool isRunning() const;
+	void setDataObserver(IRDSRelayDataObserver *observer);
+	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
+	int sendTunnelData(const std::vector<std::uint8_t> &data);
+	int sendInvitation(const std::vector<std::uint8_t> &invitation);
 
 private:
 	class RDSRelayConnectionData;

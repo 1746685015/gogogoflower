@@ -66,6 +66,38 @@ func TestRegisterPairAndBidirectionalTunnel(t *testing.T) {
 	}
 }
 
+func TestServerInvitationIsForwardedAndClientInvitationIsRejected(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "invitation-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	invitation := []byte("opaque-invitation")
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type:      protocol.TypeInvitation,
+		RequestID: 3,
+		SessionID: sessionID,
+		Payload:   invitation,
+	})
+	forwarded := readTestMessage(t, clientConnection)
+	if forwarded.Type != protocol.TypeInvitation || !bytes.Equal(forwarded.Payload, invitation) {
+		t.Fatalf("forwarded invitation = (%d, %q), want (%d, %q)",
+			forwarded.Type, forwarded.Payload, protocol.TypeInvitation, invitation)
+	}
+
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeInvitation,
+		RequestID: 4,
+		SessionID: sessionID,
+		Payload:   invitation,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeError {
+		t.Fatalf("client invitation response type = %d, want TypeError", result.Type)
+	}
+}
+
 func TestDuplicateRegistrationIsRejected(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()

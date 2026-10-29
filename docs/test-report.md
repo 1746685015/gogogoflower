@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-10-28（Asia/Shanghai）
+测试日期：2026-10-29（Asia/Shanghai）
 
 ## 环境
 
@@ -38,16 +38,20 @@
 | C++ Relay protocol unit tests | PASS | 正常帧、错误 magic/version/type/length、截断帧 |
 | C++ ↔ Go Relay integration | PASS | x64/x86 双端真实 TCP 注册与配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |
-| UI visual screenshot | BLOCKED | computer-use 不允许启动本地新编译程序；未伪造证据 |
+| RDP transport unit | PASS | buffer、待定/缓冲读取、异步完成和关闭契约 |
+| Relay invitation authorization | PASS | Server 转发；Client 伪造返回 `NOT_AUTHORIZED` |
+| RDP transport integration | PASS | 独立进程双向交换真实 RDP 会话字节并优雅关闭 |
+| Client/Server RDP UI integration | PASS | Viewer ActiveX、参与者、授权/暂停、连续三轮重连 |
+| UI visual screenshot | PASS | UI 集成脚本生成 Server 权限与 Client Viewer 截图；KEY 已遮蔽 |
 
 ## 结果解释
 
-回环 probe 证明当前机器能创建 RDP Sharing Session、打开会话、生成非空 invitation，并让 Viewer API 接受该 invitation。它不证明已经显示桌面帧，也不证明跨机/跨网可用。
+M3 UI 集成证明当前机器上的独立 Client/Server 进程能经 Go Relay 完成 RDP 认证，Server 能枚举参与者并切换 `VIEW`/`INTERACTIVE`，Client 中存在真实 Viewer ActiveX。由于没有人工视觉截图和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
 
 ## 未执行
 
 - Windows 7/其他机器。
-- GUI ActiveX Viewer 实际画面与键鼠授权；M2 外壳已验证，M3 画面尚未接入。
+- GUI Viewer 的人工画面持续性与真实键鼠事件。
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
 - 局域网/公网 Relay + RDP 端到端。
 
