@@ -24,14 +24,28 @@ public:
 	virtual ~IRDSRelayApplicationController();
 
 	virtual HRESULT initialize(HWND sessionHost) = 0;
-	virtual HRESULT onPaired(RDSRelayConnection *connection) = 0;
+	virtual HRESULT onPaired(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId) = 0;
+	virtual bool onParticipantDisconnected(
+		const RDSRelaySessionId &sessionId) = 0;
 	virtual HRESULT onInvitation(
 		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &invitation) = 0;
+	virtual HRESULT onControlMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId,
+		std::wstring *status,
+		std::wstring *nextButtonLabel) = 0;
 	virtual void stop() = 0;
 	virtual void resize(int width, int height) = 0;
 	virtual bool supportsControlToggle() const = 0;
 	virtual HRESULT toggleControl(
+		std::wstring *status,
+		std::wstring *nextButtonLabel) = 0;
+	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) = 0;
 };

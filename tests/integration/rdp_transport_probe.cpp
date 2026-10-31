@@ -39,10 +39,12 @@ public:
 
 	virtual void onRelayEvent(const remote::RDSRelayEvent &event) override;
 	virtual void onRelayInvitation(
+		const remote::RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &invitation) override;
 	bool isPaired() const;
 	bool hasFailed() const;
 	bool hasInvitation() const;
+	remote::RDSRelaySessionId sessionId() const;
 	std::vector<std::uint8_t> takeInvitation();
 
 private:
@@ -50,6 +52,7 @@ private:
 	std::atomic<bool> m_failed;
 	mutable std::mutex m_mutex;
 	std::vector<std::uint8_t> m_invitation;
+	remote::RDSRelaySessionId m_sessionId;
 };
 
 RDSRdpRelayObserver::RDSRdpRelayObserver()
@@ -57,14 +60,17 @@ RDSRdpRelayObserver::RDSRdpRelayObserver()
 	, m_failed(false)
 	, m_mutex()
 	, m_invitation()
+	, m_sessionId()
 {
 }
 
 void RDSRdpRelayObserver::onRelayInvitation(
+	const remote::RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	m_invitation = invitation;
+	if (sessionId == m_sessionId)
+		m_invitation = invitation;
 }
 
 RDSRdpRelayObserver::~RDSRdpRelayObserver() = default;
@@ -72,7 +78,11 @@ RDSRdpRelayObserver::~RDSRdpRelayObserver() = default;
 void RDSRdpRelayObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 {
 	if (event.type == remote::RDSRelayEventType::PairedRelayEventType)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_sessionId = event.sessionId;
 		m_paired.store(true);
+	}
 	else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
 		m_failed.store(true);
 	else if (event.type == remote::RDSRelayEventType::DisconnectedRelayEventType
@@ -94,6 +104,12 @@ bool RDSRdpRelayObserver::hasInvitation() const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	return !m_invitation.empty();
+}
+
+remote::RDSRelaySessionId RDSRdpRelayObserver::sessionId() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_sessionId;
 }
 
 std::vector<std::uint8_t> RDSRdpRelayObserver::takeInvitation()
@@ -247,10 +263,6 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	RDSRdpRelayObserver observer;
 	remote::RDSRelayConnection connection(&observer);
 	connection.setInvitationObserver(&observer);
-	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
-		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&connection);
-	if (!stream)
-		return 7;
 	const int startResult = connection.start(role, arguments[2], port, arguments[4]);
 	if (startResult != ERROR_SUCCESS)
 		return 8;
@@ -261,9 +273,18 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		std::chrono::seconds(10));
 	if (!paired)
 	{
-		stream->detachConnection();
 		connection.stop();
 		return 9;
+	}
+	const remote::RDSRelaySessionId sessionId = observer.sessionId();
+	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
+		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(
+			&connection,
+			sessionId);
+	if (!stream)
+	{
+		connection.stop();
+		return 7;
 	}
 
 	remote::RDSSharingProbe sharingProbe;
@@ -325,7 +346,9 @@ int wmain(int argumentCount, wchar_t *arguments[])
 			return 12;
 		}
 		ClearSensitiveString(&connectionString);
-		const int invitationResult = connection.sendInvitation(encodedInvitation);
+		const int invitationResult = connection.sendInvitation(
+			sessionId,
+			encodedInvitation);
 		ClearSensitiveBytes(&encodedInvitation);
 		if (invitationResult != ERROR_SUCCESS)
 		{

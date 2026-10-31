@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -136,6 +137,7 @@ namespace remote
 RDSRelayEvent::RDSRelayEvent()
 	: type(RDSRelayEventType::StatusRelayEventType)
 	, message()
+	, sessionId()
 {
 }
 
@@ -144,6 +146,18 @@ RDSRelayEvent::RDSRelayEvent(
 	const std::wstring &eventMessage)
 	: type(eventType)
 	, message(eventMessage)
+	, sessionId()
+
+{
+}
+
+RDSRelayEvent::RDSRelayEvent(
+	RDSRelayEventType eventType,
+	const std::wstring &eventMessage,
+	const RDSRelaySessionId &eventSessionId)
+	: type(eventType)
+	, message(eventMessage)
+	, sessionId(eventSessionId)
 {
 }
 
@@ -152,6 +166,8 @@ IRDSRelayConnectionObserver::~IRDSRelayConnectionObserver() = default;
 IRDSRelayDataObserver::~IRDSRelayDataObserver() = default;
 
 IRDSRelayInvitationObserver::~IRDSRelayInvitationObserver() = default;
+
+IRDSRelayControlObserver::~IRDSRelayControlObserver() = default;
 
 class RDSRelayConnection::RDSRelayConnectionData
 {
@@ -166,10 +182,23 @@ public:
 		const std::wstring &key);
 	void stop();
 	bool isRunning() const;
-	void setDataObserver(IRDSRelayDataObserver *observer);
+	void setDataObserver(
+		const RDSRelaySessionId &sessionId,
+		IRDSRelayDataObserver *observer);
+	void clearDataObserver(
+		const RDSRelaySessionId &sessionId,
+		IRDSRelayDataObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
-	int sendTunnelData(const std::vector<std::uint8_t> &data);
-	int sendInvitation(const std::vector<std::uint8_t> &invitation);
+	void setControlObserver(IRDSRelayControlObserver *observer);
+	int sendTunnelData(
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &data);
+	int sendInvitation(
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &invitation);
+	int sendControlMessage(
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId);
 
 private:
 	RDSRelayConnectionData(const RDSRelayConnectionData &) = delete;
@@ -188,6 +217,10 @@ private:
 	void setSocket(SOCKET socketValue);
 	void closeSocket();
 	void notify(RDSRelayEventType type, const std::wstring &message) const;
+	void notify(
+		RDSRelayEventType type,
+		const std::wstring &message,
+		const RDSRelaySessionId &sessionId) const;
 
 	IRDSRelayConnectionObserver *m_observer;
 	std::atomic<bool> m_running;
@@ -203,9 +236,10 @@ private:
 	std::wstring m_key;
 	std::atomic<std::uint64_t> m_nextRequestId;
 	std::atomic<bool> m_paired;
-	std::array<std::uint8_t, 16> m_sessionId;
-	IRDSRelayDataObserver *m_dataObserver;
+	RDSRelaySessionId m_sessionId;
+	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
 	IRDSRelayInvitationObserver *m_invitationObserver;
+	IRDSRelayControlObserver *m_controlObserver;
 };
 
 RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
@@ -225,8 +259,9 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_nextRequestId(1)
 	, m_paired(false)
 	, m_sessionId()
-	, m_dataObserver(nullptr)
+	, m_dataObservers()
 	, m_invitationObserver(nullptr)
+	, m_controlObserver(nullptr)
 {
 }
 
@@ -284,10 +319,24 @@ bool RDSRelayConnection::RDSRelayConnectionData::isRunning() const
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::setDataObserver(
+	const RDSRelaySessionId &sessionId,
 	IRDSRelayDataObserver *observer)
 {
 	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
-	m_dataObserver = observer;
+	if (observer == nullptr)
+		m_dataObservers.erase(sessionId);
+	else
+		m_dataObservers[sessionId] = observer;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::clearDataObserver(
+	const RDSRelaySessionId &sessionId,
+	IRDSRelayDataObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	const auto current = m_dataObservers.find(sessionId);
+	if (current != m_dataObservers.end() && current->second == observer)
+		m_dataObservers.erase(current);
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::setInvitationObserver(
@@ -297,7 +346,15 @@ void RDSRelayConnection::RDSRelayConnectionData::setInvitationObserver(
 	m_invitationObserver = observer;
 }
 
+void RDSRelayConnection::RDSRelayConnectionData::setControlObserver(
+	IRDSRelayControlObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	m_controlObserver = observer;
+}
+
 int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
+	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &data)
 {
 	if (data.empty() || data.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
@@ -308,12 +365,13 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
 	RDSRelayFrame frame;
 	frame.type = RDSRelayMessageType::TunnelDataRelayMessageType;
 	frame.requestId = m_nextRequestId++;
-	frame.sessionId = m_sessionId;
+	frame.sessionId = sessionId;
 	frame.payload = data;
 	return sendFrame(frame);
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::sendInvitation(
+	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
 	if (invitation.empty() || invitation.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
@@ -326,8 +384,33 @@ int RDSRelayConnection::RDSRelayConnectionData::sendInvitation(
 	RDSRelayFrame frame;
 	frame.type = RDSRelayMessageType::InvitationRelayMessageType;
 	frame.requestId = m_nextRequestId++;
-	frame.sessionId = m_sessionId;
+	frame.sessionId = sessionId;
 	frame.payload = invitation;
+	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendControlMessage(
+	RDSRelayMessageType messageType,
+	const RDSRelaySessionId &sessionId)
+{
+	const bool clientMessage = messageType
+		== RDSRelayMessageType::ControlRequestRelayMessageType
+		|| messageType == RDSRelayMessageType::ControlReleaseRelayMessageType;
+	const bool serverMessage = messageType
+		== RDSRelayMessageType::ControlGrantedRelayMessageType
+		|| messageType == RDSRelayMessageType::ControlDeniedRelayMessageType
+		|| messageType == RDSRelayMessageType::ControlRevokedRelayMessageType;
+	if ((!clientMessage && !serverMessage)
+		|| (clientMessage && m_role != RDSRelayRole::ClientRelayRole)
+		|| (serverMessage && m_role != RDSRelayRole::ServerRelayRole))
+		return WSAEACCES;
+	if (!m_paired.load())
+		return WSAENOTCONN;
+
+	RDSRelayFrame frame;
+	frame.type = messageType;
+	frame.requestId = m_nextRequestId++;
+	frame.sessionId = sessionId;
 	return sendFrame(frame);
 }
 
@@ -549,22 +632,37 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::PairOkRelayMessageType:
 		m_sessionId = frame.sessionId;
 		m_paired.store(true);
-		notify(RDSRelayEventType::PairedRelayEventType, L"Relay pairing completed.");
+		notify(
+			RDSRelayEventType::PairedRelayEventType,
+			L"Relay pairing completed.",
+			frame.sessionId);
 		break;
 	case RDSRelayMessageType::PongRelayMessageType:
 		break;
 	case RDSRelayMessageType::TunnelDataRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
-		if (m_dataObserver != nullptr)
-			m_dataObserver->onRelayData(frame.payload);
+		const auto observer = m_dataObservers.find(frame.sessionId);
+		if (observer != m_dataObservers.end() && observer->second != nullptr)
+			observer->second->onRelayData(frame.payload);
 		break;
 	}
 	case RDSRelayMessageType::InvitationRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_invitationObserver != nullptr)
-			m_invitationObserver->onRelayInvitation(frame.payload);
+			m_invitationObserver->onRelayInvitation(frame.sessionId, frame.payload);
+		break;
+	}
+	case RDSRelayMessageType::ControlRequestRelayMessageType:
+	case RDSRelayMessageType::ControlGrantedRelayMessageType:
+	case RDSRelayMessageType::ControlDeniedRelayMessageType:
+	case RDSRelayMessageType::ControlReleaseRelayMessageType:
+	case RDSRelayMessageType::ControlRevokedRelayMessageType:
+	{
+		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+		if (m_controlObserver != nullptr)
+			m_controlObserver->onRelayControlMessage(frame.type, frame.sessionId);
 		break;
 	}
 	case RDSRelayMessageType::PairFailedRelayMessageType:
@@ -573,8 +671,19 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		*shouldClose = true;
 		break;
 	case RDSRelayMessageType::CloseRelayMessageType:
-		notify(RDSRelayEventType::StatusRelayEventType, L"Relay closed the current session.");
-		*shouldClose = true;
+		if (m_role == RDSRelayRole::ServerRelayRole
+			&& frame.sessionId != RDSRelaySessionId())
+		{
+			notify(
+				RDSRelayEventType::ParticipantDisconnectedRelayEventType,
+				L"A remote participant disconnected.",
+				frame.sessionId);
+		}
+		else
+		{
+			notify(RDSRelayEventType::StatusRelayEventType, L"Relay closed the current session.");
+			*shouldClose = true;
+		}
 		break;
 	default:
 		return WSAEPROTONOSUPPORT;
@@ -712,6 +821,15 @@ void RDSRelayConnection::RDSRelayConnectionData::notify(
 		m_observer->onRelayEvent(RDSRelayEvent(type, message));
 }
 
+void RDSRelayConnection::RDSRelayConnectionData::notify(
+	RDSRelayEventType type,
+	const std::wstring &message,
+	const RDSRelaySessionId &sessionId) const
+{
+	if (m_observer != nullptr)
+		m_observer->onRelayEvent(RDSRelayEvent(type, message, sessionId));
+}
+
 RDSRelayConnection::RDSRelayConnection(IRDSRelayConnectionObserver *observer)
 	: m_data(std::make_unique<RDSRelayConnectionData>(observer))
 {
@@ -738,9 +856,18 @@ bool RDSRelayConnection::isRunning() const
 	return m_data->isRunning();
 }
 
-void RDSRelayConnection::setDataObserver(IRDSRelayDataObserver *observer)
+void RDSRelayConnection::setDataObserver(
+	const RDSRelaySessionId &sessionId,
+	IRDSRelayDataObserver *observer)
 {
-	m_data->setDataObserver(observer);
+	m_data->setDataObserver(sessionId, observer);
+}
+
+void RDSRelayConnection::clearDataObserver(
+	const RDSRelaySessionId &sessionId,
+	IRDSRelayDataObserver *observer)
+{
+	m_data->clearDataObserver(sessionId, observer);
 }
 
 void RDSRelayConnection::setInvitationObserver(
@@ -749,14 +876,29 @@ void RDSRelayConnection::setInvitationObserver(
 	m_data->setInvitationObserver(observer);
 }
 
-int RDSRelayConnection::sendTunnelData(const std::vector<std::uint8_t> &data)
+void RDSRelayConnection::setControlObserver(IRDSRelayControlObserver *observer)
 {
-	return m_data->sendTunnelData(data);
+	m_data->setControlObserver(observer);
+}
+
+int RDSRelayConnection::sendTunnelData(
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &data)
+{
+	return m_data->sendTunnelData(sessionId, data);
 }
 
 int RDSRelayConnection::sendInvitation(
+	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
-	return m_data->sendInvitation(invitation);
+	return m_data->sendInvitation(sessionId, invitation);
+}
+
+int RDSRelayConnection::sendControlMessage(
+	RDSRelayMessageType messageType,
+	const RDSRelaySessionId &sessionId)
+{
+	return m_data->sendControlMessage(messageType, sessionId);
 }
 }

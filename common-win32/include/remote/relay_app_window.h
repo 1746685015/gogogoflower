@@ -23,6 +23,7 @@ namespace remote
 class RDSRelayAppWindow
 	: public IRDSRelayConnectionObserver
 	, public IRDSRelayInvitationObserver
+	, public IRDSRelayControlObserver
 {
 public:
 	RDSRelayAppWindow(
@@ -34,7 +35,11 @@ public:
 	int run();
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
 	virtual void onRelayInvitation(
+		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &invitation) override;
+	virtual void onRelayControlMessage(
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId) override;
 
 private:
 	RDSRelayAppWindow(const RDSRelayAppWindow &) = delete;
@@ -56,7 +61,13 @@ private:
 	void connectToRelay();
 	void disconnectFromRelay();
 	void handleRelayEvent(const RDSRelayEvent &event);
-	void handleInvitation(std::vector<std::uint8_t> *invitation);
+	void handleInvitation(
+		const RDSRelaySessionId &sessionId,
+		std::vector<std::uint8_t> *invitation);
+	void handleControlMessage(
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId);
+	void handleControlLeaseTimer();
 	void toggleControlPermission();
 	void appendLog(const std::wstring &message);
 	void setConnectionControlsEnabled(bool enabled);

@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "remote/relay_protocol.h"
+
 namespace remote
 {
 enum class RDSRelayRole
@@ -30,6 +32,7 @@ enum class RDSRelayEventType
 	PairedRelayEventType,
 	StatusRelayEventType,
 	ErrorRelayEventType,
+	ParticipantDisconnectedRelayEventType,
 	DisconnectedRelayEventType
 };
 
@@ -37,9 +40,14 @@ struct RDSRelayEvent
 {
 	RDSRelayEvent();
 	RDSRelayEvent(RDSRelayEventType eventType, const std::wstring &eventMessage);
+	RDSRelayEvent(
+		RDSRelayEventType eventType,
+		const std::wstring &eventMessage,
+		const RDSRelaySessionId &eventSessionId);
 
 	RDSRelayEventType type;
 	std::wstring message;
+	RDSRelaySessionId sessionId;
 };
 
 class IRDSRelayConnectionObserver
@@ -60,7 +68,18 @@ class IRDSRelayInvitationObserver
 {
 public:
 	virtual ~IRDSRelayInvitationObserver();
-	virtual void onRelayInvitation(const std::vector<std::uint8_t> &invitation) = 0;
+	virtual void onRelayInvitation(
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &invitation) = 0;
+};
+
+class IRDSRelayControlObserver
+{
+public:
+	virtual ~IRDSRelayControlObserver();
+	virtual void onRelayControlMessage(
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId) = 0;
 };
 
 class RDSRelayConnection
@@ -76,10 +95,23 @@ public:
 		const std::wstring &key);
 	void stop();
 	bool isRunning() const;
-	void setDataObserver(IRDSRelayDataObserver *observer);
+	void setDataObserver(
+		const RDSRelaySessionId &sessionId,
+		IRDSRelayDataObserver *observer);
+	void clearDataObserver(
+		const RDSRelaySessionId &sessionId,
+		IRDSRelayDataObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
-	int sendTunnelData(const std::vector<std::uint8_t> &data);
-	int sendInvitation(const std::vector<std::uint8_t> &invitation);
+	void setControlObserver(IRDSRelayControlObserver *observer);
+	int sendTunnelData(
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &data);
+	int sendInvitation(
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &invitation);
+	int sendControlMessage(
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId);
 
 private:
 	class RDSRelayConnectionData;

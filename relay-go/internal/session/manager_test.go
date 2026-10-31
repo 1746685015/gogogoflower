@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestRegisterPairAndRemove(t *testing.T) {
+func TestRegisterPairMultipleClientsAndRemoveOne(t *testing.T) {
 	t.Parallel()
 
 	manager := NewManager()
@@ -13,24 +13,66 @@ func TestRegisterPairAndRemove(t *testing.T) {
 		t.Fatalf("Register() error = %v", err)
 	}
 
-	sessionID, serverID, err := manager.Pair("server-key", 2)
+	firstSession, serverID, err := manager.Pair("server-key", 2)
 	if err != nil {
-		t.Fatalf("Pair() error = %v", err)
+		t.Fatalf("first Pair() error = %v", err)
 	}
-	if serverID != 1 || sessionID == [16]byte{} {
-		t.Fatalf("Pair() = (%x, %d), want non-zero session and server 1", sessionID, serverID)
+	secondSession, secondServerID, err := manager.Pair("server-key", 3)
+	if err != nil {
+		t.Fatalf("second Pair() error = %v", err)
+	}
+	if serverID != 1 || secondServerID != 1 || firstSession == secondSession {
+		t.Fatalf("Pair() returned server IDs (%d, %d) and sessions (%x, %x)",
+			serverID, secondServerID, firstSession, secondSession)
 	}
 
-	peerID, serverSessionID, ok := manager.Peer(1)
-	if !ok || peerID != 2 || serverSessionID != sessionID {
-		t.Fatalf("Peer(1) = (%d, %x, %v), want (2, %x, true)", peerID, serverSessionID, ok, sessionID)
+	if peerID, ok := manager.Peer(1, firstSession); !ok || peerID != 2 {
+		t.Fatalf("Peer(server, first) = (%d, %v), want (2, true)", peerID, ok)
+	}
+	if peerID, ok := manager.Peer(1, secondSession); !ok || peerID != 3 {
+		t.Fatalf("Peer(server, second) = (%d, %v), want (3, true)", peerID, ok)
+	}
+	if peerID, ok := manager.Peer(2, firstSession); !ok || peerID != 1 {
+		t.Fatalf("Peer(first, session) = (%d, %v), want (1, true)", peerID, ok)
+	}
+	if _, ok := manager.Peer(2, secondSession); ok {
+		t.Fatal("first client routed through the second client's session")
 	}
 
-	if removedPeerID := manager.Remove(2); removedPeerID != 1 {
-		t.Fatalf("Remove(2) = %d, want 1", removedPeerID)
+	peers := manager.Remove(2)
+	if len(peers) != 1 || peers[0].EndpointID != 1 || peers[0].SessionID != firstSession {
+		t.Fatalf("Remove(first) = %#v, want server relationship", peers)
 	}
-	if _, _, ok := manager.Peer(1); ok {
-		t.Fatal("Peer(1) still exists after paired endpoint removal")
+	if _, ok := manager.Peer(1, firstSession); ok {
+		t.Fatal("first session still exists after client removal")
+	}
+	if peerID, ok := manager.Peer(1, secondSession); !ok || peerID != 3 {
+		t.Fatal("second session was removed with the first client")
+	}
+}
+
+func TestRemovingServerReturnsAllClients(t *testing.T) {
+	t.Parallel()
+
+	manager := NewManager()
+	if err := manager.Register("server-key", 1); err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+	firstSession, _, _ := manager.Pair("server-key", 2)
+	secondSession, _, _ := manager.Pair("server-key", 3)
+
+	peers := manager.Remove(1)
+	if len(peers) != 2 {
+		t.Fatalf("Remove(server) returned %d peers, want 2", len(peers))
+	}
+	wanted := map[[16]byte]uint64{firstSession: 2, secondSession: 3}
+	for _, peer := range peers {
+		if wanted[peer.SessionID] != peer.EndpointID {
+			t.Fatalf("unexpected removed peer: %#v", peer)
+		}
+	}
+	if _, _, err := manager.Pair("server-key", 4); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Pair() after server removal error = %v, want ErrNotFound", err)
 	}
 }
 

@@ -35,6 +35,11 @@ const (
 	TypeClose
 	TypeError
 	TypeInvitation
+	TypeControlRequest
+	TypeControlGranted
+	TypeControlDenied
+	TypeControlRelease
+	TypeControlRevoked
 )
 
 type Message struct {
@@ -45,7 +50,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeInvitation
+	return messageType >= TypeRegister && messageType <= TypeControlRevoked
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

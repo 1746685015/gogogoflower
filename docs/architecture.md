@@ -13,26 +13,28 @@ RDP transport + RDSRelayConnection        RDP transport + RDSRelayConnection
           protocol / registry / session / routing
 ```
 
-M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路由。Server 通过专用 `INVITATION` 控制帧发送短期 invitation，Client 在 UI 中承载 Viewer ActiveX。当前证据来自同一 Windows 登录会话中的独立进程，不代表局域网或公网双机已验证。
+M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路由。M4 允许一个注册 Server 保持在线，为每个 Client 创建唯一 session ID、invitation 和 RDP transport。Server 通过 session ID 分流，并在共享会话中维护多个参与者。当前证据来自同一 Windows 登录会话中的独立进程，不代表局域网或公网双机已验证。
 
 ## 组件职责
 
 | 组件 | 当前职责 | 不负责 |
 | --- | --- | --- |
 | Protocol | 固定头编解码、版本/类型/长度校验 | 业务授权、RDP 解析 |
-| Session Manager | 注册 KEY、单对单配对、随机 session ID、并发保护 | socket I/O、日志 |
+| Session Manager | 注册 KEY、一对多路由、随机 session ID、并发保护 | socket I/O、日志 |
 | Relay Server | 连接生命周期、消息白名单、超时、双向路由 | 解析桌面内容 |
 | Sharing Adapter | SharingSession、invitation、自定义 transport、参与者控制级别 | Relay 路由、长期凭证存储 |
 | Viewer Adapter | `AtlAxWin` ActiveX 宿主、invitation 与自定义 transport | 权限仲裁、Relay 会话表 |
 | RDP Transport | COM buffer、异步读写完成、Relay 字节适配、关闭与指标 | 解析或修改 RDP 内容 |
 | Relay Connection | 后台 DNS/TCP、握手、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
 | Win32 UI | 配置输入、状态/错误/活动日志、窗口生命周期 | 网络线程内直接操作控件 |
+| Permission | 控制请求、唯一控制者、拒绝/释放/撤销和断开回收 | 隐蔽授权、跨 session 授权 |
 
 ## Relay 并发模型
 
 - 每个 TCP 连接由一个读取 goroutine 处理。
 - 每个 endpoint 有独立写互斥，防止配对通知、转发和关闭消息交叉写帧。
-- Session Manager 用单一互斥保护注册表和配对关系。
+- Session Manager 用单一互斥保护注册表、每个 session 的 Server/Client route 和清理关系。
+- Server TCP endpoint 可对应多个 session；Client endpoint 只对应一个 session。Client 断开只删除其 route，Server 断开才关闭全部关联 Client。
 - Context 取消时关闭 listener 和全部连接；连接 goroutine 通过 `WaitGroup` 回收。
 - 读空闲超时和写超时防止永久占用连接。
 
@@ -48,9 +50,11 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 - 出站慢路径包按 TPKT 声明长度定位，快速路径使用 API 的 payload offset；内部 transport 前缀不会进入 Relay。
 - Client invitation 从 Relay 工作线程复制到 UI STA，使用后立即清零；任何日志均不记录 invitation 或 RDP payload。
 - socket、线程、COM 和 BSTR 均由单一所有者或 RAII 对象管理。
+- RDP invitation 的授权字符串和组名按 session 派生且唯一，满足 Windows Sharing API 的会话内唯一性约束。
+- Client 发起控制请求；Server 只有在没有现有控制者时才进入待审批状态。授权、拒绝、释放和撤销都通过带 session ID 的控制帧显式传播；控制租约默认 300 秒，超时自动降权。
 
 ## 下一阶段
 
-1. M4：把当前一对一 Relay 会话扩展为一个 Server 对多个独立 Viewer。
-2. 增加参与者事件模型、控制请求、单控制者租约和异常撤销。
-3. 在 M5 为命令与文件任务建立独立授权和任务协议。
+1. 在 M5 为命令与文件任务建立独立授权和任务协议。
+2. 为高风险任务增加逐项确认、取消、超时和审计。
+3. 在 M7 执行独立机器、弱网和长期资源测试。

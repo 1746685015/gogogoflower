@@ -121,7 +121,9 @@ bool RDSStreamEvents::waitForRead(std::chrono::milliseconds timeout)
 bool TestPendingRead()
 {
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
-		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(nullptr);
+		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(
+			nullptr,
+			remote::RDSRelaySessionId());
 	Microsoft::WRL::ComPtr<RDSStreamEvents> events =
 		Microsoft::WRL::Make<RDSStreamEvents>();
 	if (!stream || !events || FAILED(stream->Open(events.Get())))
@@ -144,7 +146,9 @@ bool TestPendingRead()
 bool TestBufferedRead()
 {
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
-		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(nullptr);
+		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(
+			nullptr,
+			remote::RDSRelaySessionId());
 	Microsoft::WRL::ComPtr<RDSStreamEvents> events =
 		Microsoft::WRL::Make<RDSStreamEvents>();
 	if (!stream || !events || FAILED(stream->Open(events.Get())))
@@ -164,7 +168,9 @@ bool TestBufferedRead()
 bool TestValidation()
 {
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream =
-		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(nullptr);
+		Microsoft::WRL::Make<remote::RDSRdpTransportStream>(
+			nullptr,
+			remote::RDSRelaySessionId());
 	IRDPSRAPITransportStreamBuffer *buffer = nullptr;
 	return stream
 		&& stream->AllocBuffer(0, &buffer) == E_INVALIDARG

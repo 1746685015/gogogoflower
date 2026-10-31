@@ -45,6 +45,18 @@
 - Server 能看到已认证参与者，显式授权为 `INTERACTIVE`，再暂停为 `VIEW`。
 - 完整 UI 会话连续三轮创建、断开并再次建立。
 
+### M4 multi-client integration
+
+- 同一注册 Server 接受两个 Client，并为其产生不同 session ID。
+- Client/Server 按 session 定向转发，错误 session 不得串线。
+- 两个独立 Viewer ActiveX 同时完成 RDP 认证。
+- A 获得控制时 B 的冲突请求收到明确拒绝。
+- A 主动释放后 B 可经 Server 审批获得控制。
+- 当前控制者退出只清理自己的 route/transport，另一 Viewer 保持连接并可重新申请控制。
+- Server 可撤销 B，两个 Client 最终均恢复只读。
+- 测试配置将控制租约缩短到 2 秒，超时后 Server 自动降权并通知控制者。
+- 上述完整 UI 生命周期连续三轮通过。
+
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
 
 ## 下一批测试
@@ -53,7 +65,7 @@ Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执�
 - 慢头、慢 payload 与写阻塞。
 - 持续 fuzz protocol decoder。
 - Relay 进程终止与重启。
-- 局域网双机与公网中转。
+- 三个以上 Client 的规模/压力测试、局域网双机与公网中转。
 - 人工核对画面持续刷新和真实鼠标/键盘输入。
 - W0-W5 弱网档位、资源增长和干净环境复现。
 

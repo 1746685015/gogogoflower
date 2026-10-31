@@ -19,6 +19,7 @@ namespace remote
 constexpr std::size_t RELAY_HEADER_SIZE = 36;
 constexpr std::uint16_t RELAY_PROTOCOL_VERSION = 1;
 constexpr std::uint32_t RELAY_DEFAULT_MAXIMUM_PAYLOAD = 64U * 1024U;
+using RDSRelaySessionId = std::array<std::uint8_t, 16>;
 
 enum class RDSRelayMessageType : std::uint16_t
 {
@@ -32,7 +33,12 @@ enum class RDSRelayMessageType : std::uint16_t
 	TunnelDataRelayMessageType,
 	CloseRelayMessageType,
 	ErrorRelayMessageType,
-	InvitationRelayMessageType
+	InvitationRelayMessageType,
+	ControlRequestRelayMessageType,
+	ControlGrantedRelayMessageType,
+	ControlDeniedRelayMessageType,
+	ControlReleaseRelayMessageType,
+	ControlRevokedRelayMessageType
 };
 
 enum class RDSRelayProtocolResult
@@ -52,7 +58,7 @@ struct RDSRelayHeader
 
 	RDSRelayMessageType type;
 	std::uint64_t requestId;
-	std::array<std::uint8_t, 16> sessionId;
+	RDSRelaySessionId sessionId;
 	std::uint32_t payloadLength;
 };
 
@@ -62,7 +68,7 @@ struct RDSRelayFrame
 
 	RDSRelayMessageType type;
 	std::uint64_t requestId;
-	std::array<std::uint8_t, 16> sessionId;
+	RDSRelaySessionId sessionId;
 	std::vector<std::uint8_t> payload;
 };
 

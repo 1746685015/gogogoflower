@@ -1,6 +1,6 @@
 # Remote Desktop Course Project
 
-这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0-M2 工程骨架，以及 M3 的同机 Relay 端到端 RDP 会话、原生 Viewer 承载和控制权限切换。多人会话、命令与文件任务等功能仍按后续里程碑继续开发。
+这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0-M4：同机 Relay 端到端 RDP、多 Viewer 独立隧道、原生 Viewer 承载和单控制者仲裁均已自动验收。命令与文件任务等功能仍按后续里程碑继续开发。
 
 ## 当前状态
 
@@ -20,8 +20,10 @@
 | invitation 安全转发 | Verified on this machine | Server-only `INVITATION` 控制帧与权限测试 |
 | Client 内嵌 Viewer | Verified on this machine | `AtlAxWin` ActiveX 宿主与 UI 集成验收 |
 | 观看/键鼠权限切换 | Verified on this machine | Server 明确授权与暂停，默认只读 |
+| 两个 Client 同时观看 | Verified on this machine | 两个独立 Viewer、唯一 session ID 与 RDP transport |
+| 单控制者仲裁与切换 | Verified on this machine | A 获权、B 拒绝、A 释放、B 获权、撤销与断开隔离 |
 | 局域网/公网双机闭环 | Not Tested | 仍需独立机器和安全部署前置条件 |
-| 多人控制权、文件、命令、录屏 | Not Started | 后续 M4-M6 |
+| 文件、命令、录屏 | Not Started | 后续 M5-M6 |
 
 状态定义见 [需求追踪矩阵](docs/requirements-traceability.md)。只有实际运行过验收步骤的项目才标记为 Verified。
 
@@ -87,6 +89,8 @@ ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
 ./tools/test-ui-smoke.ps1
 ./tools/test-rdp-transport-integration.ps1
 ./tools/test-ui-rdp-integration.ps1 -Iterations 3
+./tools/test-ui-rdp-integration.ps1 -Iterations 3 -ClientCount 2
+./tools/test-ui-rdp-integration.ps1 -ClientCount 2 -ControlLeaseSeconds 2
 ```
 
 Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 完成真实 TCP 配对。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、已认证参与者、控制授权/撤回和优雅退出，并连续运行三轮。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
@@ -98,6 +102,14 @@ Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client �
 ![Server permission evidence](docs/evidence/m3-server-permission.png)
 
 ![Client Viewer evidence](docs/evidence/m3-client-viewer.png)
+
+## M4 可视证据
+
+双 Client 模式会验证两个 session 隔离、唯一控制者、冲突拒绝、释放后切换，以及一个 Client 退出不影响另一个。截图中的日志显示两个匿名 session 派生的 Viewer 名称；配对 KEY 仍被遮蔽。
+
+![Server multi-client arbitration evidence](docs/evidence/m4-server-multi-client.png)
+
+![Client controller evidence](docs/evidence/m4-client-controller.png)
 
 ## 已验证环境
 

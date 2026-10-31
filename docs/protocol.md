@@ -35,6 +35,11 @@
 | 9 | CLOSE | 双向 | 空 |
 | 10 | ERROR | Relay → Endpoint | 错误 JSON |
 | 11 | INVITATION | Server → Relay → Client | 不透明 UTF-8 invitation；禁止记录 |
+| 12 | CONTROL_REQUEST | Client → Relay → Server | 空；申请控制 |
+| 13 | CONTROL_GRANTED | Server → Relay → Client | 空；批准唯一控制者 |
+| 14 | CONTROL_DENIED | Server → Relay → Client | 空；冲突或拒绝 |
+| 15 | CONTROL_RELEASE | Client → Relay → Server | 空；主动释放 |
+| 16 | CONTROL_REVOKED | Server → Relay → Client | 空；Server 撤销 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
 
@@ -51,7 +56,7 @@
 Server：
 
 ```text
-Connected -> REGISTER -> Waiting -> PAIR_OK -> Paired -> CLOSE/EOF
+Connected -> REGISTER -> Waiting -> {PAIR_OK(session N)}* -> CLOSE/EOF
 ```
 
 Client：
@@ -60,7 +65,16 @@ Client：
 Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 ```
 
-配对后 `TUNNEL_DATA` 和 `INVITATION` 的 session ID 必须完全一致，否则返回 `SESSION_MISMATCH`，且数据不会转发。`INVITATION` 仅允许 Server 发送；Client 伪造该消息会收到 `NOT_AUTHORIZED`。任何一端断开会移除双方会话并关闭对端连接。
+配对后所有 tunnel、invitation 和控制帧的 session ID 必须属于发送端，否则返回 `SESSION_MISMATCH`，且消息不会转发。`INVITATION` 与控制决定仅允许 Server 发送；控制请求/释放仅允许 Client 发送。Client 断开只删除自己的 route 并通知 Server；Server 断开会关闭全部关联 Client。
+
+## 多人和控制状态
+
+- 一个 Server 注册 KEY 后保持可配对，可产生多个互不相同的 session ID。
+- 每个 Client 只能使用自己的 session ID；Server 使用头中的 session ID 选择目标 Client。
+- 默认参与者为 `VIEW`。`CONTROL_REQUEST` 只创建待审批状态，不自动提升权限。
+- 已存在控制者时，其他请求立即收到 `CONTROL_DENIED`。
+- Server 批准后设置指定 RDP attendee 为 `INTERACTIVE` 并发送 `CONTROL_GRANTED`。
+- `CONTROL_RELEASE`、`CONTROL_REVOKED`、默认 300 秒租约到期或控制者断开都会清空唯一控制者状态。
 
 ## 心跳与超时
 
@@ -73,7 +87,7 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 ## 当前限制与后续版本
 
 - 控制和 tunnel 数据目前共用一条分帧连接。
-- 当前是一对一配对；多人会话尚未实现。
+- 当前支持一个 Server 与多个独立 Client session；已自动验证两个 Viewer。
 - Relay 和 C++ Client/Server 已支持主动 PING/PONG。
 - `INVITATION` 与 `TUNNEL_DATA` 已接入 M3 RDP transport；Relay 不记录或解析其内容。
 - 协议未提供 TLS；公网部署必须先增加服务身份验证与加密。

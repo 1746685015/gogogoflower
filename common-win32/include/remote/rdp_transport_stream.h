@@ -34,7 +34,9 @@ class RDSRdpTransportStream final
 	, public IRDSRelayDataObserver
 {
 public:
-	explicit RDSRdpTransportStream(RDSRelayConnection *connection);
+	RDSRdpTransportStream(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId);
 	virtual ~RDSRdpTransportStream() override;
 
 	virtual HRESULT STDMETHODCALLTYPE AllocBuffer(
@@ -53,6 +55,7 @@ public:
 	virtual void onRelayData(const std::vector<std::uint8_t> &data) override;
 	std::uint64_t bytesSent() const;
 	std::uint64_t bytesReceived() const;
+	void abort(HRESULT result);
 	void detachConnection();
 
 private:
@@ -83,6 +86,7 @@ private:
 	mutable std::mutex m_mutex;
 	std::condition_variable m_workAvailable;
 	RDSRelayConnection *m_connection;
+	RDSRelaySessionId m_sessionId;
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> m_callbacks;
 	std::deque<std::uint8_t> m_incomingData;
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_pendingReads;

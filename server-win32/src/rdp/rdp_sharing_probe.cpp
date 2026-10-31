@@ -56,27 +56,37 @@ HRESULT RDSSharingProbe::open()
 
 HRESULT RDSSharingProbe::createInvitation(std::wstring *connectionString)
 {
+	return createInvitation(L"M0Probe", connectionString);
+}
+
+HRESULT RDSSharingProbe::createInvitation(
+	const std::wstring &groupName,
+	std::wstring *connectionString)
+{
 	if (connectionString == nullptr)
 		return E_POINTER;
 	connectionString->clear();
 	if (!m_isOpen)
 		return CO_E_NOTINITIALIZED;
+	if (groupName.empty())
+		return E_INVALIDARG;
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIInvitationManager> invitationManager;
 	HRESULT result = m_session->get_Invitations(invitationManager.GetAddressOf());
 	if (FAILED(result))
 		return result;
 
-	RDSScopedBStr authentication(L"RemoteDesktopM0");
-	RDSScopedBStr groupName(L"M0Probe");
+	const std::wstring authenticationName = L"RemoteDesktop-" + groupName;
+	RDSScopedBStr authentication(authenticationName.c_str());
+	RDSScopedBStr group(groupName.c_str());
 	RDSScopedBStr password(L"");
-	if (!authentication.isValid() || !groupName.isValid() || !password.isValid())
+	if (!authentication.isValid() || !group.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIInvitation> invitation;
 	result = invitationManager->CreateInvitation(
 		authentication.value(),
-		groupName.value(),
+		group.value(),
 		password.value(),
 		1,
 		invitation.GetAddressOf());
@@ -120,6 +130,7 @@ HRESULT RDSSharingProbe::connectUsingTransportStream(
 }
 
 HRESULT RDSSharingProbe::setAttendeeControlLevel(
+	const std::wstring &attendeeName,
 	CTRL_LEVEL controlLevel,
 	int *changedAttendees)
 {
@@ -128,8 +139,9 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 	*changedAttendees = 0;
 	if (!m_isOpen || !m_session)
 		return CO_E_NOTINITIALIZED;
-	if (controlLevel != CTRL_LEVEL_VIEW
-		&& controlLevel != CTRL_LEVEL_INTERACTIVE)
+	const bool validControlLevel = controlLevel == CTRL_LEVEL_VIEW
+		|| controlLevel == CTRL_LEVEL_INTERACTIVE;
+	if (attendeeName.empty() || !validControlLevel)
 		return E_INVALIDARG;
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIAttendeeManager> manager;
@@ -165,9 +177,14 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 			item.punkVal->QueryInterface(IID_PPV_ARGS(attendee.GetAddressOf()));
 		if (attendee)
 		{
-			result = attendee->put_ControlLevel(controlLevel);
-			if (SUCCEEDED(result))
-				++(*changedAttendees);
+			RDSScopedBStr remoteName;
+			result = attendee->get_RemoteName(remoteName.receive());
+			if (SUCCEEDED(result) && remoteName.string() == attendeeName)
+			{
+				result = attendee->put_ControlLevel(controlLevel);
+				if (SUCCEEDED(result))
+					++(*changedAttendees);
+			}
 		}
 		VariantClear(&item);
 		if (FAILED(result))

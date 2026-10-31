@@ -23,7 +23,7 @@
 | B1 | 备份上传 | Not Started | 计划 backup task | 范围确认、校验 |
 | B1 | 权限切换 | Not Started | 计划 permission/session | 低权限与授权重连 |
 | B2 | 录屏 | Not Started | 计划 recorder | 录像与回放 |
-| B2 | 多人同连 | Not Started | 计划 relay session | 两 Client、单控制者 |
+| B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |
 | B2 | 双屏 | Not Started | 计划 display/viewer | 显示器枚举与切换 |
 | B2 | 固定 KEY/常驻 | In Progress | Relay REGISTER | 当前仅内存 KEY；常驻和撤销未实现 |
 | C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
@@ -79,3 +79,17 @@
 | 观看/控制分离 | Verified on this machine | 默认只读，Server 授权后可交互，再暂停为只读 |
 | 连续重连与资源释放 | Verified on this machine | `test-ui-rdp-integration.ps1 -Iterations 3` |
 | 局域网/公网双机 | Not Started | 需要独立机器和安全传输前置项 |
+
+## M4 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| 一个 Server 对多个 session route | Verified | Go session/relay 多 Client 测试 |
+| tunnel session 隔离 | Verified | 双 Client payload 定向与错误 session 拒绝 |
+| 两个 Viewer 同时认证 | Verified on this machine | `test-ui-rdp-integration.ps1 -ClientCount 2` |
+| 唯一控制者与冲突拒绝 | Verified on this machine | A 获权时 B 明确被拒 |
+| 释放后控制权切换 | Verified on this machine | A 释放，B 经 Server 批准后获权 |
+| 参与者断开隔离 | Verified on this machine | 当前控制者退出后另一 Viewer 与 Server 连接保持，并可重新申请控制 |
+| Server 撤销控制 | Verified on this machine | B 收到 `CONTROL_REVOKED` 并回到只读 |
+| 连续生命周期 | Verified on this machine | 双 Client 完整流程连续三轮通过 |
+| 时间租约 | Verified on this machine | 测试配置 2 秒后自动降为只读；生产默认 300 秒 |

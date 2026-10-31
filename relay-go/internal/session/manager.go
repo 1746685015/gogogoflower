@@ -7,28 +7,40 @@ import (
 )
 
 var (
-	ErrDuplicateKey  = errors.New("server key is already registered")
-	ErrNotFound      = errors.New("registered server was not found")
-	ErrAlreadyKnown  = errors.New("endpoint is already registered")
-	ErrAlreadyPaired = errors.New("endpoint is already paired")
+	ErrDuplicateKey = errors.New("server key is already registered")
+	ErrNotFound     = errors.New("registered server was not found")
+	ErrAlreadyKnown = errors.New("endpoint is already registered")
 )
 
 type record struct {
 	key       string
-	peerID    uint64
+	serverID  uint64
 	sessionID [16]byte
+	server    bool
+}
+
+type route struct {
+	serverID uint64
+	clientID uint64
+}
+
+type Peer struct {
+	EndpointID uint64
+	SessionID  [16]byte
 }
 
 type Manager struct {
 	mutex     sync.Mutex
 	servers   map[string]uint64
 	endpoints map[uint64]*record
+	routes    map[[16]byte]route
 }
 
 func NewManager() *Manager {
 	return &Manager{
 		servers:   make(map[string]uint64),
 		endpoints: make(map[uint64]*record),
+		routes:    make(map[[16]byte]route),
 	}
 }
 
@@ -44,7 +56,7 @@ func (manager *Manager) Register(key string, endpointID uint64) error {
 	}
 
 	manager.servers[key] = endpointID
-	manager.endpoints[endpointID] = &record{key: key}
+	manager.endpoints[endpointID] = &record{key: key, server: true}
 	return nil
 }
 
@@ -61,62 +73,91 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		return [16]byte{}, 0, ErrNotFound
 	}
 	serverRecord := manager.endpoints[serverID]
-	if serverRecord == nil {
+	if serverRecord == nil || !serverRecord.server {
 		delete(manager.servers, key)
 		return [16]byte{}, 0, ErrNotFound
 	}
-	if serverRecord.peerID != 0 {
-		return [16]byte{}, 0, ErrAlreadyPaired
-	}
 
-	var sessionID [16]byte
-	if _, err := rand.Read(sessionID[:]); err != nil {
+	sessionID, err := manager.newSessionID()
+	if err != nil {
 		return [16]byte{}, 0, err
 	}
-
-	clientRecord := &record{
-		peerID:    serverID,
+	manager.endpoints[clientID] = &record{
+		serverID:  serverID,
 		sessionID: sessionID,
 	}
-	serverRecord.peerID = clientID
-	serverRecord.sessionID = sessionID
-	delete(manager.servers, key)
-	manager.endpoints[clientID] = clientRecord
-
+	manager.routes[sessionID] = route{serverID: serverID, clientID: clientID}
 	return sessionID, serverID, nil
 }
 
-func (manager *Manager) Peer(endpointID uint64) (uint64, [16]byte, bool) {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-
-	endpointRecord := manager.endpoints[endpointID]
-	if endpointRecord == nil || endpointRecord.peerID == 0 {
-		return 0, [16]byte{}, false
-	}
-	return endpointRecord.peerID, endpointRecord.sessionID, true
-}
-
-func (manager *Manager) Remove(endpointID uint64) uint64 {
+func (manager *Manager) Peer(endpointID uint64, sessionID [16]byte) (uint64, bool) {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
 
 	endpointRecord := manager.endpoints[endpointID]
 	if endpointRecord == nil {
-		return 0
+		return 0, false
+	}
+	if endpointRecord.server {
+		currentRoute, exists := manager.routes[sessionID]
+		if !exists || currentRoute.serverID != endpointID {
+			return 0, false
+		}
+		return currentRoute.clientID, true
+	}
+	if endpointRecord.sessionID != sessionID {
+		return 0, false
+	}
+	return endpointRecord.serverID, true
+}
+
+func (manager *Manager) Remove(endpointID uint64) []Peer {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	endpointRecord := manager.endpoints[endpointID]
+	if endpointRecord == nil {
+		return nil
+	}
+	delete(manager.endpoints, endpointID)
+
+	if !endpointRecord.server {
+		delete(manager.routes, endpointRecord.sessionID)
+		return []Peer{{
+			EndpointID: endpointRecord.serverID,
+			SessionID:  endpointRecord.sessionID,
+		}}
 	}
 
-	delete(manager.endpoints, endpointID)
-	if endpointRecord.key != "" && manager.servers[endpointRecord.key] == endpointID {
+	if manager.servers[endpointRecord.key] == endpointID {
 		delete(manager.servers, endpointRecord.key)
 	}
+	peers := make([]Peer, 0)
+	for sessionID, currentRoute := range manager.routes {
+		if currentRoute.serverID != endpointID {
+			continue
+		}
+		delete(manager.routes, sessionID)
+		delete(manager.endpoints, currentRoute.clientID)
+		peers = append(peers, Peer{
+			EndpointID: currentRoute.clientID,
+			SessionID:  sessionID,
+		})
+	}
+	return peers
+}
 
-	peerID := endpointRecord.peerID
-	if peerRecord := manager.endpoints[peerID]; peerRecord != nil {
-		delete(manager.endpoints, peerID)
-		if peerRecord.key != "" && manager.servers[peerRecord.key] == peerID {
-			delete(manager.servers, peerRecord.key)
+func (manager *Manager) newSessionID() ([16]byte, error) {
+	for {
+		var sessionID [16]byte
+		if _, err := rand.Read(sessionID[:]); err != nil {
+			return [16]byte{}, err
+		}
+		if sessionID == [16]byte{} {
+			continue
+		}
+		if _, exists := manager.routes[sessionID]; !exists {
+			return sessionID, nil
 		}
 	}
-	return peerID
 }

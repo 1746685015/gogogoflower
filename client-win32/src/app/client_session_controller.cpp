@@ -11,7 +11,9 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,15 @@ void ClearSensitiveString(std::wstring *value)
 	SecureZeroMemory(value->data(), value->size() * sizeof(wchar_t));
 	value->clear();
 }
+
+std::wstring ParticipantName(const remote::RDSRelaySessionId &sessionId)
+{
+	std::wostringstream name;
+	name << L"Viewer-" << std::hex << std::setfill(L'0');
+	for (std::size_t index = 0; index < 4; ++index)
+		name << std::setw(2) << static_cast<unsigned int>(sessionId[index]);
+	return name.str();
+}
 }
 
 namespace remote
@@ -61,8 +72,11 @@ namespace remote
 RDSClientSessionController::RDSClientSessionController()
 	: m_sessionHost(nullptr)
 	, m_connection(nullptr)
+	, m_sessionId()
 	, m_viewer()
 	, m_stream()
+	, m_controlGranted(false)
+	, m_controlPending(false)
 {
 }
 
@@ -79,21 +93,34 @@ HRESULT RDSClientSessionController::initialize(HWND sessionHost)
 	return S_OK;
 }
 
-HRESULT RDSClientSessionController::onPaired(RDSRelayConnection *connection)
+HRESULT RDSClientSessionController::onPaired(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId)
 {
 	if (connection == nullptr || m_sessionHost == nullptr)
 		return E_INVALIDARG;
 	stop();
 	m_connection = connection;
-	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection);
+	m_sessionId = sessionId;
+	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
 	return m_stream ? S_OK : E_OUTOFMEMORY;
+}
+
+bool RDSClientSessionController::onParticipantDisconnected(
+	const RDSRelaySessionId &sessionId)
+{
+	if (sessionId == m_sessionId)
+		stop();
+	return false;
 }
 
 HRESULT RDSClientSessionController::onInvitation(
 	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
-	if (connection == nullptr || connection != m_connection || !m_stream)
+	if (connection == nullptr || connection != m_connection
+		|| sessionId != m_sessionId || !m_stream)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 
 	std::wstring connectionString;
@@ -106,10 +133,49 @@ HRESULT RDSClientSessionController::onInvitation(
 		result = m_viewer.connectUsingTransportStream(
 			m_stream.Get(),
 			connectionString,
-			L"RemoteDesktopClient");
+			ParticipantName(m_sessionId));
 	}
 	ClearSensitiveString(&connectionString);
 	return result;
+}
+
+HRESULT RDSClientSessionController::onControlMessage(
+	RDSRelayConnection *connection,
+	RDSRelayMessageType messageType,
+	const RDSRelaySessionId &sessionId,
+	std::wstring *status,
+	std::wstring *nextButtonLabel)
+{
+	if (connection == nullptr || connection != m_connection
+		|| sessionId != m_sessionId || status == nullptr
+		|| nextButtonLabel == nullptr)
+		return E_INVALIDARG;
+
+	if (messageType == RDSRelayMessageType::ControlGrantedRelayMessageType)
+	{
+		m_controlPending = false;
+		m_controlGranted = true;
+		*status = L"Control request approved; this Client is interactive.";
+		*nextButtonLabel = L"Release control";
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::ControlDeniedRelayMessageType)
+	{
+		m_controlPending = false;
+		m_controlGranted = false;
+		*status = L"Control request denied; another controller may be active.";
+		*nextButtonLabel = L"Request control";
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::ControlRevokedRelayMessageType)
+	{
+		m_controlPending = false;
+		m_controlGranted = false;
+		*status = L"Server revoked control; this Client remains view-only.";
+		*nextButtonLabel = L"Request control";
+		return S_OK;
+	}
+	return E_UNEXPECTED;
 }
 
 void RDSClientSessionController::stop()
@@ -122,6 +188,9 @@ void RDSClientSessionController::stop()
 		m_stream.Reset();
 	}
 	m_connection = nullptr;
+	m_sessionId = RDSRelaySessionId();
+	m_controlGranted = false;
+	m_controlPending = false;
 }
 
 void RDSClientSessionController::resize(int width, int height)
@@ -131,15 +200,49 @@ void RDSClientSessionController::resize(int width, int height)
 
 bool RDSClientSessionController::supportsControlToggle() const
 {
-	return false;
+	return true;
 }
 
 HRESULT RDSClientSessionController::toggleControl(
 	std::wstring *status,
 	std::wstring *nextButtonLabel)
 {
+	if (status == nullptr || nextButtonLabel == nullptr)
+		return E_POINTER;
+	if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+	if (m_controlPending)
+		return HRESULT_FROM_WIN32(ERROR_BUSY);
+
+	const RDSRelayMessageType messageType = m_controlGranted
+		? RDSRelayMessageType::ControlReleaseRelayMessageType
+		: RDSRelayMessageType::ControlRequestRelayMessageType;
+	const int result = m_connection->sendControlMessage(messageType, m_sessionId);
+	if (result != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(result);
+
+	if (m_controlGranted)
+	{
+		m_controlGranted = false;
+		m_controlPending = false;
+		*status = L"Control released; this Client remains view-only.";
+		*nextButtonLabel = L"Request control";
+	}
+	else
+	{
+		m_controlPending = true;
+		*status = L"Control requested; waiting for Server approval.";
+		*nextButtonLabel = L"Request pending";
+	}
+	return S_OK;
+}
+
+HRESULT RDSClientSessionController::updateControlLease(
+	std::wstring *status,
+	std::wstring *nextButtonLabel)
+{
 	UNREFERENCED_PARAMETER(status);
 	UNREFERENCED_PARAMETER(nextButtonLabel);
-	return E_NOTIMPL;
+	return S_FALSE;
 }
 }

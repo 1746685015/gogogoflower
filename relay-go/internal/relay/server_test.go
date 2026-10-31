@@ -98,6 +98,126 @@ func TestServerInvitationIsForwardedAndClientInvitationIsRejected(t *testing.T) 
 	}
 }
 
+func TestControlMessagesEnforceDirection(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "control-direction-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeControlRequest,
+		RequestID: 3,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeControlRequest {
+		t.Fatalf("client request forward type = %d, want TypeControlRequest", result.Type)
+	}
+
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type:      protocol.TypeControlGranted,
+		RequestID: 4,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeControlGranted {
+		t.Fatalf("server grant forward type = %d, want TypeControlGranted", result.Type)
+	}
+
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type:      protocol.TypeControlRequest,
+		RequestID: 5,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeError {
+		t.Fatalf("server request response type = %d, want TypeError", result.Type)
+	}
+
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeControlGranted,
+		RequestID: 6,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeError {
+		t.Fatalf("client grant response type = %d, want TypeError", result.Type)
+	}
+}
+
+func TestMultipleClientsRemainIsolatedWhenOneDisconnects(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection := dialTestEndpoint(t, address)
+	firstClient := dialTestEndpoint(t, address)
+	secondClient := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	defer firstClient.Close()
+	defer secondClient.Close()
+
+	sendKeyMessage(t, serverConnection, protocol.TypeRegister, 1, "multi-client-key")
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
+		t.Fatalf("register response type = %d, want TypeRegisterOK", result.Type)
+	}
+
+	sendKeyMessage(t, firstClient, protocol.TypeConnect, 2, "multi-client-key")
+	firstServerPair := readTestMessage(t, serverConnection)
+	firstClientPair := readTestMessage(t, firstClient)
+	sendKeyMessage(t, secondClient, protocol.TypeConnect, 3, "multi-client-key")
+	secondServerPair := readTestMessage(t, serverConnection)
+	secondClientPair := readTestMessage(t, secondClient)
+	if firstServerPair.SessionID != firstClientPair.SessionID ||
+		secondServerPair.SessionID != secondClientPair.SessionID ||
+		firstServerPair.SessionID == secondServerPair.SessionID {
+		t.Fatal("multi-client pairing did not return two distinct shared session IDs")
+	}
+
+	firstPayload := []byte("first-client")
+	secondPayload := []byte("second-client")
+	writeTestMessage(t, firstClient, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 4,
+		SessionID: firstClientPair.SessionID,
+		Payload:   firstPayload,
+	})
+	firstForward := readTestMessage(t, serverConnection)
+	if firstForward.SessionID != firstClientPair.SessionID || !bytes.Equal(firstForward.Payload, firstPayload) {
+		t.Fatalf("first forwarded payload = (%x, %q)", firstForward.SessionID, firstForward.Payload)
+	}
+
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 5,
+		SessionID: secondClientPair.SessionID,
+		Payload:   secondPayload,
+	})
+	secondForward := readTestMessage(t, secondClient)
+	if secondForward.SessionID != secondClientPair.SessionID || !bytes.Equal(secondForward.Payload, secondPayload) {
+		t.Fatalf("second forwarded payload = (%x, %q)", secondForward.SessionID, secondForward.Payload)
+	}
+
+	writeTestMessage(t, firstClient, protocol.Message{
+		Type:      protocol.TypeClose,
+		RequestID: 6,
+		SessionID: firstClientPair.SessionID,
+	})
+	closed := readTestMessage(t, serverConnection)
+	if closed.Type != protocol.TypeClose || closed.SessionID != firstClientPair.SessionID {
+		t.Fatalf("close notification = (%d, %x), want first session", closed.Type, closed.SessionID)
+	}
+
+	writeTestMessage(t, secondClient, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 7,
+		SessionID: secondClientPair.SessionID,
+		Payload:   secondPayload,
+	})
+	remainingForward := readTestMessage(t, serverConnection)
+	if remainingForward.SessionID != secondClientPair.SessionID ||
+		!bytes.Equal(remainingForward.Payload, secondPayload) {
+		t.Fatal("remaining client stopped forwarding after the first client disconnected")
+	}
+}
+
 func TestDuplicateRegistrationIsRejected(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()

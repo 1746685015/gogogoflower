@@ -28,14 +28,28 @@ public:
 	virtual ~RDSClientSessionController() override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
-	virtual HRESULT onPaired(RDSRelayConnection *connection) override;
+	virtual HRESULT onPaired(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId) override;
+	virtual bool onParticipantDisconnected(
+		const RDSRelaySessionId &sessionId) override;
 	virtual HRESULT onInvitation(
 		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &invitation) override;
+	virtual HRESULT onControlMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		const RDSRelaySessionId &sessionId,
+		std::wstring *status,
+		std::wstring *nextButtonLabel) override;
 	virtual void stop() override;
 	virtual void resize(int width, int height) override;
 	virtual bool supportsControlToggle() const override;
 	virtual HRESULT toggleControl(
+		std::wstring *status,
+		std::wstring *nextButtonLabel) override;
+	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
 
@@ -45,8 +59,11 @@ private:
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
+	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
+	bool m_controlGranted;
+	bool m_controlPending;
 };
 }
 

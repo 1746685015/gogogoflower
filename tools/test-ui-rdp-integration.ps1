@@ -7,6 +7,10 @@ param(
 	[int]$Port = 39210,
 	[ValidateRange(1, 10)]
 	[int]$Iterations = 3,
+	[ValidateRange(1, 2)]
+	[int]$ClientCount = 1,
+	[ValidateRange(0, 3600)]
+	[int]$ControlLeaseSeconds = 0,
 	[string]$EvidenceDirectory = ""
 )
 
@@ -352,13 +356,34 @@ try
 	for ($iteration = 1; $iteration -le $Iterations; ++$iteration)
 	{
 		$serverProcess = $null
-		$clientProcess = $null
+		$clients = @()
 		$serverWindow = [IntPtr]::Zero
-		$clientWindow = [IntPtr]::Zero
 		try
 		{
 			$applicationWindowStyle = if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) { "Hidden" } else { "Normal" }
-			$serverProcess = Start-Process -FilePath $serverExecutable -PassThru -WindowStyle $applicationWindowStyle
+			$previousControlLease = $env:RDS_CONTROL_LEASE_SECONDS
+			if ($ControlLeaseSeconds -gt 0)
+			{
+				$env:RDS_CONTROL_LEASE_SECONDS = $ControlLeaseSeconds.ToString()
+			}
+			try
+			{
+				$serverProcess = Start-Process `
+					-FilePath $serverExecutable `
+					-PassThru `
+					-WindowStyle $applicationWindowStyle
+			}
+			finally
+			{
+				if ($null -eq $previousControlLease)
+				{
+					Remove-Item Env:RDS_CONTROL_LEASE_SECONDS -ErrorAction SilentlyContinue
+				}
+				else
+				{
+					$env:RDS_CONTROL_LEASE_SECONDS = $previousControlLease
+				}
+			}
 			$serverWindow = Wait-RDSWindow -Process $serverProcess
 			if (-not [RDSRdpUiTestNative]::SetConnectionFields(
 				$serverWindow,
@@ -376,46 +401,213 @@ try
 				throw "Server did not register during UI iteration $iteration."
 			}
 
-			$clientProcess = Start-Process -FilePath $clientExecutable -PassThru -WindowStyle $applicationWindowStyle
-			$clientWindow = Wait-RDSWindow -Process $clientProcess
-			if (-not [RDSRdpUiTestNative]::SetConnectionFields(
-				$clientWindow,
-				"127.0.0.1",
-				$Port.ToString(),
-				$testKey))
+			for ($clientIndex = 1; $clientIndex -le $ClientCount; ++$clientIndex)
 			{
-				throw "Could not populate Client connection fields."
-			}
-			[RDSRdpUiTestNative]::ClickButton($clientWindow, 1001) | Out-Null
-			Write-Host "Waiting for Client Viewer in UI iteration $iteration."
-			if (-not (Wait-RDSText -Window $clientWindow -Expected "RDP Viewer connected" -TimeoutSeconds 30))
-			{
-				throw "Client Viewer did not connect during UI iteration $iteration."
-			}
-			if (-not [RDSRdpUiTestNative]::HasDescendantClass($clientWindow, "AtlAxWin"))
-			{
-				throw "Client did not host the RDP Viewer ActiveX control."
+				$clientProcess = Start-Process `
+					-FilePath $clientExecutable `
+					-PassThru `
+					-WindowStyle $applicationWindowStyle
+				$clientWindow = Wait-RDSWindow -Process $clientProcess
+				$clients += @{
+					Process = $clientProcess
+					Window = $clientWindow
+				}
+				if (-not [RDSRdpUiTestNative]::SetConnectionFields(
+					$clientWindow,
+					"127.0.0.1",
+					$Port.ToString(),
+					$testKey))
+				{
+					throw "Could not populate Client $clientIndex connection fields."
+				}
+				[RDSRdpUiTestNative]::ClickButton($clientWindow, 1001) | Out-Null
+				Write-Host "Waiting for Client $clientIndex Viewer in UI iteration $iteration."
+				if (-not (Wait-RDSText `
+					-Window $clientWindow `
+					-Expected "RDP Viewer connected" `
+					-TimeoutSeconds 30))
+				{
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($clientWindow))
+					throw "Client $clientIndex Viewer did not connect during UI iteration $iteration."
+				}
+				if (-not [RDSRdpUiTestNative]::HasDescendantClass($clientWindow, "AtlAxWin"))
+				{
+					throw "Client $clientIndex did not host the RDP Viewer ActiveX control."
+				}
 			}
 
+			$firstClient = $clients[0]
+			[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1002) | Out-Null
+			if (-not (Wait-RDSText -Window $serverWindow -Expected "requested control"))
+			{
+				throw "Server did not receive the Client control request."
+			}
 			$controlApproved = $false
 			for ($attempt = 0; $attempt -lt 20 -and -not $controlApproved; ++$attempt)
 			{
 				[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
 				$controlApproved = Wait-RDSText `
-					-Window $serverWindow `
-					-Expected "control approved" `
+					-Window $firstClient.Window `
+					-Expected "request approved" `
 					-TimeoutSeconds 1
 			}
 			if (-not $controlApproved)
 			{
 				Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
-				Write-Host ([RDSRdpUiTestNative]::ReadAllText($clientWindow))
+				Write-Host ([RDSRdpUiTestNative]::ReadAllText($firstClient.Window))
 				throw "Server could not approve keyboard and mouse control."
 			}
-			[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
-			if (-not (Wait-RDSText -Window $serverWindow -Expected "control paused"))
+			$serverText = [RDSRdpUiTestNative]::ReadAllText($serverWindow)
+			$firstParticipantMatch = [regex]::Match(
+				$serverText,
+				"(Viewer-[0-9a-f]+) is the only interactive controller")
+			if (-not $firstParticipantMatch.Success)
 			{
-				throw "Server could not return the Viewer to view-only mode."
+				throw "Could not identify the first participant in the Server status."
+			}
+			$firstParticipant = $firstParticipantMatch.Groups[1].Value
+
+			if ($ClientCount -eq 2)
+			{
+				$secondClient = $clients[1]
+				[RDSRdpUiTestNative]::ClickButton($secondClient.Window, 1002) | Out-Null
+				if (-not (Wait-RDSText -Window $secondClient.Window -Expected "request denied"))
+				{
+					throw "Second Client was not denied while the first controller was active."
+				}
+				$serverText = [RDSRdpUiTestNative]::ReadAllText($serverWindow)
+				$secondParticipantMatch = [regex]::Match(
+					$serverText,
+					"(Viewer-[0-9a-f]+) requested control but another controller is active")
+				if (-not $secondParticipantMatch.Success)
+				{
+					throw "Could not identify the second participant in the Server status."
+				}
+				$secondParticipant = $secondParticipantMatch.Groups[1].Value
+
+				[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1002) | Out-Null
+				if (-not (Wait-RDSText -Window $serverWindow -Expected "released control"))
+				{
+					throw "First Client did not release control."
+				}
+				[RDSRdpUiTestNative]::ClickButton($secondClient.Window, 1002) | Out-Null
+				$secondApprovalText = "$secondParticipant requested control; approval is required."
+				if (-not (Wait-RDSText -Window $serverWindow -Expected $secondApprovalText))
+				{
+					throw "Second Client control request did not enter the approval state."
+				}
+				$secondApproved = $false
+				for ($attempt = 0; $attempt -lt 20 -and -not $secondApproved; ++$attempt)
+				{
+					[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
+					$secondApproved = Wait-RDSText `
+						-Window $secondClient.Window `
+						-Expected "request approved" `
+						-TimeoutSeconds 1
+				}
+				if (-not $secondApproved)
+				{
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($secondClient.Window))
+					throw "Second Client did not receive control after the first released it."
+				}
+
+				Stop-RDSUiProcess `
+					-Process $secondClient.Process `
+					-Window $secondClient.Window
+				if (-not (Wait-RDSText -Window $serverWindow -Expected "participant disconnected"))
+				{
+					throw "Server did not observe the first Client disconnect."
+				}
+				if ($firstClient.Process.HasExited -or -not [RDSRdpUiTestNative]::HasDescendantClass(
+					$firstClient.Window,
+					"AtlAxWin"))
+				{
+					throw "First Client did not remain connected after the controller exited."
+				}
+
+				$firstRequestText = "$firstParticipant requested control; approval is required."
+				$previousRequestCount = [regex]::Matches(
+					[RDSRdpUiTestNative]::ReadAllText($serverWindow),
+					[regex]::Escape($firstRequestText)).Count
+				[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1002) | Out-Null
+				$firstRequestRepeated = $false
+				for ($attempt = 0; $attempt -lt 100 -and -not $firstRequestRepeated; ++$attempt)
+				{
+					$currentRequestCount = [regex]::Matches(
+						[RDSRdpUiTestNative]::ReadAllText($serverWindow),
+						[regex]::Escape($firstRequestText)).Count
+					$firstRequestRepeated = $currentRequestCount -gt $previousRequestCount
+					if (-not $firstRequestRepeated)
+					{
+						Start-Sleep -Milliseconds 100
+					}
+				}
+				if (-not $firstRequestRepeated)
+				{
+					throw "Control was not available after the active controller disconnected."
+				}
+
+				$previousApprovalCount = [regex]::Matches(
+					[RDSRdpUiTestNative]::ReadAllText($firstClient.Window),
+					"request approved").Count
+				$firstApprovedAgain = $false
+				for ($attempt = 0; $attempt -lt 20 -and -not $firstApprovedAgain; ++$attempt)
+				{
+					[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
+					$currentApprovalCount = [regex]::Matches(
+						[RDSRdpUiTestNative]::ReadAllText($firstClient.Window),
+						"request approved").Count
+					$firstApprovedAgain = $currentApprovalCount -gt $previousApprovalCount
+					if (-not $firstApprovedAgain)
+					{
+						Start-Sleep -Milliseconds 100
+					}
+				}
+				if (-not $firstApprovedAgain)
+				{
+					throw "First Client could not obtain control after the controller disconnected."
+				}
+				if ($ControlLeaseSeconds -gt 0)
+				{
+					if (-not (Wait-RDSText `
+						-Window $serverWindow `
+						-Expected "control lease expired" `
+						-TimeoutSeconds ($ControlLeaseSeconds + 5)))
+					{
+						throw "Server did not revoke the remaining Client after the control lease expired."
+					}
+				}
+				else
+				{
+					[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
+				}
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "revoked control"))
+				{
+					throw "Server could not revoke the remaining Client control."
+				}
+			}
+			else
+			{
+				if ($ControlLeaseSeconds -gt 0)
+				{
+					if (-not (Wait-RDSText `
+						-Window $serverWindow `
+						-Expected "control lease expired" `
+						-TimeoutSeconds ($ControlLeaseSeconds + 5)))
+					{
+						throw "Server did not revoke control after the lease expired."
+					}
+				}
+				else
+				{
+					[RDSRdpUiTestNative]::ClickButton($serverWindow, 1002) | Out-Null
+				}
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "revoked control"))
+				{
+					throw "Server could not revoke control and return the Viewer to view-only mode."
+				}
 			}
 			if ($iteration -eq 1 -and -not [string]::IsNullOrWhiteSpace($EvidenceDirectory))
 			{
@@ -423,24 +615,35 @@ try
 				New-Item -ItemType Directory -Path $resolvedEvidenceDirectory -Force | Out-Null
 				$serverEvidence = Join-Path $resolvedEvidenceDirectory "m3-server-permission.png"
 				$clientEvidence = Join-Path $resolvedEvidenceDirectory "m3-client-viewer.png"
+				if ($ClientCount -eq 2)
+				{
+					$serverEvidence = Join-Path $resolvedEvidenceDirectory "m4-server-multi-client.png"
+					$clientEvidence = Join-Path $resolvedEvidenceDirectory "m4-client-controller.png"
+				}
 				$serverCaptured = [RDSRdpUiTestNative]::SaveWindowPng($serverWindow, $serverEvidence)
-				$clientCaptured = [RDSRdpUiTestNative]::SaveWindowPng($clientWindow, $clientEvidence)
+				$clientCaptured = [RDSRdpUiTestNative]::SaveWindowPng($clients[0].Window, $clientEvidence)
 				if ((-not $serverCaptured) -or (-not $clientCaptured))
 				{
-					throw "Could not capture M3 UI evidence."
+					throw "Could not capture UI integration evidence."
 				}
-				Write-Host "Saved M3 UI evidence to $resolvedEvidenceDirectory."
+				Write-Host "Saved UI integration evidence to $resolvedEvidenceDirectory."
 			}
 
-			Stop-RDSUiProcess -Process $clientProcess -Window $clientWindow
+			foreach ($client in $clients)
+			{
+				Stop-RDSUiProcess -Process $client.Process -Window $client.Window
+			}
 			Stop-RDSUiProcess -Process $serverProcess -Window $serverWindow
 			Write-Host "UI RDP integration iteration $iteration passed."
 		}
 		finally
 		{
-			if ($clientProcess -ne $null -and -not $clientProcess.HasExited)
+			foreach ($client in $clients)
 			{
-				Stop-Process -Id $clientProcess.Id -Force
+				if ($client.Process -ne $null -and -not $client.Process.HasExited)
+				{
+					Stop-Process -Id $client.Process.Id -Force
+				}
 			}
 			if ($serverProcess -ne $null -and -not $serverProcess.HasExited)
 			{

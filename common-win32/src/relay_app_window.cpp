@@ -29,12 +29,27 @@ namespace
 constexpr wchar_t WINDOW_CLASS_NAME[] = L"RDSRelayApplicationWindow";
 constexpr UINT RELAY_EVENT_MESSAGE = WM_APP + 1U;
 constexpr UINT RELAY_INVITATION_MESSAGE = WM_APP + 2U;
+constexpr UINT RELAY_CONTROL_MESSAGE = WM_APP + 3U;
+constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
+constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
 constexpr int CONNECT_CONTROL_ID = 1001;
 constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
 constexpr int DISCONNECT_MENU_ID = 2003;
 constexpr int ABOUT_MENU_ID = 2004;
+
+struct RDSRelayInvitationEvent
+{
+	remote::RDSRelaySessionId sessionId;
+	std::vector<std::uint8_t> invitation;
+};
+
+struct RDSRelayControlEvent
+{
+	remote::RDSRelayMessageType messageType;
+	remote::RDSRelaySessionId sessionId;
+};
 
 std::wstring WindowText(HWND window)
 {
@@ -90,6 +105,7 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_controller(controller)
 {
 	m_connection.setInvitationObserver(this);
+	m_connection.setControlObserver(this);
 }
 
 RDSRelayAppWindow::~RDSRelayAppWindow()
@@ -186,16 +202,35 @@ void RDSRelayAppWindow::onRelayEvent(const RDSRelayEvent &event)
 }
 
 void RDSRelayAppWindow::onRelayInvitation(
+	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
-	std::unique_ptr<std::vector<std::uint8_t>> invitationCopy =
-		std::make_unique<std::vector<std::uint8_t>>(invitation);
+	std::unique_ptr<RDSRelayInvitationEvent> invitationCopy =
+		std::make_unique<RDSRelayInvitationEvent>();
+	invitationCopy->sessionId = sessionId;
+	invitationCopy->invitation = invitation;
 	if (PostMessageW(
 		m_window,
 		RELAY_INVITATION_MESSAGE,
 		0,
 		reinterpret_cast<LPARAM>(invitationCopy.get())) != FALSE)
 		invitationCopy.release();
+}
+
+void RDSRelayAppWindow::onRelayControlMessage(
+	RDSRelayMessageType messageType,
+	const RDSRelaySessionId &sessionId)
+{
+	std::unique_ptr<RDSRelayControlEvent> controlEvent =
+		std::make_unique<RDSRelayControlEvent>();
+	controlEvent->messageType = messageType;
+	controlEvent->sessionId = sessionId;
+	if (PostMessageW(
+		m_window,
+		RELAY_CONTROL_MESSAGE,
+		0,
+		reinterpret_cast<LPARAM>(controlEvent.get())) != FALSE)
+		controlEvent.release();
 }
 
 LRESULT CALLBACK RDSRelayAppWindow::windowProcedure(
@@ -252,6 +287,10 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	case WM_SIZE:
 		layoutControls(LOWORD(longParameter), HIWORD(longParameter));
 		return 0;
+	case WM_TIMER:
+		if (wordParameter == CONTROL_LEASE_TIMER_ID)
+			handleControlLeaseTimer();
+		return 0;
 	case RELAY_EVENT_MESSAGE:
 	{
 		std::unique_ptr<RDSRelayEvent> event(
@@ -262,15 +301,27 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	}
 	case RELAY_INVITATION_MESSAGE:
 	{
-		std::unique_ptr<std::vector<std::uint8_t>> invitation(
-			reinterpret_cast<std::vector<std::uint8_t> *>(longParameter));
-		handleInvitation(invitation.get());
+		std::unique_ptr<RDSRelayInvitationEvent> invitation(
+			reinterpret_cast<RDSRelayInvitationEvent *>(longParameter));
+		if (invitation)
+			handleInvitation(invitation->sessionId, &invitation->invitation);
+		return 0;
+	}
+	case RELAY_CONTROL_MESSAGE:
+	{
+		std::unique_ptr<RDSRelayControlEvent> controlEvent(
+			reinterpret_cast<RDSRelayControlEvent *>(longParameter));
+		if (controlEvent)
+			handleControlMessage(
+				controlEvent->messageType,
+				controlEvent->sessionId);
 		return 0;
 	}
 	case WM_CLOSE:
 		DestroyWindow(m_window);
 		return 0;
 	case WM_DESTROY:
+		KillTimer(m_window, CONTROL_LEASE_TIMER_ID);
 		if (m_controller != nullptr)
 			m_controller->stop();
 		m_connection.stop();
@@ -313,7 +364,11 @@ bool RDSRelayAppWindow::createControls()
 		m_instance,
 		nullptr);
 	m_controlButton = CreateWindowExW(
-		0, L"BUTTON", L"Grant control",
+		0,
+		L"BUTTON",
+		m_role == RDSRelayRole::ServerRelayRole
+			? L"Approve request"
+			: L"Request control",
 		WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 		0, 0, 0, 0, m_window,
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONTROL_PERMISSION_ID)),
@@ -363,7 +418,11 @@ bool RDSRelayAppWindow::createControls()
 	layoutControls(clientArea.right, clientArea.bottom);
 	SetFocus(m_keyEdit);
 	appendLog(L"Application initialized. Enter a non-secret test pairing key.");
-	return true;
+	return SetTimer(
+		m_window,
+		CONTROL_LEASE_TIMER_ID,
+		CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS,
+		nullptr) != 0;
 }
 
 bool RDSRelayAppWindow::createApplicationMenu()
@@ -530,7 +589,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	if (event.type == RDSRelayEventType::PairedRelayEventType
 		&& m_controller != nullptr)
 	{
-		const HRESULT result = m_controller->onPaired(&m_connection);
+		const HRESULT result = m_controller->onPaired(
+			&m_connection,
+			event.sessionId);
 		if (FAILED(result))
 		{
 			appendLog(HresultMessage(L"RDP session setup", result));
@@ -541,6 +602,16 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 			appendLog(L"RDP transport is ready.");
 			setStatus(L"Remote desktop transport is ready.");
 		}
+	}
+	else if (event.type
+		== RDSRelayEventType::ParticipantDisconnectedRelayEventType
+		&& m_controller != nullptr)
+	{
+		const bool controllerDisconnected =
+			m_controller->onParticipantDisconnected(event.sessionId);
+		if (controllerDisconnected && m_controlButton != nullptr)
+			SetWindowTextW(m_controlButton, L"Approve request");
+		setStatus(L"A participant disconnected; remaining viewers stay connected.");
 	}
 	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
 	{
@@ -555,6 +626,7 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 }
 
 void RDSRelayAppWindow::handleInvitation(
+	const RDSRelaySessionId &sessionId,
 	std::vector<std::uint8_t> *invitation)
 {
 	if (invitation == nullptr)
@@ -562,7 +634,10 @@ void RDSRelayAppWindow::handleInvitation(
 
 	HRESULT result = E_NOTIMPL;
 	if (m_controller != nullptr)
-		result = m_controller->onInvitation(&m_connection, *invitation);
+		result = m_controller->onInvitation(
+			&m_connection,
+			sessionId,
+			*invitation);
 	if (!invitation->empty())
 		SecureZeroMemory(invitation->data(), invitation->size());
 	invitation->clear();
@@ -577,6 +652,48 @@ void RDSRelayAppWindow::handleInvitation(
 	setStatus(L"Remote desktop connected (view-only by default).");
 }
 
+void RDSRelayAppWindow::handleControlMessage(
+	RDSRelayMessageType messageType,
+	const RDSRelaySessionId &sessionId)
+{
+	if (m_controller == nullptr)
+		return;
+
+	std::wstring status;
+	std::wstring nextButtonLabel;
+	const HRESULT result = m_controller->onControlMessage(
+		&m_connection,
+		messageType,
+		sessionId,
+		&status,
+		&nextButtonLabel);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Control message", result));
+		return;
+	}
+	appendLog(status);
+	setStatus(status);
+	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+}
+
+void RDSRelayAppWindow::handleControlLeaseTimer()
+{
+	if (m_controller == nullptr)
+		return;
+
+	std::wstring status;
+	std::wstring nextButtonLabel;
+	const HRESULT result = m_controller->updateControlLease(
+		&status,
+		&nextButtonLabel);
+	if (result != S_OK)
+		return;
+	appendLog(status);
+	setStatus(status);
+	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+}
+
 void RDSRelayAppWindow::toggleControlPermission()
 {
 	if (m_controller == nullptr || !m_controller->supportsControlToggle())
@@ -587,7 +704,7 @@ void RDSRelayAppWindow::toggleControlPermission()
 	const HRESULT result = m_controller->toggleControl(&status, &nextButtonLabel);
 	if (FAILED(result))
 	{
-		appendLog(L"No connected viewer is available for a permission change.");
+		appendLog(HresultMessage(L"Control permission change", result));
 		return;
 	}
 	appendLog(status);

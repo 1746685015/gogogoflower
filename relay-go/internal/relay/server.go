@@ -188,8 +188,19 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 			return nil
 		}
 		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeControlRequest, protocol.TypeControlRelease:
+		if currentEndpoint.serverRole {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only a client endpoint can send this control message")
+			return nil
+		}
+		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeControlGranted, protocol.TypeControlDenied, protocol.TypeControlRevoked:
+		if !currentEndpoint.serverRole {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only the server endpoint can send a control decision")
+			return nil
+		}
+		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeClose:
-		server.notifyPeer(currentEndpoint, message)
 		return errCloseRequested
 	default:
 		server.sendError(currentEndpoint, message.RequestID, "UNEXPECTED_MESSAGE", "message is not allowed from this endpoint")
@@ -239,7 +250,7 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 
 	sessionID, serverID, err := server.sessions.Pair(key, currentEndpoint.id)
 	if err != nil {
-		if errors.Is(err, session.ErrNotFound) || errors.Is(err, session.ErrAlreadyPaired) {
+		if errors.Is(err, session.ErrNotFound) {
 			server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server is not available")
 			return nil
 		}
@@ -277,13 +288,13 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 }
 
 func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protocol.Message) error {
-	peerID, sessionID, exists := server.sessions.Peer(currentEndpoint.id)
+	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
 	if !exists {
-		server.sendError(currentEndpoint, message.RequestID, "NOT_PAIRED", "endpoint has no active session")
-		return nil
-	}
-	if message.SessionID != sessionID {
-		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "message does not belong to the active session")
+		if currentEndpoint.paired.Load() {
+			server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "message does not belong to an active session")
+		} else {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_PAIRED", "endpoint has no active session")
+		}
 		return nil
 	}
 
@@ -296,24 +307,6 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 		return fmt.Errorf("forward tunnel data: %w", err)
 	}
 	return nil
-}
-
-func (server *Server) notifyPeer(currentEndpoint *endpoint, message protocol.Message) {
-	peerID, sessionID, exists := server.sessions.Peer(currentEndpoint.id)
-	if !exists {
-		return
-	}
-	peerValue, exists := server.endpoints.Load(peerID)
-	if !exists {
-		return
-	}
-
-	peerEndpoint := peerValue.(*endpoint)
-	_ = peerEndpoint.send(server.config, protocol.Message{
-		Type:      protocol.TypeClose,
-		RequestID: message.RequestID,
-		SessionID: sessionID,
-	})
 }
 
 func (server *Server) sendError(currentEndpoint *endpoint, requestID uint64, code string, message string) {
@@ -341,20 +334,24 @@ func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64
 }
 
 func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
-	peerID := server.sessions.Remove(currentEndpoint.id)
+	peers := server.sessions.Remove(currentEndpoint.id)
 	server.endpoints.Delete(currentEndpoint.id)
 	currentEndpoint.close()
 
-	if peerID == 0 {
-		return
+	for _, peer := range peers {
+		peerValue, exists := server.endpoints.Load(peer.EndpointID)
+		if !exists {
+			continue
+		}
+		peerEndpoint := peerValue.(*endpoint)
+		_ = peerEndpoint.send(server.config, protocol.Message{
+			Type:      protocol.TypeClose,
+			SessionID: peer.SessionID,
+		})
+		if currentEndpoint.serverRole {
+			peerEndpoint.close()
+		}
 	}
-	peerValue, exists := server.endpoints.Load(peerID)
-	if !exists {
-		return
-	}
-	peerEndpoint := peerValue.(*endpoint)
-	_ = peerEndpoint.send(server.config, protocol.Message{Type: protocol.TypeClose})
-	peerEndpoint.close()
 }
 
 func (server *Server) closeAllEndpoints() {

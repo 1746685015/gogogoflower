@@ -203,10 +203,13 @@ HRESULT ReadBufferView(
 
 namespace remote
 {
-RDSRdpTransportStream::RDSRdpTransportStream(RDSRelayConnection *connection)
+RDSRdpTransportStream::RDSRdpTransportStream(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId)
 	: m_mutex()
 	, m_workAvailable()
 	, m_connection(connection)
+	, m_sessionId(sessionId)
 	, m_callbacks()
 	, m_incomingData()
 	, m_pendingReads()
@@ -219,7 +222,7 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSRelayConnection *connection)
 	, m_bytesReceived(0)
 {
 	if (m_connection != nullptr)
-		m_connection->setDataObserver(this);
+		m_connection->setDataObserver(m_sessionId, this);
 }
 
 RDSRdpTransportStream::~RDSRdpTransportStream()
@@ -391,6 +394,11 @@ std::uint64_t RDSRdpTransportStream::bytesReceived() const
 	return m_bytesReceived.load();
 }
 
+void RDSRdpTransportStream::abort(HRESULT result)
+{
+	closeWithResult(FAILED(result) ? result : E_ABORT);
+}
+
 void RDSRdpTransportStream::detachConnection()
 {
 	RDSRelayConnection *connection = nullptr;
@@ -400,7 +408,7 @@ void RDSRdpTransportStream::detachConnection()
 		m_connection = nullptr;
 	}
 	if (connection != nullptr)
-		connection->setDataObserver(nullptr);
+		connection->clearDataObserver(m_sessionId, this);
 }
 
 HRESULT RDSRdpTransportStream::completeRead(
@@ -526,7 +534,9 @@ void RDSRdpTransportStream::runWorker()
 			const std::vector<std::uint8_t> chunk(
 				writeRequest.data.begin() + sent,
 				writeRequest.data.begin() + sent + chunkSize);
-			const int sendResult = writeRequest.connection->sendTunnelData(chunk);
+			const int sendResult = writeRequest.connection->sendTunnelData(
+				m_sessionId,
+				chunk);
 			if (sendResult != ERROR_SUCCESS)
 			{
 				result = HRESULT_FROM_WIN32(sendResult);
