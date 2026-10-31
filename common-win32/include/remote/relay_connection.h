@@ -82,6 +82,17 @@ public:
 		const RDSRelaySessionId &sessionId) = 0;
 };
 
+class IRDSRelayTaskObserver
+{
+public:
+	virtual ~IRDSRelayTaskObserver();
+	virtual void onRelayTaskMessage(
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload) = 0;
+};
+
 class RDSRelayConnection
 {
 public:
@@ -103,6 +114,7 @@ public:
 		IRDSRelayDataObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
+	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
@@ -112,6 +124,11 @@ public:
 	int sendControlMessage(
 		RDSRelayMessageType messageType,
 		const RDSRelaySessionId &sessionId);
+	int sendTaskMessage(
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload);
 
 private:
 	class RDSRelayConnectionData;

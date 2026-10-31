@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "remote/relay_protocol.h"
+#include "remote/task_protocol.h"
 
 namespace
 {
@@ -92,6 +93,63 @@ bool TestTruncatedFrame()
 		remote::RELAY_DEFAULT_MAXIMUM_PAYLOAD,
 		&decoded) == remote::RDSRelayProtocolResult::TruncatedFrameRelayProtocolResult;
 }
+
+bool TestTaskPayloadRoundTrips()
+{
+	remote::RDSCommandOffer commandInput;
+	commandInput.timeoutSeconds = 45;
+	commandInput.command = L"cmd.exe /d /c ver";
+	std::vector<std::uint8_t> payload;
+	if (remote::EncodeCommandOffer(commandInput, &payload)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return false;
+	remote::RDSCommandOffer commandOutput;
+	if (remote::DecodeCommandOffer(payload, &commandOutput)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+		|| commandOutput.timeoutSeconds != commandInput.timeoutSeconds
+		|| commandOutput.command != commandInput.command)
+		return false;
+
+	remote::RDSFileOffer fileInput;
+	fileInput.fileName = L"课程证据.bin";
+	fileInput.fileSize = 123456789ULL;
+	fileInput.sha256[0] = 0xA5;
+	if (remote::EncodeFileOffer(fileInput, &payload)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return false;
+	remote::RDSFileOffer fileOutput;
+	if (remote::DecodeFileOffer(payload, &fileOutput)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+		|| fileOutput.fileName != fileInput.fileName
+		|| fileOutput.fileSize != fileInput.fileSize
+		|| fileOutput.sha256 != fileInput.sha256)
+		return false;
+
+	remote::RDSFileChunk chunkInput;
+	chunkInput.offset = 987654321ULL;
+	chunkInput.data = {1, 2, 3, 4, 5};
+	if (remote::EncodeFileChunk(chunkInput, &payload)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return false;
+	remote::RDSFileChunk chunkOutput;
+	return remote::DecodeFileChunk(payload, &chunkOutput)
+		== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+		&& chunkOutput.offset == chunkInput.offset
+		&& chunkOutput.data == chunkInput.data;
+}
+
+bool TestTaskPayloadRejection()
+{
+	remote::RDSCommandOffer offer;
+	offer.command.assign(remote::TASK_MAXIMUM_COMMAND_BYTES + 1U, L'A');
+	std::vector<std::uint8_t> payload;
+	if (remote::EncodeCommandOffer(offer, &payload)
+		!= remote::RDSTaskDecodeResult::PayloadTooLargeTaskDecodeResult)
+		return false;
+	payload = {0, 0, 0, 0};
+	return remote::DecodeCommandOffer(payload, &offer)
+		== remote::RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+}
 }
 
 int main()
@@ -115,6 +173,16 @@ int main()
 	{
 		std::cerr << "Relay truncated-frame test failed.\n";
 		return 4;
+	}
+	if (!TestTaskPayloadRoundTrips())
+	{
+		std::cerr << "Task payload round-trip test failed.\n";
+		return 5;
+	}
+	if (!TestTaskPayloadRejection())
+	{
+		std::cerr << "Task payload rejection test failed.\n";
+		return 6;
 	}
 
 	std::cout << "Relay protocol tests passed.\n";

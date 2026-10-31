@@ -17,6 +17,9 @@
 #include <string>
 #include <vector>
 
+#include "remote/task_audit.h"
+#include "remote/task_protocol.h"
+
 namespace
 {
 bool InvitationToWide(
@@ -65,6 +68,32 @@ std::wstring ParticipantName(const remote::RDSRelaySessionId &sessionId)
 		name << std::setw(2) << static_cast<unsigned int>(sessionId[index]);
 	return name.str();
 }
+
+std::wstring OemOutputToWide(const std::vector<std::uint8_t> &output)
+{
+	if (output.empty()
+		|| output.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
+		return std::wstring();
+	const int requiredSize = MultiByteToWideChar(
+		CP_OEMCP,
+		0,
+		reinterpret_cast<const char *>(output.data()),
+		static_cast<int>(output.size()),
+		nullptr,
+		0);
+	if (requiredSize <= 0)
+		return L"[command output could not be decoded]";
+	std::wstring value(static_cast<std::size_t>(requiredSize), L'\0');
+	if (MultiByteToWideChar(
+		CP_OEMCP,
+		0,
+		reinterpret_cast<const char *>(output.data()),
+		static_cast<int>(output.size()),
+		value.data(),
+		requiredSize) != requiredSize)
+		return L"[command output could not be decoded]";
+	return value;
+}
 }
 
 namespace remote
@@ -77,6 +106,9 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_stream()
 	, m_controlGranted(false)
 	, m_controlPending(false)
+	, m_nextTaskId(1)
+	, m_activeCommandTaskId(0)
+	, m_fileTasks(L"client", false)
 {
 }
 
@@ -102,6 +134,7 @@ HRESULT RDSClientSessionController::onPaired(
 	stop();
 	m_connection = connection;
 	m_sessionId = sessionId;
+	m_fileTasks.initialize(GetParent(m_sessionHost), connection, sessionId);
 	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
 	return m_stream ? S_OK : E_OUTOFMEMORY;
 }
@@ -178,8 +211,74 @@ HRESULT RDSClientSessionController::onControlMessage(
 	return E_UNEXPECTED;
 }
 
+HRESULT RDSClientSessionController::onTaskMessage(
+	RDSRelayConnection *connection,
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &payload,
+	std::wstring *status)
+{
+	if (connection == nullptr || connection != m_connection || status == nullptr
+		|| sessionId != m_sessionId || requestId == 0)
+		return E_INVALIDARG;
+	if (messageType == RDSRelayMessageType::CommandAcceptRelayMessageType)
+	{
+		if (requestId != m_activeCommandTaskId)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		*status = L"Command task approved by the Server; execution started.";
+		AppendTaskAuditRecord(L"client", L"command-accepted", sessionId, requestId, L"running");
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::CommandRejectRelayMessageType
+		|| (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
+			&& requestId == m_activeCommandTaskId))
+	{
+		if (requestId != m_activeCommandTaskId)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		std::wstring reason;
+		if (DecodeTaskText(payload, &reason)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		m_activeCommandTaskId = 0;
+		*status = L"Command task rejected: " + reason;
+		AppendTaskAuditRecord(L"client", L"command-rejected", sessionId, requestId, L"rejected");
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::CommandOutputRelayMessageType)
+	{
+		if (requestId != m_activeCommandTaskId)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		*status = L"Command output: " + OemOutputToWide(payload);
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::CommandResultRelayMessageType)
+	{
+		RDSCommandResult commandResult;
+		if (requestId != m_activeCommandTaskId
+			|| DecodeCommandResult(payload, &commandResult)
+				!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		m_activeCommandTaskId = 0;
+		*status = L"Command task finished with exit code "
+			+ std::to_wstring(commandResult.exitCode)
+			+ L" and status "
+			+ std::to_wstring(static_cast<unsigned int>(commandResult.status))
+			+ L".";
+		AppendTaskAuditRecord(
+			L"client",
+			L"command-finished",
+			sessionId,
+			requestId,
+			std::to_wstring(static_cast<unsigned int>(commandResult.status)));
+		return S_OK;
+	}
+	return m_fileTasks.handleMessage(messageType, requestId, payload, status);
+}
+
 void RDSClientSessionController::stop()
 {
+	m_fileTasks.stop();
 	m_viewer.disconnect();
 	if (m_stream)
 	{
@@ -191,6 +290,7 @@ void RDSClientSessionController::stop()
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;
 	m_controlPending = false;
+	m_activeCommandTaskId = 0;
 }
 
 void RDSClientSessionController::resize(int width, int height)
@@ -244,5 +344,64 @@ HRESULT RDSClientSessionController::updateControlLease(
 	UNREFERENCED_PARAMETER(status);
 	UNREFERENCED_PARAMETER(nextButtonLabel);
 	return S_FALSE;
+}
+
+bool RDSClientSessionController::supportsCommandSubmission() const
+{
+	return true;
+}
+
+HRESULT RDSClientSessionController::submitCommand(
+	const std::wstring &command,
+	std::wstring *status)
+{
+	if (status == nullptr)
+		return E_POINTER;
+	if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+	if (m_activeCommandTaskId != 0)
+	{
+		const int cancelResult = m_connection->sendTaskMessage(
+			RDSRelayMessageType::CommandCancelRelayMessageType,
+			m_activeCommandTaskId,
+			m_sessionId,
+			{});
+		if (cancelResult != ERROR_SUCCESS)
+			return HRESULT_FROM_WIN32(cancelResult);
+		*status = L"Command cancellation requested; waiting for final task status.";
+		AppendTaskAuditRecord(
+			L"client",
+			L"command-cancel",
+			m_sessionId,
+			m_activeCommandTaskId,
+			L"requested");
+		return S_OK;
+	}
+
+	RDSCommandOffer offer;
+	offer.command = command;
+	std::vector<std::uint8_t> payload;
+	if (EncodeCommandOffer(offer, &payload)
+		!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return E_INVALIDARG;
+	const std::uint64_t requestId = m_nextTaskId++;
+	const int sendResult = m_connection->sendTaskMessage(
+		RDSRelayMessageType::CommandOfferRelayMessageType,
+		requestId,
+		m_sessionId,
+		payload);
+	if (sendResult != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(sendResult);
+	m_activeCommandTaskId = requestId;
+	*status = L"Command task submitted; explicit Server approval is required.";
+	AppendTaskAuditRecord(L"client", L"command-offered", m_sessionId, requestId, L"pending");
+	return S_OK;
+}
+
+HRESULT RDSClientSessionController::offerFile(
+	const std::wstring &path,
+	std::wstring *status)
+{
+	return m_fileTasks.offerFile(path, status);
 }
 }

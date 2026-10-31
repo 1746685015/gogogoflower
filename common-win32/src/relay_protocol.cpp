@@ -71,7 +71,7 @@ bool IsKnownMessageType(remote::RDSRelayMessageType type)
 	return numericType >= static_cast<std::uint16_t>(
 		remote::RDSRelayMessageType::RegisterRelayMessageType)
 		&& numericType <= static_cast<std::uint16_t>(
-			remote::RDSRelayMessageType::ControlRevokedRelayMessageType);
+			remote::RDSRelayMessageType::DiagnosticResultRelayMessageType);
 }
 }
 

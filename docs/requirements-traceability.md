@@ -13,12 +13,12 @@
 | A1 | 三端跑通 | Verified on this machine | `relay-go`、`remote_client`、`remote_server` | 三轮独立进程 UI + Relay + RDP 闭环；未做双机公网 |
 | A2 | 远程看桌面 | Implemented | hosted Viewer + RDP transport | ActiveX 与已认证参与者已自动验证；仍需人工画面截图 |
 | A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
-| A4 | 侧信道指令 | Not Started | 计划 command task | 请求 ID、授权、结果、审计 |
-| A5 | 工具下发 | Not Started | 计划 transfer/downloader | 校验与用户确认 |
-| B0 | 远程终端 | Not Started | 计划 terminal task | 超时、中断、输出 |
+| A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 请求 ID、Server 授权、输出、退出码、审计 |
+| A5 | 工具下发 | Implemented | file task | 用户确认、分块与 SHA-256；可信来源策略待 M6 工作流 |
+| B0 | 远程终端 | Implemented | one-shot command task | 输出、超时、取消已验证；交互式会话待 M6 |
 | B0 | VS 远程调试 | Not Started | 计划 debug workflow | 断点、单步、变量 |
 | B0 | 远程 AI 辅助 | Not Started | 计划 diagnostics workflow | 建议、人工确认、复核 |
-| B1 | 文件传输 | Not Started | 计划 transfer | 双向、校验、续传 |
+| B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
 | B1 | 文件映射 | Not Started | 待 ADR | 等价方案演示 |
 | B1 | 备份上传 | Not Started | 计划 backup task | 范围确认、校验 |
 | B1 | 权限切换 | Not Started | 计划 permission/session | 低权限与授权重连 |
@@ -93,3 +93,17 @@
 | Server 撤销控制 | Verified on this machine | B 收到 `CONTROL_REVOKED` 并回到只读 |
 | 连续生命周期 | Verified on this machine | 双 Client 完整流程连续三轮通过 |
 | 时间租约 | Verified on this machine | 测试配置 2 秒后自动降为只读；生产默认 300 秒 |
+
+## M5 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| 命令提交与逐次授权 | Verified on this machine | `test-ui-rdp-integration.ps1 -TestTasks` 与 M5 截图 |
+| 输出、退出码、超时和取消 | Verified on this machine | `command_task_runner_tests`；Job Object 进程树终止 |
+| 任务审计 | Verified on this machine | `%LOCALAPPDATA%/RemoteDesktopCourseProject/task-audit.jsonl`；不含任务内容 |
+| 文件消息与方向权限 | Verified | Go Relay 方向测试、C++ payload round-trip |
+| 分块、偏移、重复块与损坏拒绝 | Verified on this machine | `file_transfer_tests` |
+| 双向 Relay 文件传输 | Verified on this machine | `test-task-channel-integration.ps1`；1.5 MiB 与空文件 |
+| SHA-256 完整性 | Verified on this machine | 双向 probe 对源文件和接收文件重新计算摘要 |
+| 断点续传与取消 | Verified on this machine | `.rds.part` resume 单元测试；取消清理/保留测试 |
+| 文件覆盖授权 | Implemented | 交互式 `GetSaveFileName` + `OFN_OVERWRITEPROMPT` |

@@ -9,6 +9,7 @@
 #include "remote/relay_app_window.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <objbase.h>
 
 #include <algorithm>
@@ -30,14 +31,18 @@ constexpr wchar_t WINDOW_CLASS_NAME[] = L"RDSRelayApplicationWindow";
 constexpr UINT RELAY_EVENT_MESSAGE = WM_APP + 1U;
 constexpr UINT RELAY_INVITATION_MESSAGE = WM_APP + 2U;
 constexpr UINT RELAY_CONTROL_MESSAGE = WM_APP + 3U;
+constexpr UINT RELAY_TASK_MESSAGE = WM_APP + 4U;
 constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
 constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
 constexpr int CONNECT_CONTROL_ID = 1001;
 constexpr int CONTROL_PERMISSION_ID = 1002;
+constexpr int SUBMIT_COMMAND_ID = 1003;
+constexpr int COMMAND_EDIT_ID = 1004;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
 constexpr int DISCONNECT_MENU_ID = 2003;
 constexpr int ABOUT_MENU_ID = 2004;
+constexpr int SEND_FILE_MENU_ID = 2005;
 
 struct RDSRelayInvitationEvent
 {
@@ -49,6 +54,14 @@ struct RDSRelayControlEvent
 {
 	remote::RDSRelayMessageType messageType;
 	remote::RDSRelaySessionId sessionId;
+};
+
+struct RDSRelayTaskEvent
+{
+	remote::RDSRelayMessageType messageType;
+	std::uint64_t requestId;
+	remote::RDSRelaySessionId sessionId;
+	std::vector<std::uint8_t> payload;
 };
 
 std::wstring WindowText(HWND window)
@@ -97,6 +110,9 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_keyEdit(nullptr)
 	, m_connectButton(nullptr)
 	, m_controlButton(nullptr)
+	, m_commandLabel(nullptr)
+	, m_commandEdit(nullptr)
+	, m_commandButton(nullptr)
 	, m_statusLabel(nullptr)
 	, m_sessionHost(nullptr)
 	, m_logEdit(nullptr)
@@ -106,6 +122,7 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 {
 	m_connection.setInvitationObserver(this);
 	m_connection.setControlObserver(this);
+	m_connection.setTaskObserver(this);
 }
 
 RDSRelayAppWindow::~RDSRelayAppWindow()
@@ -233,6 +250,25 @@ void RDSRelayAppWindow::onRelayControlMessage(
 		controlEvent.release();
 }
 
+void RDSRelayAppWindow::onRelayTaskMessage(
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &payload)
+{
+	std::unique_ptr<RDSRelayTaskEvent> taskEvent = std::make_unique<RDSRelayTaskEvent>();
+	taskEvent->messageType = messageType;
+	taskEvent->requestId = requestId;
+	taskEvent->sessionId = sessionId;
+	taskEvent->payload = payload;
+	if (PostMessageW(
+		m_window,
+		RELAY_TASK_MESSAGE,
+		0,
+		reinterpret_cast<LPARAM>(taskEvent.get())) != FALSE)
+		taskEvent.release();
+}
+
 LRESULT CALLBACK RDSRelayAppWindow::windowProcedure(
 	HWND window,
 	UINT message,
@@ -270,6 +306,10 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			toggleConnection();
 		else if (command == CONTROL_PERMISSION_ID)
 			toggleControlPermission();
+		else if (command == SUBMIT_COMMAND_ID)
+			submitCommand();
+		else if (command == SEND_FILE_MENU_ID)
+			offerFile();
 		else if (command == DISCONNECT_MENU_ID)
 			disconnectFromRelay();
 		else if (command == EXIT_MENU_ID)
@@ -315,6 +355,20 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			handleControlMessage(
 				controlEvent->messageType,
 				controlEvent->sessionId);
+		return 0;
+	}
+	case RELAY_TASK_MESSAGE:
+	{
+		std::unique_ptr<RDSRelayTaskEvent> taskEvent(
+			reinterpret_cast<RDSRelayTaskEvent *>(longParameter));
+		if (taskEvent)
+		{
+			handleTaskMessage(
+				taskEvent->messageType,
+				taskEvent->requestId,
+				taskEvent->sessionId,
+				taskEvent->payload);
+		}
 		return 0;
 	}
 	case WM_CLOSE:
@@ -374,6 +428,23 @@ bool RDSRelayAppWindow::createControls()
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONTROL_PERMISSION_ID)),
 		m_instance,
 		nullptr);
+	m_commandLabel = CreateWindowExW(
+		0, L"STATIC", L"Approved command", WS_CHILD,
+		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	m_commandEdit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", L"ver",
+		WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+		0, 0, 0, 0, m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(COMMAND_EDIT_ID)),
+		m_instance,
+		nullptr);
+	m_commandButton = CreateWindowExW(
+		0, L"BUTTON", L"Submit / cancel",
+		WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		0, 0, 0, 0, m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(SUBMIT_COMMAND_ID)),
+		m_instance,
+		nullptr);
 	m_statusLabel = CreateWindowExW(
 		0, L"STATIC", L"Disconnected", WS_CHILD | WS_VISIBLE | SS_LEFT,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
@@ -387,7 +458,7 @@ bool RDSRelayAppWindow::createControls()
 			| ES_AUTOVSCROLL | ES_READONLY,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 
-	const std::array<HWND, 11> controls = {
+	const std::array<HWND, 14> controls = {
 		m_addressLabel,
 		m_addressEdit,
 		m_portLabel,
@@ -396,6 +467,9 @@ bool RDSRelayAppWindow::createControls()
 		m_keyEdit,
 		m_connectButton,
 		m_controlButton,
+		m_commandLabel,
+		m_commandEdit,
+		m_commandButton,
 		m_statusLabel,
 		m_sessionHost,
 		m_logEdit
@@ -409,9 +483,16 @@ bool RDSRelayAppWindow::createControls()
 		ApplyDefaultFont(control);
 	if (m_controller != nullptr && m_controller->supportsControlToggle())
 		ShowWindow(m_controlButton, SW_SHOW);
+	if (m_controller != nullptr && m_controller->supportsCommandSubmission())
+	{
+		ShowWindow(m_commandLabel, SW_SHOW);
+		ShowWindow(m_commandEdit, SW_SHOW);
+		ShowWindow(m_commandButton, SW_SHOW);
+	}
 	SendMessageW(m_addressEdit, EM_SETLIMITTEXT, 255, 0);
 	SendMessageW(m_portEdit, EM_SETLIMITTEXT, 5, 0);
 	SendMessageW(m_keyEdit, EM_SETLIMITTEXT, 128, 0);
+	SendMessageW(m_commandEdit, EM_SETLIMITTEXT, 4096, 0);
 
 	RECT clientArea = {};
 	GetClientRect(m_window, &clientArea);
@@ -436,6 +517,7 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		return false;
 
 	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"E&xit");
+	InsertMenuW(fileMenu, 0, MF_BYPOSITION | MF_STRING, SEND_FILE_MENU_ID, L"&Send file...");
 	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"&Connect / Register");
 	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
 	AppendMenuW(helpMenu, MF_STRING, ABOUT_MENU_ID, L"&About");
@@ -506,7 +588,36 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 			TRUE);
 	}
 
-	const int sessionY = statusY + editHeight + margin;
+	const bool showCommand = m_controller != nullptr
+		&& m_controller->supportsCommandSubmission();
+	int sessionY = statusY + editHeight + margin;
+	if (showCommand)
+	{
+		const int commandLabelWidth = scaled(125);
+		const int commandButtonWidth = scaled(125);
+		MoveWindow(
+			m_commandLabel,
+			margin,
+			sessionY + scaled(3),
+			commandLabelWidth,
+			labelHeight,
+			TRUE);
+		MoveWindow(
+			m_commandEdit,
+			margin + commandLabelWidth,
+			sessionY,
+			(std::max)(0, width - 3 * margin - commandLabelWidth - commandButtonWidth),
+			editHeight,
+			TRUE);
+		MoveWindow(
+			m_commandButton,
+			(std::max)(margin, width - margin - commandButtonWidth),
+			sessionY,
+			commandButtonWidth,
+			editHeight,
+			TRUE);
+		sessionY += editHeight + margin;
+	}
 	const int logHeight = (std::min)(scaled(150), (std::max)(scaled(90), height / 4));
 	const int logY = (std::max)(sessionY, height - margin - logHeight);
 	const int sessionHeight = (std::max)(0, logY - sessionY - margin);
@@ -677,6 +788,34 @@ void RDSRelayAppWindow::handleControlMessage(
 	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
 }
 
+void RDSRelayAppWindow::handleTaskMessage(
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &payload)
+{
+	if (m_controller == nullptr)
+		return;
+	std::wstring status;
+	const HRESULT result = m_controller->onTaskMessage(
+		&m_connection,
+		messageType,
+		requestId,
+		sessionId,
+		payload,
+		&status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Task message", result));
+		return;
+	}
+	if (!status.empty())
+	{
+		appendLog(status);
+		setStatus(status);
+	}
+}
+
 void RDSRelayAppWindow::handleControlLeaseTimer()
 {
 	if (m_controller == nullptr)
@@ -710,6 +849,46 @@ void RDSRelayAppWindow::toggleControlPermission()
 	appendLog(status);
 	setStatus(status);
 	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+}
+
+void RDSRelayAppWindow::submitCommand()
+{
+	if (m_controller == nullptr || !m_controller->supportsCommandSubmission())
+		return;
+	std::wstring status;
+	const HRESULT result = m_controller->submitCommand(WindowText(m_commandEdit), &status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Command submission", result));
+		return;
+	}
+	appendLog(status);
+	setStatus(status);
+}
+
+void RDSRelayAppWindow::offerFile()
+{
+	if (m_controller == nullptr)
+		return;
+	std::vector<wchar_t> path(32768, L'\0');
+	OPENFILENAMEW dialog = {};
+	dialog.lStructSize = sizeof(dialog);
+	dialog.hwndOwner = m_window;
+	dialog.lpstrFile = path.data();
+	dialog.nMaxFile = static_cast<DWORD>(path.size());
+	dialog.lpstrFilter = L"All files\0*.*\0\0";
+	dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+	if (!GetOpenFileNameW(&dialog))
+		return;
+	std::wstring status;
+	const HRESULT result = m_controller->offerFile(path.data(), &status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"File offer", result));
+		return;
+	}
+	appendLog(status);
+	setStatus(status);
 }
 
 void RDSRelayAppWindow::appendLog(const std::wstring &message)

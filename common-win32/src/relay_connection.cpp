@@ -169,6 +169,8 @@ IRDSRelayInvitationObserver::~IRDSRelayInvitationObserver() = default;
 
 IRDSRelayControlObserver::~IRDSRelayControlObserver() = default;
 
+IRDSRelayTaskObserver::~IRDSRelayTaskObserver() = default;
+
 class RDSRelayConnection::RDSRelayConnectionData
 {
 public:
@@ -190,6 +192,7 @@ public:
 		IRDSRelayDataObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
+	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
@@ -199,6 +202,11 @@ public:
 	int sendControlMessage(
 		RDSRelayMessageType messageType,
 		const RDSRelaySessionId &sessionId);
+	int sendTaskMessage(
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload);
 
 private:
 	RDSRelayConnectionData(const RDSRelayConnectionData &) = delete;
@@ -240,6 +248,7 @@ private:
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
 	IRDSRelayInvitationObserver *m_invitationObserver;
 	IRDSRelayControlObserver *m_controlObserver;
+	IRDSRelayTaskObserver *m_taskObserver;
 };
 
 RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
@@ -262,6 +271,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_dataObservers()
 	, m_invitationObserver(nullptr)
 	, m_controlObserver(nullptr)
+	, m_taskObserver(nullptr)
 {
 }
 
@@ -353,6 +363,13 @@ void RDSRelayConnection::RDSRelayConnectionData::setControlObserver(
 	m_controlObserver = observer;
 }
 
+void RDSRelayConnection::RDSRelayConnectionData::setTaskObserver(
+	IRDSRelayTaskObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	m_taskObserver = observer;
+}
+
 int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
 	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &data)
@@ -411,6 +428,46 @@ int RDSRelayConnection::RDSRelayConnectionData::sendControlMessage(
 	frame.type = messageType;
 	frame.requestId = m_nextRequestId++;
 	frame.sessionId = sessionId;
+	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &payload)
+{
+	const bool clientOnly = messageType == RDSRelayMessageType::CommandOfferRelayMessageType
+		|| messageType == RDSRelayMessageType::CommandCancelRelayMessageType
+		|| messageType == RDSRelayMessageType::DiagnosticRequestRelayMessageType;
+	const bool serverOnly = messageType == RDSRelayMessageType::CommandAcceptRelayMessageType
+		|| messageType == RDSRelayMessageType::CommandRejectRelayMessageType
+		|| messageType == RDSRelayMessageType::CommandOutputRelayMessageType
+		|| messageType == RDSRelayMessageType::CommandResultRelayMessageType
+		|| messageType == RDSRelayMessageType::DiagnosticResultRelayMessageType;
+	const bool bidirectional = messageType == RDSRelayMessageType::FileOfferRelayMessageType
+		|| messageType == RDSRelayMessageType::FileAcceptRelayMessageType
+		|| messageType == RDSRelayMessageType::FileChunkRelayMessageType
+		|| messageType == RDSRelayMessageType::FileAckRelayMessageType
+		|| messageType == RDSRelayMessageType::FileFinishRelayMessageType
+		|| messageType == RDSRelayMessageType::FileVerifyRelayMessageType
+		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType
+		|| messageType == RDSRelayMessageType::TaskErrorRelayMessageType;
+	if (requestId == 0 || sessionId == RDSRelaySessionId()
+		|| (!clientOnly && !serverOnly && !bidirectional)
+		|| (clientOnly && m_role != RDSRelayRole::ClientRelayRole)
+		|| (serverOnly && m_role != RDSRelayRole::ServerRelayRole))
+		return WSAEACCES;
+	if (payload.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+		return WSAEMSGSIZE;
+	if (!m_paired.load())
+		return WSAENOTCONN;
+
+	RDSRelayFrame frame;
+	frame.type = messageType;
+	frame.requestId = requestId;
+	frame.sessionId = sessionId;
+	frame.payload = payload;
 	return sendFrame(frame);
 }
 
@@ -665,10 +722,41 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			m_controlObserver->onRelayControlMessage(frame.type, frame.sessionId);
 		break;
 	}
+	case RDSRelayMessageType::CommandOfferRelayMessageType:
+	case RDSRelayMessageType::CommandAcceptRelayMessageType:
+	case RDSRelayMessageType::CommandRejectRelayMessageType:
+	case RDSRelayMessageType::CommandCancelRelayMessageType:
+	case RDSRelayMessageType::CommandOutputRelayMessageType:
+	case RDSRelayMessageType::CommandResultRelayMessageType:
+	case RDSRelayMessageType::FileOfferRelayMessageType:
+	case RDSRelayMessageType::FileAcceptRelayMessageType:
+	case RDSRelayMessageType::FileChunkRelayMessageType:
+	case RDSRelayMessageType::FileAckRelayMessageType:
+	case RDSRelayMessageType::FileFinishRelayMessageType:
+	case RDSRelayMessageType::FileVerifyRelayMessageType:
+	case RDSRelayMessageType::FileCancelRelayMessageType:
+	case RDSRelayMessageType::TaskErrorRelayMessageType:
+	case RDSRelayMessageType::DiagnosticRequestRelayMessageType:
+	case RDSRelayMessageType::DiagnosticResultRelayMessageType:
+	{
+		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+		if (m_taskObserver != nullptr)
+		{
+			m_taskObserver->onRelayTaskMessage(
+				frame.type,
+				frame.requestId,
+				frame.sessionId,
+				frame.payload);
+		}
+		break;
+	}
 	case RDSRelayMessageType::PairFailedRelayMessageType:
-	case RDSRelayMessageType::ErrorRelayMessageType:
 		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
 		*shouldClose = true;
+		break;
+	case RDSRelayMessageType::ErrorRelayMessageType:
+		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
+		*shouldClose = !m_paired.load();
 		break;
 	case RDSRelayMessageType::CloseRelayMessageType:
 		if (m_role == RDSRelayRole::ServerRelayRole
@@ -881,6 +969,11 @@ void RDSRelayConnection::setControlObserver(IRDSRelayControlObserver *observer)
 	m_data->setControlObserver(observer);
 }
 
+void RDSRelayConnection::setTaskObserver(IRDSRelayTaskObserver *observer)
+{
+	m_data->setTaskObserver(observer);
+}
+
 int RDSRelayConnection::sendTunnelData(
 	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &data)
@@ -900,5 +993,14 @@ int RDSRelayConnection::sendControlMessage(
 	const RDSRelaySessionId &sessionId)
 {
 	return m_data->sendControlMessage(messageType, sessionId);
+}
+
+int RDSRelayConnection::sendTaskMessage(
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const std::vector<std::uint8_t> &payload)
+{
+	return m_data->sendTaskMessage(messageType, requestId, sessionId, payload);
 }
 }

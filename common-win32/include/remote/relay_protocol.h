@@ -38,7 +38,23 @@ enum class RDSRelayMessageType : std::uint16_t
 	ControlGrantedRelayMessageType,
 	ControlDeniedRelayMessageType,
 	ControlReleaseRelayMessageType,
-	ControlRevokedRelayMessageType
+	ControlRevokedRelayMessageType,
+	CommandOfferRelayMessageType,
+	CommandAcceptRelayMessageType,
+	CommandRejectRelayMessageType,
+	CommandCancelRelayMessageType,
+	CommandOutputRelayMessageType,
+	CommandResultRelayMessageType,
+	FileOfferRelayMessageType,
+	FileAcceptRelayMessageType,
+	FileChunkRelayMessageType,
+	FileAckRelayMessageType,
+	FileFinishRelayMessageType,
+	FileVerifyRelayMessageType,
+	FileCancelRelayMessageType,
+	TaskErrorRelayMessageType,
+	DiagnosticRequestRelayMessageType,
+	DiagnosticResultRelayMessageType
 };
 
 enum class RDSRelayProtocolResult

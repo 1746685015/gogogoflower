@@ -24,6 +24,7 @@ class RDSRelayAppWindow
 	: public IRDSRelayConnectionObserver
 	, public IRDSRelayInvitationObserver
 	, public IRDSRelayControlObserver
+	, public IRDSRelayTaskObserver
 {
 public:
 	RDSRelayAppWindow(
@@ -40,6 +41,11 @@ public:
 	virtual void onRelayControlMessage(
 		RDSRelayMessageType messageType,
 		const RDSRelaySessionId &sessionId) override;
+	virtual void onRelayTaskMessage(
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload) override;
 
 private:
 	RDSRelayAppWindow(const RDSRelayAppWindow &) = delete;
@@ -67,8 +73,15 @@ private:
 	void handleControlMessage(
 		RDSRelayMessageType messageType,
 		const RDSRelaySessionId &sessionId);
+	void handleTaskMessage(
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload);
 	void handleControlLeaseTimer();
 	void toggleControlPermission();
+	void submitCommand();
+	void offerFile();
 	void appendLog(const std::wstring &message);
 	void setConnectionControlsEnabled(bool enabled);
 	void setStatus(const std::wstring &status);
@@ -85,6 +98,9 @@ private:
 	HWND m_keyEdit;
 	HWND m_connectButton;
 	HWND m_controlButton;
+	HWND m_commandLabel;
+	HWND m_commandEdit;
+	HWND m_commandButton;
 	HWND m_statusLabel;
 	HWND m_sessionHost;
 	HWND m_logEdit;

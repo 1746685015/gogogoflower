@@ -57,6 +57,16 @@
 - 测试配置将控制租约缩短到 2 秒，超时后 Server 自动降权并通知控制者。
 - 上述完整 UI 生命周期连续三轮通过。
 
+### M5 task channel
+
+- 命令 payload 正常、超长、畸形 UTF-8 与无效超时。
+- Client 提交后 Server 明确批准/拒绝；输出和退出码关联同一 request ID。
+- 命令完成、1 秒超时和主动取消；取消终止 Job Object 子进程树。
+- 空文件、小文件、200 KiB、1.5 MiB 和双向 Relay 传输。
+- 错误偏移、完全重复块、损坏内容、取消与 `.rds.part` resume。
+- 接收方选择路径、覆盖提示、SHA-256 一致后提交。
+- 任务审计不含命令、输出或文件内容；文件/命令失败不关闭 Relay/RDP session。
+
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
 
 ## 下一批测试
@@ -66,6 +76,7 @@ Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执�
 - 持续 fuzz protocol decoder。
 - Relay 进程终止与重启。
 - 三个以上 Client 的规模/压力测试、局域网双机与公网中转。
+- 100 MiB/1 GiB 文件、断网后跨连接 resume、磁盘配额/磁盘满故障注入。
 - 人工核对画面持续刷新和真实鼠标/键盘输入。
 - W0-W5 弱网档位、资源增长和干净环境复现。
 

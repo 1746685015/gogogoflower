@@ -2,7 +2,9 @@ param(
 	[ValidateSet("x64", "x86")]
 	[string]$Architecture = "x64",
 	[ValidateSet("Debug", "Release")]
-	[string]$Configuration = "Debug"
+	[string]$Configuration = "Debug",
+	[ValidateRange(5, 60)]
+	[int]$ExitTimeoutSeconds = 15
 )
 
 $ErrorActionPreference = "Stop"
@@ -91,9 +93,9 @@ foreach ($relativePath in $applicationPaths)
 		{
 			throw "UI application rejected the close request: $applicationPath"
 		}
-		if (-not $applicationProcess.WaitForExit(5000))
+		if (-not $applicationProcess.WaitForExit($ExitTimeoutSeconds * 1000))
 		{
-			throw "UI application did not exit within five seconds: $applicationPath"
+			throw "UI application did not exit within $ExitTimeoutSeconds seconds: $applicationPath"
 		}
 		if ($applicationProcess.ExitCode -ne 0)
 		{

@@ -11,6 +11,7 @@ param(
 	[int]$ClientCount = 1,
 	[ValidateRange(0, 3600)]
 	[int]$ControlLeaseSeconds = 0,
+	[switch]$TestTasks,
 	[string]$EvidenceDirectory = ""
 )
 
@@ -146,6 +147,12 @@ public static class RDSRdpUiTestNative
 			0x0111,
 			new IntPtr(identifier),
 			button);
+	}
+
+	public static bool SetControlTextById(IntPtr parent, int identifier, string value)
+	{
+		IntPtr control = GetDlgItem(parent, identifier);
+		return control != IntPtr.Zero && SetControlText(control, value);
 	}
 
 	public static string ReadAllText(IntPtr parent)
@@ -362,9 +369,14 @@ try
 		{
 			$applicationWindowStyle = if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) { "Hidden" } else { "Normal" }
 			$previousControlLease = $env:RDS_CONTROL_LEASE_SECONDS
+			$previousTaskAutoApprove = $env:RDS_TASK_AUTO_APPROVE
 			if ($ControlLeaseSeconds -gt 0)
 			{
 				$env:RDS_CONTROL_LEASE_SECONDS = $ControlLeaseSeconds.ToString()
+			}
+			if ($TestTasks)
+			{
+				$env:RDS_TASK_AUTO_APPROVE = "1"
 			}
 			try
 			{
@@ -382,6 +394,14 @@ try
 				else
 				{
 					$env:RDS_CONTROL_LEASE_SECONDS = $previousControlLease
+				}
+				if ($null -eq $previousTaskAutoApprove)
+				{
+					Remove-Item Env:RDS_TASK_AUTO_APPROVE -ErrorAction SilentlyContinue
+				}
+				else
+				{
+					$env:RDS_TASK_AUTO_APPROVE = $previousTaskAutoApprove
 				}
 			}
 			$serverWindow = Wait-RDSWindow -Process $serverProcess
@@ -609,6 +629,30 @@ try
 					throw "Server could not revoke control and return the Viewer to view-only mode."
 				}
 			}
+			if ($TestTasks)
+			{
+				if (-not [RDSRdpUiTestNative]::SetControlTextById(
+					$firstClient.Window,
+					1004,
+					"echo M5-ui-command"))
+				{
+					throw "Could not populate the Client command field."
+				}
+				[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1003) | Out-Null
+				if (-not (Wait-RDSText `
+					-Window $firstClient.Window `
+					-Expected "Command task finished with exit code 0" `
+					-TimeoutSeconds 15))
+				{
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
+					Write-Host ([RDSRdpUiTestNative]::ReadAllText($firstClient.Window))
+					throw "Authorized command task did not return a successful result."
+				}
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "M5-ui-command"))
+				{
+					throw "Authorized command output was not returned to the Client."
+				}
+			}
 			if ($iteration -eq 1 -and -not [string]::IsNullOrWhiteSpace($EvidenceDirectory))
 			{
 				$resolvedEvidenceDirectory = [System.IO.Path]::GetFullPath($EvidenceDirectory)
@@ -619,6 +663,11 @@ try
 				{
 					$serverEvidence = Join-Path $resolvedEvidenceDirectory "m4-server-multi-client.png"
 					$clientEvidence = Join-Path $resolvedEvidenceDirectory "m4-client-controller.png"
+				}
+				if ($TestTasks)
+				{
+					$serverEvidence = Join-Path $resolvedEvidenceDirectory "m5-server-task-approval.png"
+					$clientEvidence = Join-Path $resolvedEvidenceDirectory "m5-client-task-result.png"
 				}
 				$serverCaptured = [RDSRdpUiTestNative]::SaveWindowPng($serverWindow, $serverEvidence)
 				$clientCaptured = [RDSRdpUiTestNative]::SaveWindowPng($clients[0].Window, $clientEvidence)

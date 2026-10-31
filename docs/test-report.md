@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-10-30（Asia/Shanghai）
+测试日期：2026-11-01（Asia/Shanghai）
 
 ## 环境
 
@@ -50,17 +50,24 @@
 | Control lease timeout | PASS | 测试配置 2 秒，超时自动撤销并通知 Client；默认 300 秒 |
 | M4 repeated lifecycle | PASS | 双 Client 完整仲裁与退出流程连续三轮 |
 | M4 visual screenshot | PASS | Server 双参与者日志与 Client 权限状态；KEY 已遮蔽 |
+| M5 task payload codec | PASS | 命令、文件 offer/chunk/offset/verify 正常与超限/畸形拒绝 |
+| Command task runner | PASS | 输出、退出码、1 秒超时、取消；Job Object 终止子进程树 |
+| Authorized command UI | PASS | Client 提交、Server 显式测试批准、输出与 exit 0 回传 |
+| File transfer state machine | PASS | 空/小/200 KB、重复块、错误偏移、resume、元数据隔离、损坏、取消、目标路径不可用 |
+| Bidirectional Relay file task | PASS | Client→Server 1.5 MiB、Server→Client 空文件，SHA-256 相同 |
+| Task audit | PASS | JSONL 记录角色/session/request/result，不记录命令或文件内容 |
 
 ## 结果解释
 
-M3/M4 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能经 Go Relay 同时完成 RDP 认证。Server 能按匿名 session 派生名称识别参与者，并保证最多一个 attendee 为 `INTERACTIVE`。自动化覆盖冲突拒绝、释放、切换、撤销和一个参与者退出后的隔离。由于没有人工视觉录像和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
+M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能经 Go Relay 同时完成 RDP 认证。Server 保证最多一个 attendee 为 `INTERACTIVE`，任务授权与键鼠授权相互独立。M5 另外以真实 Relay 验证双向文件和命令结果；文件失败只取消对应 task，不关闭 RDP session。由于没有人工视觉录像和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
 
 ## 未执行
 
 - Windows 7/其他机器。
 - GUI Viewer 的人工画面持续性与真实键鼠事件。
-- 三个以上 Viewer、基于时间的控制租约和长时间多人压力。
+- 三个以上 Viewer 和长时间多人压力。
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
 - 局域网/公网 Relay + RDP 端到端。
+- 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
 
 这些项目在完成前不得标记为 Verified。

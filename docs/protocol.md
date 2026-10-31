@@ -40,6 +40,16 @@
 | 14 | CONTROL_DENIED | Server → Relay → Client | 空；冲突或拒绝 |
 | 15 | CONTROL_RELEASE | Client → Relay → Server | 空；主动释放 |
 | 16 | CONTROL_REVOKED | Server → Relay → Client | 空；Server 撤销 |
+| 17-22 | COMMAND_* | Client 提交；Server 决策/输出/结果 | 超时、UTF-8 命令、输出块或退出状态 |
+| 23 | FILE_OFFER | 双向 | 文件名、64 位长度、SHA-256 |
+| 24 | FILE_ACCEPT | 双向 | 已确认的 64 位续传偏移 |
+| 25 | FILE_CHUNK | 双向 | 64 位偏移 + 最多 48 KiB 数据 |
+| 26 | FILE_ACK | 双向 | 接收端已持久写入的 64 位偏移 |
+| 27 | FILE_FINISH | 双向 | 空；发送端声明完成 |
+| 28 | FILE_VERIFY | 双向 | 校验状态 + SHA-256 |
+| 29 | FILE_CANCEL | 双向 | UTF-8 原因 |
+| 30 | TASK_ERROR | 双向 | UTF-8 错误摘要 |
+| 31-32 | DIAGNOSTIC_* | Client 请求；Server 响应 | 与命令/文件类型分离的诊断载荷 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
 
@@ -75,6 +85,16 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 - 已存在控制者时，其他请求立即收到 `CONTROL_DENIED`。
 - Server 批准后设置指定 RDP attendee 为 `INTERACTIVE` 并发送 `CONTROL_GRANTED`。
 - `CONTROL_RELEASE`、`CONTROL_REVOKED`、默认 300 秒租约到期或控制者断开都会清空唯一控制者状态。
+
+## M5 任务状态与权限
+
+- `COMMAND_OFFER` 只允许 Client 发起；Server 必须逐次显示命令并批准或拒绝。批准不继承键鼠控制权。
+- 命令最长 4096 UTF-8 字节，执行超时 1-300 秒；输出分块回传，结果包含完成/超时/取消/失败和退出码。
+- `COMMAND_CANCEL` 会终止 Windows Job Object 中的整棵任务进程树。
+- 文件名不允许路径分隔符或 Windows 保留字符，目标路径由接收方选择。
+- `FILE_ACCEPT` 的偏移用于 `.rds.part` 断点续传；隐藏 `.meta` 将部分文件绑定到 offer 摘要，不同 offer 会从零开始。错误/交叠偏移拒绝，完整文件经 SHA-256 校验后才原子提交。
+- 相同命令请求 ID 会拒绝；重复文件 offer 返回当前确认偏移。断线会取消活动任务，重新连接后必须重新授权。
+- Relay 只校验消息方向、session 和长度，不解析命令或文件内容。
 
 ## 心跳与超时
 

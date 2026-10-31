@@ -200,6 +200,23 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 			return nil
 		}
 		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeCommandOffer, protocol.TypeCommandCancel, protocol.TypeDiagnosticRequest:
+		if currentEndpoint.serverRole {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only a client endpoint can submit this task message")
+			return nil
+		}
+		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeCommandAccept, protocol.TypeCommandReject, protocol.TypeCommandOutput,
+		protocol.TypeCommandResult, protocol.TypeDiagnosticResult:
+		if !currentEndpoint.serverRole {
+			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only the server endpoint can send this task response")
+			return nil
+		}
+		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
+		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify,
+		protocol.TypeFileCancel, protocol.TypeTaskError:
+		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeClose:
 		return errCloseRequested
 	default:

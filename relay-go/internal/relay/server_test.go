@@ -143,6 +143,53 @@ func TestControlMessagesEnforceDirection(t *testing.T) {
 	}
 }
 
+func TestTaskMessagesEnforceDirectionAndAllowBidirectionalFiles(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "task-direction-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeCommandOffer,
+		RequestID: 10,
+		SessionID: sessionID,
+		Payload:   []byte("command-offer"),
+	})
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeCommandOffer {
+		t.Fatalf("command offer forward type = %d, want TypeCommandOffer", result.Type)
+	}
+
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeCommandResult,
+		RequestID: 10,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeError {
+		t.Fatalf("client command result response = %d, want TypeError", result.Type)
+	}
+
+	for _, endpoint := range []struct {
+		connection net.Conn
+		peer       net.Conn
+		requestID  uint64
+	}{
+		{clientConnection, serverConnection, 11},
+		{serverConnection, clientConnection, 12},
+	} {
+		writeTestMessage(t, endpoint.connection, protocol.Message{
+			Type:      protocol.TypeFileOffer,
+			RequestID: endpoint.requestID,
+			SessionID: sessionID,
+			Payload:   []byte("file-offer"),
+		})
+		if result := readTestMessage(t, endpoint.peer); result.Type != protocol.TypeFileOffer {
+			t.Fatalf("file offer forward type = %d, want TypeFileOffer", result.Type)
+		}
+	}
+}
+
 func TestMultipleClientsRemainIsolatedWhenOneDisconnects(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()
@@ -280,7 +327,7 @@ func TestSessionMismatchIsRejected(t *testing.T) {
 	_ = readTestMessage(t, serverConnection)
 	sendKeyMessage(t, clientConnection, protocol.TypeConnect, 2, "session-key")
 	_ = readTestMessage(t, serverConnection)
-	_ = readTestMessage(t, clientConnection)
+	clientPair := readTestMessage(t, clientConnection)
 
 	writeTestMessage(t, clientConnection, protocol.Message{
 		Type:      protocol.TypeTunnelData,
@@ -297,6 +344,19 @@ func TestSessionMismatchIsRejected(t *testing.T) {
 	}
 	if _, err := protocol.Read(serverConnection, testMaximumPayload); err == nil {
 		t.Fatal("server received data from a mismatched session")
+	}
+	if err := serverConnection.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline() reset error = %v", err)
+	}
+	validPayload := []byte("valid-after-session-error")
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 4,
+		SessionID: clientPair.SessionID,
+		Payload:   validPayload,
+	})
+	if result := readTestMessage(t, serverConnection); !bytes.Equal(result.Payload, validPayload) {
+		t.Fatalf("valid payload after error = %q, want %q", result.Payload, validPayload)
 	}
 }
 

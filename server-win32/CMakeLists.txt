@@ -18,6 +18,8 @@ target_link_libraries(rdp_host_probe PRIVATE remote_rdp_host)
 
 add_executable(remote_server WIN32
 	resources/remote_server.rc
+	src/command/command_task_runner.cpp
+	src/command/command_task_runner.h
 	src/app/server_session_controller.cpp
 	src/app/server_session_controller.h
 	src/app/ui_main.cpp

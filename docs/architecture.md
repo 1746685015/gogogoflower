@@ -13,7 +13,7 @@ RDP transport + RDSRelayConnection        RDP transport + RDSRelayConnection
           protocol / registry / session / routing
 ```
 
-M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路由。M4 允许一个注册 Server 保持在线，为每个 Client 创建唯一 session ID、invitation 和 RDP transport。Server 通过 session ID 分流，并在共享会话中维护多个参与者。当前证据来自同一 Windows 登录会话中的独立进程，不代表局域网或公网双机已验证。
+M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路由。M4 允许一个注册 Server 保持在线，为每个 Client 创建唯一 session ID、invitation 和 RDP transport。M5 在相同 session 帧上增加独立任务消息；命令、文件和 RDP 使用不同类型与状态，任务失败不会关闭桌面 transport。当前证据来自同一 Windows 登录会话中的独立进程，不代表局域网或公网双机已验证。
 
 ## 组件职责
 
@@ -28,6 +28,8 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 | Relay Connection | 后台 DNS/TCP、握手、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
 | Win32 UI | 配置输入、状态/错误/活动日志、窗口生命周期 | 网络线程内直接操作控件 |
 | Permission | 控制请求、唯一控制者、拒绝/释放/撤销和断开回收 | 隐蔽授权、跨 session 授权 |
+| Command Task | 逐次确认、Job Object、输出/退出码、超时/取消和审计 | 继承键鼠授权、隐蔽执行 |
+| File Task | 双向 offer、分块/偏移、ACK、resume、SHA-256 和原子提交 | 未经接收方选择目标、解析 RDP |
 
 ## Relay 并发模型
 
@@ -52,9 +54,12 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 - socket、线程、COM 和 BSTR 均由单一所有者或 RAII 对象管理。
 - RDP invitation 的授权字符串和组名按 session 派生且唯一，满足 Windows Sharing API 的会话内唯一性约束。
 - Client 发起控制请求；Server 只有在没有现有控制者时才进入待审批状态。授权、拒绝、释放和撤销都通过带 session ID 的控制帧显式传播；控制租约默认 300 秒，超时自动降权。
+- Relay 工作线程把任务帧复制到 UI 消息；命令批准后由独立工作线程执行，Windows Job Object 负责终止子进程树。
+- 文件按 48 KiB 块读取，接收端只接受精确或完全重复的偏移；`.rds.part` 在 SHA-256 一致后才提交。
+- 任务审计为 JSON Lines，只含 UTC、角色、匿名 session 前缀、request ID、事件和结果。
 
 ## 下一阶段
 
-1. 在 M5 为命令与文件任务建立独立授权和任务协议。
-2. 为高风险任务增加逐项确认、取消、超时和审计。
+1. 在 M6 增加交互式终端、调试/AI 辅助等可选工作流。
+2. 继续保持所有高风险扩展的独立授权和可终止性。
 3. 在 M7 执行独立机器、弱网和长期资源测试。

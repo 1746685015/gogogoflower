@@ -40,6 +40,22 @@ const (
 	TypeControlDenied
 	TypeControlRelease
 	TypeControlRevoked
+	TypeCommandOffer
+	TypeCommandAccept
+	TypeCommandReject
+	TypeCommandCancel
+	TypeCommandOutput
+	TypeCommandResult
+	TypeFileOffer
+	TypeFileAccept
+	TypeFileChunk
+	TypeFileAck
+	TypeFileFinish
+	TypeFileVerify
+	TypeFileCancel
+	TypeTaskError
+	TypeDiagnosticRequest
+	TypeDiagnosticResult
 )
 
 type Message struct {
@@ -50,7 +66,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeControlRevoked
+	return messageType >= TypeRegister && messageType <= TypeDiagnosticResult
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

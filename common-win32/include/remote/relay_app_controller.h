@@ -39,6 +39,13 @@ public:
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status,
 		std::wstring *nextButtonLabel) = 0;
+	virtual HRESULT onTaskMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload,
+		std::wstring *status) = 0;
 	virtual void stop() = 0;
 	virtual void resize(int width, int height) = 0;
 	virtual bool supportsControlToggle() const = 0;
@@ -48,6 +55,13 @@ public:
 	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) = 0;
+	virtual bool supportsCommandSubmission() const = 0;
+	virtual HRESULT submitCommand(
+		const std::wstring &command,
+		std::wstring *status) = 0;
+	virtual HRESULT offerFile(
+		const std::wstring &path,
+		std::wstring *status) = 0;
 };
 }
 

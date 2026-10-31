@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "rdp/rdp_viewer_probe.h"
+#include "remote/file_task_controller.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
 
@@ -43,6 +44,13 @@ public:
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
+	virtual HRESULT onTaskMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload,
+		std::wstring *status) override;
 	virtual void stop() override;
 	virtual void resize(int width, int height) override;
 	virtual bool supportsControlToggle() const override;
@@ -52,6 +60,13 @@ public:
 	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
+	virtual bool supportsCommandSubmission() const override;
+	virtual HRESULT submitCommand(
+		const std::wstring &command,
+		std::wstring *status) override;
+	virtual HRESULT offerFile(
+		const std::wstring &path,
+		std::wstring *status) override;
 
 private:
 	RDSClientSessionController(const RDSClientSessionController &) = delete;
@@ -64,6 +79,9 @@ private:
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
 	bool m_controlPending;
+	std::uint64_t m_nextTaskId;
+	std::uint64_t m_activeCommandTaskId;
+	RDSFileTaskController m_fileTasks;
 };
 }
 

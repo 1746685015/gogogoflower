@@ -42,6 +42,24 @@ target_compile_options(rdp_transport_stream_tests PRIVATE /W4 /permissive- /utf-
 target_link_libraries(rdp_transport_stream_tests PRIVATE remote_relay)
 add_test(NAME rdp_transport_stream_tests COMMAND rdp_transport_stream_tests)
 
+add_executable(file_transfer_tests
+	tests/protocol/file_transfer_tests.cpp
+)
+target_compile_definitions(file_transfer_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(file_transfer_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(file_transfer_tests PRIVATE remote_relay)
+add_test(NAME file_transfer_tests COMMAND file_transfer_tests)
+
+add_executable(command_task_runner_tests
+	server-win32/src/command/command_task_runner.cpp
+	tests/protocol/command_task_runner_tests.cpp
+)
+target_compile_definitions(command_task_runner_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(command_task_runner_tests PRIVATE /W4 /permissive- /utf-8)
+target_include_directories(command_task_runner_tests PRIVATE server-win32/src)
+target_link_libraries(command_task_runner_tests PRIVATE remote_relay)
+add_test(NAME command_task_runner_tests COMMAND command_task_runner_tests)
+
 add_executable(relay_connection_probe
 	tests/integration/relay_connection_probe.cpp
 )
@@ -52,6 +70,13 @@ target_link_libraries(relay_connection_probe PRIVATE remote_relay)
 add_executable(rdp_transport_probe
 	tests/integration/rdp_transport_probe.cpp
 )
+
+add_executable(task_channel_probe
+	tests/integration/task_channel_probe.cpp
+)
+target_compile_definitions(task_channel_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(task_channel_probe PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(task_channel_probe PRIVATE remote_ui)
 target_compile_definitions(rdp_transport_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(rdp_transport_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(
