@@ -149,6 +149,7 @@ Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client �
 - [架构](docs/architecture.md)
 - [控制协议](docs/protocol.md)
 - [安全威胁模型](docs/security-threat-model.md)
+- [老师架构差距与公网优化清单](docs/teacher-architecture-gap-and-optimization-checklist.md)
 - [需求追踪矩阵](docs/requirements-traceability.md)
 - [测试计划](docs/test-plan.md) / [测试报告](docs/test-report.md)
 - [部署说明](docs/deployment.md)

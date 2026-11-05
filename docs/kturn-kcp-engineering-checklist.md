@@ -6,6 +6,9 @@
 Go Relay、Win32 UI、RDP Sharing、自定义 Transport Stream、多人权限、任务通道和 M6
 能力，规划一条可回退、可测试、可观测且不推倒重来的升级路线。
 
+老师图片逐步差异、当前缺口和公网优先级见
+[老师架构差距与公网工程化优化清单](teacher-architecture-gap-and-optimization-checklist.md)。
+
 ## 1. 目标与原则
 
 ### 1.1 总体目标
