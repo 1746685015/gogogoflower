@@ -64,7 +64,8 @@ enum class RDSRelayMessageType : std::uint16_t
 	TerminalResultRelayMessageType,
 	FileListRequestRelayMessageType,
 	FileListResultRelayMessageType,
-	FilePullRequestRelayMessageType
+	FilePullRequestRelayMessageType,
+	DataOfferRelayMessageType
 };
 
 enum class RDSRelayProtocolResult

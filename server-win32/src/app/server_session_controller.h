@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -26,6 +27,7 @@
 #include "rdp/rdp_sharing_probe.h"
 #include "recording/screen_recorder.h"
 #include "remote/file_task_controller.h"
+#include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
 
@@ -41,6 +43,10 @@ public:
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId) override;
+	virtual HRESULT onDataOffer(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer) override;
 	virtual bool onParticipantDisconnected(
 		const RDSRelaySessionId &sessionId) override;
 	virtual HRESULT onInvitation(
@@ -88,6 +94,7 @@ private:
 	struct RDSServerParticipant
 	{
 		std::wstring name;
+		std::unique_ptr<RDSKcpUdpSession> kcpSession;
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
 		std::unique_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
@@ -106,6 +113,7 @@ private:
 	RDSRelayConnection *m_connection;
 	RDSSharingProbe m_sharing;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
+	std::map<RDSRelaySessionId, std::unique_ptr<RDSKcpUdpSession>> m_pendingKcpSessions;
 	RDSRelaySessionId m_controllerSessionId;
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;

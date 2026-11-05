@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/1746685015/gogogoflower/relay-go/internal/dataplane"
 	"github.com/1746685015/gogogoflower/relay-go/internal/protocol"
 	"github.com/1746685015/gogogoflower/relay-go/internal/session"
 )
@@ -32,6 +33,9 @@ type Config struct {
 	PairTimeout    time.Duration
 	IdleTimeout    time.Duration
 	WriteTimeout   time.Duration
+	DataAddress    string
+	DataRouteTTL   time.Duration
+	DataRegistry   *dataplane.Registry
 }
 
 type KeyRequest struct {
@@ -44,12 +48,14 @@ type ErrorResponse struct {
 }
 
 type Server struct {
-	config    Config
-	logger    *log.Logger
-	sessions  *session.Manager
-	nextID    atomic.Uint64
-	endpoints sync.Map
-	waitGroup sync.WaitGroup
+	config     Config
+	logger     *log.Logger
+	sessions   *session.Manager
+	nextID     atomic.Uint64
+	endpoints  sync.Map
+	waitGroup  sync.WaitGroup
+	dataMutex  sync.Mutex
+	dataRoutes map[[16]byte][16]byte
 }
 
 type endpoint struct {
@@ -79,14 +85,27 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	if config.WriteTimeout <= 0 {
 		return nil, errors.New("write timeout must be greater than zero")
 	}
+	dataConfigured := config.DataRegistry != nil || config.DataAddress != "" || config.DataRouteTTL != 0
+	if dataConfigured {
+		if config.DataRegistry == nil {
+			return nil, errors.New("data plane registry is required when data plane is enabled")
+		}
+		if config.DataAddress == "" {
+			return nil, errors.New("data plane address is required when data plane is enabled")
+		}
+		if config.DataRouteTTL <= 0 {
+			return nil, errors.New("data plane route TTL must be greater than zero")
+		}
+	}
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
 
 	return &Server{
-		config:   config,
-		logger:   logger,
-		sessions: session.NewManager(),
+		config:     config,
+		logger:     logger,
+		sessions:   session.NewManager(),
+		dataRoutes: make(map[[16]byte][16]byte),
 	}, nil
 }
 
@@ -297,13 +316,17 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		RequestID: message.RequestID,
 		SessionID: sessionID,
 	}
+	if server.config.DataRegistry != nil {
+		if err := server.offerDataRoute(serverEndpoint, currentEndpoint, sessionID); err != nil {
+			return fmt.Errorf("offer data route: %w", err)
+		}
+	}
 	if err := serverEndpoint.send(server.config, pairMessage); err != nil {
 		return fmt.Errorf("notify server endpoint: %w", err)
 	}
 	if err := currentEndpoint.send(server.config, pairMessage); err != nil {
 		return fmt.Errorf("notify client endpoint: %w", err)
 	}
-
 	server.logger.Printf("paired endpoints %d and %d", serverEndpoint.id, currentEndpoint.id)
 	return nil
 }
@@ -360,6 +383,7 @@ func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
 	currentEndpoint.close()
 
 	for _, peer := range peers {
+		server.revokeDataRoute(peer.SessionID)
 		peerValue, exists := server.endpoints.Load(peer.EndpointID)
 		if !exists {
 			continue
@@ -372,6 +396,77 @@ func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
 		if currentEndpoint.serverRole {
 			peerEndpoint.close()
 		}
+	}
+}
+
+func (server *Server) offerDataRoute(
+	serverEndpoint *endpoint,
+	clientEndpoint *endpoint,
+	sessionID [16]byte,
+) error {
+	serverCredential, clientCredential, err := server.config.DataRegistry.Create(server.config.DataRouteTTL)
+	if err != nil {
+		return err
+	}
+	server.dataMutex.Lock()
+	server.dataRoutes[sessionID] = serverCredential.RouteID
+	server.dataMutex.Unlock()
+
+	expiresAt := time.Now().Add(server.config.DataRouteTTL).Unix()
+	serverOffer, err := server.encodeDataOffer(serverCredential, expiresAt)
+	if err != nil {
+		server.revokeDataRoute(sessionID)
+		return err
+	}
+	clientOffer, err := server.encodeDataOffer(clientCredential, expiresAt)
+	if err != nil {
+		server.revokeDataRoute(sessionID)
+		return err
+	}
+	if err := serverEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeDataOffer,
+		SessionID: sessionID,
+		Payload:   serverOffer,
+	}); err != nil {
+		server.revokeDataRoute(sessionID)
+		return err
+	}
+	if err := clientEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeDataOffer,
+		SessionID: sessionID,
+		Payload:   clientOffer,
+	}); err != nil {
+		server.revokeDataRoute(sessionID)
+		return err
+	}
+	return nil
+}
+
+func (server *Server) encodeDataOffer(credential dataplane.BindingCredential, expiresAt int64) ([]byte, error) {
+	return dataplane.EncodeOffer(dataplane.Offer{
+		Address:         server.config.DataAddress,
+		RouteID:         credential.RouteID,
+		Generation:      credential.Generation,
+		ConversationID:  credential.ConversationID,
+		Role:            credential.Role,
+		BindingKey:      credential.BindingKey,
+		ExpiresAtUnix:   expiresAt,
+		MaximumDatagram: dataplane.MaximumDatagramSize,
+	})
+}
+
+func (server *Server) revokeDataRoute(sessionID [16]byte) {
+	if server.config.DataRegistry == nil {
+		return
+	}
+	server.dataMutex.Lock()
+	routeID, exists := server.dataRoutes[sessionID]
+	if exists {
+		delete(server.dataRoutes, sessionID)
+	}
+	server.dataMutex.Unlock()
+	if exists {
+		server.config.DataRegistry.Revoke(routeID)
 	}
 }
 

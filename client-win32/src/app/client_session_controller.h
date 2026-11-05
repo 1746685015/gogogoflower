@@ -12,11 +12,13 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "rdp/rdp_viewer_probe.h"
 #include "remote/file_task_controller.h"
+#include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
 
@@ -32,6 +34,10 @@ public:
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId) override;
+	virtual HRESULT onDataOffer(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer) override;
 	virtual bool onParticipantDisconnected(
 		const RDSRelaySessionId &sessionId) override;
 	virtual HRESULT onInvitation(
@@ -81,6 +87,9 @@ private:
 	RDSRelayConnection *m_connection;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
+	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;
+	RDSRelaySessionId m_pendingKcpSessionId;
+	std::unique_ptr<RDSKcpUdpSession> m_pendingKcpSession;
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
 	bool m_controlPending;

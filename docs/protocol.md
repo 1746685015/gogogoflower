@@ -54,8 +54,32 @@
 | 40 | FILE_LIST_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对目录；空表示根 |
 | 41 | FILE_LIST_RESULT | Server → Relay → Client | 最多 256 项的有界相对列表 |
 | 42 | FILE_PULL_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对文件路径 |
+| 43 | DATA_OFFER | Relay → Endpoint | 可选 kturn 模式的版本化二进制 UDP/KCP Route 参数；在 `PAIR_OK` 前发送 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
+
+### DATA_OFFER v1 payload
+
+`DATA_OFFER` 使用网络字节序，固定头 80 字节，随后是有界的 ASCII `host:port`：
+
+| 偏移 | 长度 | 字段 |
+| ---: | ---: | --- |
+| 0 | 4 | Magic `RDO2` |
+| 4 | 1 | 版本 1 |
+| 5 | 1 | 角色：Server=1，Client=2 |
+| 6 | 2 | 地址长度 |
+| 8 | 2 | 最大 UDP datagram（当前 1200） |
+| 10 | 2 | 保留，必须为 0 |
+| 12 | 4 | KCP `conv_id` |
+| 16 | 8 | Route generation |
+| 24 | 8 | 过期 Unix 秒 |
+| 32 | 16 | Route ID |
+| 48 | 32 | 仅用于端点绑定/READY 的 HMAC key |
+| 80 | N | Relay UDP 地址 |
+
+kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RDP transport 前启动 UDP
+绑定。`DATA_HELLO` 和 `DATA_READY` 使用 HMAC-SHA-256；两端 READY 后，KCP 数据使用 `RDU2`
+外层路由封装。每次 KCP output（包括重传）分配新的外层 sequence。
 
 ## KEY 约束
 
@@ -117,8 +141,10 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 
 ## 当前限制与后续版本
 
-- 控制和 tunnel 数据目前共用一条分帧连接。
+- 默认 Relay 仍让控制和 tunnel 数据共用分帧 TCP；kturn 模式把 RDP 数据切到 UDP/KCP。
 - 当前支持一个 Server 与多个独立 Client session；已自动验证两个 Viewer。
 - Relay 和 C++ Client/Server 已支持主动 PING/PONG。
 - `INVITATION` 与 `TUNNEL_DATA` 已接入 M3 RDP transport；Relay 不记录或解析其内容。
-- 协议未提供 TLS；公网部署必须先增加服务身份验证与加密。
+- kturn 只解析外层 Route，不终止 KCP、不解析 RDP 字节流。
+- KCP payload 当前尚未增加 E2E AEAD；绑定 HMAC 不能替代数据加密。
+- 控制协议尚未提供 TLS；当前 kturn 仅限本机/可信实验网络，禁止直接公网部署。

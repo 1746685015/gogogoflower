@@ -105,6 +105,9 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_connection(nullptr)
 	, m_sessionId()
 	, m_viewer()
+	, m_kcpSession()
+	, m_pendingKcpSessionId()
+	, m_pendingKcpSession()
 	, m_stream()
 	, m_controlGranted(false)
 	, m_controlPending(false)
@@ -137,12 +140,41 @@ HRESULT RDSClientSessionController::onPaired(
 {
 	if (connection == nullptr || m_sessionHost == nullptr)
 		return E_INVALIDARG;
+	std::unique_ptr<RDSKcpUdpSession> selectedKcpSession;
+	if (m_pendingKcpSessionId == sessionId)
+		selectedKcpSession = std::move(m_pendingKcpSession);
 	stop();
 	m_connection = connection;
 	m_sessionId = sessionId;
+	m_kcpSession = std::move(selectedKcpSession);
 	m_fileTasks.initialize(GetParent(m_sessionHost), connection, sessionId);
-	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
+	if (m_kcpSession)
+		m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(m_kcpSession.get());
+	else
+		m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
 	return m_stream ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT RDSClientSessionController::onDataOffer(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId,
+	const RDSDataOffer &offer)
+{
+	if (connection == nullptr || sessionId == RDSRelaySessionId()
+		|| offer.role != RDSDataEndpointRole::ClientDataEndpointRole)
+		return E_INVALIDARG;
+	std::unique_ptr<RDSKcpUdpSession> session =
+		std::make_unique<RDSKcpUdpSession>();
+	if (!session)
+		return E_OUTOFMEMORY;
+	const int result = session->start(offer);
+	if (result != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(result);
+	if (m_pendingKcpSession)
+		m_pendingKcpSession->stop();
+	m_pendingKcpSessionId = sessionId;
+	m_pendingKcpSession = std::move(session);
+	return S_OK;
 }
 
 bool RDSClientSessionController::onParticipantDisconnected(
@@ -423,8 +455,20 @@ void RDSClientSessionController::stop()
 	{
 		m_stream->Close();
 		m_stream->detachConnection();
+		m_stream->detachKcpSession();
 		m_stream.Reset();
 	}
+	if (m_kcpSession)
+	{
+		m_kcpSession->stop();
+		m_kcpSession.reset();
+	}
+	if (m_pendingKcpSession)
+	{
+		m_pendingKcpSession->stop();
+		m_pendingKcpSession.reset();
+	}
+	m_pendingKcpSessionId = RDSRelaySessionId();
 	m_connection = nullptr;
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;

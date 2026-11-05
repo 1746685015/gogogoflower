@@ -22,6 +22,7 @@ namespace remote
 {
 class RDSRelayAppWindow
 	: public IRDSRelayConnectionObserver
+	, public IRDSRelayDataOfferObserver
 	, public IRDSRelayInvitationObserver
 	, public IRDSRelayControlObserver
 	, public IRDSRelayTaskObserver
@@ -36,6 +37,9 @@ public:
 	int init(HINSTANCE instance, int showCommand);
 	int run();
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
+	virtual void onRelayDataOffer(
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer) override;
 	virtual void onRelayInvitation(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &invitation) override;
@@ -68,6 +72,9 @@ private:
 	void connectToRelay();
 	void disconnectFromRelay();
 	void handleRelayEvent(const RDSRelayEvent &event);
+	void handleDataOffer(
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer);
 	void handleInvitation(
 		const RDSRelaySessionId &sessionId,
 		std::vector<std::uint8_t> *invitation);

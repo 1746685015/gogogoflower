@@ -34,6 +34,7 @@ constexpr UINT RELAY_EVENT_MESSAGE = WM_APP + 1U;
 constexpr UINT RELAY_INVITATION_MESSAGE = WM_APP + 2U;
 constexpr UINT RELAY_CONTROL_MESSAGE = WM_APP + 3U;
 constexpr UINT RELAY_TASK_MESSAGE = WM_APP + 4U;
+constexpr UINT RELAY_DATA_OFFER_MESSAGE = WM_APP + 5U;
 constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
 constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
 constexpr int CONNECT_CONTROL_ID = 1001;
@@ -61,6 +62,12 @@ struct RDSRelayInvitationEvent
 {
 	remote::RDSRelaySessionId sessionId;
 	std::vector<std::uint8_t> invitation;
+};
+
+struct RDSRelayDataOfferEvent
+{
+	remote::RDSRelaySessionId sessionId;
+	remote::RDSDataOffer offer;
 };
 
 struct RDSRelayControlEvent
@@ -169,6 +176,7 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_recordingActive(false)
 	, m_autoConnect(autoConnect)
 {
+	m_connection.setDataOfferObserver(this);
 	m_connection.setInvitationObserver(this);
 	m_connection.setControlObserver(this);
 	m_connection.setTaskObserver(this);
@@ -275,6 +283,22 @@ void RDSRelayAppWindow::onRelayEvent(const RDSRelayEvent &event)
 		0,
 		reinterpret_cast<LPARAM>(eventCopy.get())) != FALSE)
 		eventCopy.release();
+}
+
+void RDSRelayAppWindow::onRelayDataOffer(
+	const RDSRelaySessionId &sessionId,
+	const RDSDataOffer &offer)
+{
+	std::unique_ptr<RDSRelayDataOfferEvent> offerEvent =
+		std::make_unique<RDSRelayDataOfferEvent>();
+	offerEvent->sessionId = sessionId;
+	offerEvent->offer = offer;
+	if (PostMessageW(
+		m_window,
+		RELAY_DATA_OFFER_MESSAGE,
+		0,
+		reinterpret_cast<LPARAM>(offerEvent.get())) != FALSE)
+		offerEvent.release();
 }
 
 void RDSRelayAppWindow::onRelayInvitation(
@@ -443,6 +467,14 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			reinterpret_cast<RDSRelayEvent *>(longParameter));
 		if (event)
 			handleRelayEvent(*event);
+		return 0;
+	}
+	case RELAY_DATA_OFFER_MESSAGE:
+	{
+		std::unique_ptr<RDSRelayDataOfferEvent> offerEvent(
+			reinterpret_cast<RDSRelayDataOfferEvent *>(longParameter));
+		if (offerEvent)
+			handleDataOffer(offerEvent->sessionId, offerEvent->offer);
 		return 0;
 	}
 	case RELAY_INVITATION_MESSAGE:
@@ -929,6 +961,24 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 			m_connectButton,
 			m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
 	}
+}
+
+void RDSRelayAppWindow::handleDataOffer(
+	const RDSRelaySessionId &sessionId,
+	const RDSDataOffer &offer)
+{
+	if (m_controller == nullptr)
+		return;
+	const HRESULT result = m_controller->onDataOffer(
+		&m_connection,
+		sessionId,
+		offer);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"KCP data route setup", result));
+		return;
+	}
+	appendLog(L"Authenticated UDP/KCP route offer accepted; binding started.");
 }
 
 void RDSRelayAppWindow::handleInvitation(

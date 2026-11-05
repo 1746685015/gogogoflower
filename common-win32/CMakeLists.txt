@@ -14,14 +14,20 @@ target_link_libraries(remote_common PUBLIC Ole32 OleAut32)
 
 add_library(remote_relay STATIC
 	src/backup_archive.cpp
+	src/data_offer.cpp
+	src/data_plane_auth.cpp
 	src/diagnostics.cpp
 	src/file_transfer.cpp
+	src/kcp_adapter.cpp
+	src/kcp_channel.cpp
+	src/kcp_udp_session.cpp
 	src/rdp_transport_stream.cpp
 	src/remote_file_browser.cpp
 	src/relay_connection.cpp
 	src/relay_protocol.cpp
 	src/task_audit.cpp
 	src/task_protocol.cpp
+	src/udp_envelope.cpp
 )
 
 target_include_directories(remote_relay
@@ -31,7 +37,7 @@ target_include_directories(remote_relay
 
 target_compile_definitions(remote_relay PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_relay PUBLIC Bcrypt Ws2_32)
+target_link_libraries(remote_relay PUBLIC Bcrypt Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
 	src/file_task_controller.cpp

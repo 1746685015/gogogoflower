@@ -14,6 +14,8 @@
 #include <wrl/implements.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +27,7 @@
 #include <vector>
 
 #include "remote/relay_protocol.h"
+#include "remote/kcp_udp_session.h"
 
 namespace
 {
@@ -209,6 +212,7 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 	: m_mutex()
 	, m_workAvailable()
 	, m_connection(connection)
+	, m_kcpSession(nullptr)
 	, m_sessionId(sessionId)
 	, m_callbacks()
 	, m_incomingData()
@@ -225,6 +229,25 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 		m_connection->setDataObserver(m_sessionId, this);
 }
 
+RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
+	: m_mutex()
+	, m_workAvailable()
+	, m_connection(nullptr)
+	, m_kcpSession(kcpSession)
+	, m_sessionId()
+	, m_callbacks()
+	, m_incomingData()
+	, m_pendingReads()
+	, m_readyReads()
+	, m_pendingWrites()
+	, m_worker()
+	, m_open(false)
+	, m_shutdown(false)
+	, m_bytesSent(0)
+	, m_bytesReceived(0)
+{
+}
+
 RDSRdpTransportStream::~RDSRdpTransportStream()
 {
 	Close();
@@ -236,6 +259,7 @@ RDSRdpTransportStream::~RDSRdpTransportStream()
 	if (m_worker.joinable())
 		m_worker.join();
 	detachConnection();
+	detachKcpSession();
 }
 
 HRESULT RDSRdpTransportStream::AllocBuffer(
@@ -283,11 +307,13 @@ HRESULT RDSRdpTransportStream::WriteBuffer(IRDPSRAPITransportStreamBuffer *buffe
 	RDSWriteRequest request;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_open || m_connection == nullptr || !m_callbacks)
+		if (!m_open || (m_connection == nullptr && m_kcpSession == nullptr)
+			|| !m_callbacks)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 		request.buffer = buffer;
 		request.callbacks = m_callbacks;
 		request.connection = m_connection;
+		request.kcpSession = m_kcpSession;
 	}
 	try
 	{
@@ -411,6 +437,12 @@ void RDSRdpTransportStream::detachConnection()
 		connection->clearDataObserver(m_sessionId, this);
 }
 
+void RDSRdpTransportStream::detachKcpSession()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_kcpSession = nullptr;
+}
+
 HRESULT RDSRdpTransportStream::completeRead(
 	IRDPSRAPITransportStreamBuffer *buffer,
 	IRDPSRAPITransportStreamEvents *callbacks)
@@ -491,11 +523,24 @@ void RDSRdpTransportStream::runWorker()
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> readCallbacks;
 		RDSWriteRequest writeRequest;
 		bool hasWriteRequest = false;
+		RDSKcpUdpSession *readSession = nullptr;
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
-			m_workAvailable.wait(lock, [this]() {
+			const auto workReady = [this]()
+			{
 				return m_shutdown || !m_readyReads.empty() || !m_pendingWrites.empty();
-			});
+			};
+			if (m_kcpSession != nullptr)
+			{
+				m_workAvailable.wait_for(
+					lock,
+					std::chrono::milliseconds(10),
+					workReady);
+			}
+			else
+			{
+				m_workAvailable.wait(lock, workReady);
+			}
 			if (m_shutdown)
 				return;
 			if (!m_readyReads.empty() && m_open && m_callbacks)
@@ -510,6 +555,11 @@ void RDSRdpTransportStream::runWorker()
 				m_pendingWrites.pop_front();
 				hasWriteRequest = true;
 			}
+			else if (m_open && m_kcpSession != nullptr
+				&& !m_pendingReads.empty() && m_incomingData.empty())
+			{
+				readSession = m_kcpSession;
+			}
 		}
 
 		if (readBuffer && readCallbacks)
@@ -521,12 +571,57 @@ void RDSRdpTransportStream::runWorker()
 			scheduleReadLocked();
 			continue;
 		}
-		if (!hasWriteRequest || writeRequest.connection == nullptr)
+		if (readSession != nullptr)
+		{
+			std::array<std::uint8_t, RELAY_DEFAULT_MAXIMUM_PAYLOAD> data{};
+			std::size_t bytesRead = 0;
+			const int readResult = readSession->read(
+				data.data(),
+				data.size(),
+				&bytesRead,
+				0);
+			if (readResult == ERROR_SUCCESS && bytesRead != 0)
+			{
+				onRelayData(std::vector<std::uint8_t>(
+					data.begin(),
+					data.begin() + bytesRead));
+			}
+			else if (readResult != WSAEWOULDBLOCK
+				&& readResult != WSAETIMEDOUT)
+			{
+				closeWithResult(HRESULT_FROM_WIN32(readResult));
+			}
+			continue;
+		}
+		if (!hasWriteRequest
+			|| (writeRequest.connection == nullptr
+				&& writeRequest.kcpSession == nullptr))
 			continue;
 
 		std::size_t sent = 0;
 		HRESULT result = S_OK;
-		while (sent < writeRequest.data.size())
+		if (writeRequest.kcpSession != nullptr)
+		{
+			int sendResult = writeRequest.kcpSession->write(
+				writeRequest.data.data(),
+				writeRequest.data.size());
+			for (int attempt = 0;
+				(sendResult == WSAEWOULDBLOCK || sendResult == WSAENOTCONN)
+					&& attempt < 1000;
+				++attempt)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				sendResult = writeRequest.kcpSession->write(
+					writeRequest.data.data(),
+					writeRequest.data.size());
+			}
+			if (sendResult != ERROR_SUCCESS)
+				result = HRESULT_FROM_WIN32(sendResult);
+			else
+				sent = writeRequest.data.size();
+		}
+		while (writeRequest.connection != nullptr
+			&& sent < writeRequest.data.size())
 		{
 			const std::size_t chunkSize = (std::min<std::size_t>)(
 				writeRequest.data.size() - sent,

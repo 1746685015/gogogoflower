@@ -27,6 +27,8 @@
 
 namespace remote
 {
+class RDSKcpUdpSession;
+
 class RDSRdpTransportStream final
 	: public Microsoft::WRL::RuntimeClass<
 		Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
@@ -37,6 +39,7 @@ public:
 	RDSRdpTransportStream(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId);
+	explicit RDSRdpTransportStream(RDSKcpUdpSession *kcpSession);
 	virtual ~RDSRdpTransportStream() override;
 
 	virtual HRESULT STDMETHODCALLTYPE AllocBuffer(
@@ -57,13 +60,15 @@ public:
 	std::uint64_t bytesReceived() const;
 	void abort(HRESULT result);
 	void detachConnection();
+	void detachKcpSession();
 
 private:
 	struct RDSWriteRequest
 	{
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> buffer;
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> callbacks;
-		RDSRelayConnection *connection;
+		RDSRelayConnection *connection = nullptr;
+		RDSKcpUdpSession *kcpSession = nullptr;
 		std::vector<std::uint8_t> data;
 	};
 
@@ -86,6 +91,7 @@ private:
 	mutable std::mutex m_mutex;
 	std::condition_variable m_workAvailable;
 	RDSRelayConnection *m_connection;
+	RDSKcpUdpSession *m_kcpSession;
 	RDSRelaySessionId m_sessionId;
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> m_callbacks;
 	std::deque<std::uint8_t> m_incomingData;

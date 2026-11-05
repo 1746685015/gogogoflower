@@ -1,0 +1,77 @@
+/*
+ * Copyright (c) 2026 Remote Desktop Project.
+ *
+ * Purpose: Join a KCP byte stream to the authenticated UDP routing envelope.
+ */
+
+#ifndef REMOTE_KCP_CHANNEL_H_
+#define REMOTE_KCP_CHANNEL_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "remote/data_plane_auth.h"
+#include "remote/kcp_adapter.h"
+
+namespace remote
+{
+
+enum class RDSKcpChannelState
+{
+	InvalidKcpChannelState = 0,
+	WaitingForReadyKcpChannelState,
+	ActiveKcpChannelState,
+	FailedKcpChannelState
+};
+
+enum class RDSKcpChannelResult
+{
+	SuccessKcpChannelResult = 0,
+	NoDataKcpChannelResult,
+	InvalidArgumentKcpChannelResult,
+	NotActiveKcpChannelResult,
+	WrongThreadKcpChannelResult,
+	QueueFullKcpChannelResult,
+	AuthenticationFailedKcpChannelResult,
+	ProtocolErrorKcpChannelResult
+};
+
+class RDSKcpChannel final
+{
+public:
+	RDSKcpChannel(
+		const RDSDataOffer &offer,
+		std::uint64_t initialPacketSequence,
+		const RDSKcpConfiguration &configuration = RDSKcpConfiguration());
+	~RDSKcpChannel();
+
+	RDSKcpChannelState state() const;
+	RDSKcpChannelResult buildHello(
+		const RDSDataPlaneNonce &nonce,
+		std::uint64_t sequence,
+		std::vector<std::uint8_t> *packet) const;
+	RDSKcpChannelResult inputPacket(const std::vector<std::uint8_t> &packet);
+	RDSKcpChannelResult write(const std::uint8_t *data, std::size_t length);
+	RDSKcpChannelResult read(
+		std::uint8_t *buffer,
+		std::size_t capacity,
+		std::size_t *bytesRead);
+	RDSKcpChannelResult update(std::uint32_t currentMilliseconds);
+	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
+	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
+	std::size_t pendingOutputPacketCount() const;
+
+private:
+	class RDSKcpChannelData;
+
+	RDSKcpChannel(const RDSKcpChannel &) = delete;
+	RDSKcpChannel &operator=(const RDSKcpChannel &) = delete;
+
+	std::unique_ptr<RDSKcpChannelData> m_data;
+};
+
+} // namespace remote
+
+#endif // REMOTE_KCP_CHANNEL_H_

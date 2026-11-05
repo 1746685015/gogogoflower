@@ -39,6 +39,10 @@ public:
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId) = 0;
+	virtual HRESULT onDataOffer(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer) = 0;
 	virtual bool onParticipantDisconnected(
 		const RDSRelaySessionId &sessionId) = 0;
 	virtual HRESULT onInvitation(

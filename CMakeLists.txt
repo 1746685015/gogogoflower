@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.23)
 
-project(RemoteDesktop VERSION 0.1.0 LANGUAGES CXX)
+project(RemoteDesktop VERSION 0.1.0 LANGUAGES C CXX)
 
 enable_testing()
 
@@ -13,6 +13,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_compile_definitions(NOMINMAX)
+
+add_library(kcp_vendor STATIC
+	third_party/kcp/ikcp.c
+)
+target_include_directories(kcp_vendor PUBLIC third_party/kcp)
+target_compile_definitions(kcp_vendor PRIVATE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(kcp_vendor PROPERTIES FOLDER ThirdParty)
 
 add_subdirectory(common-win32)
 add_subdirectory(server-win32)
@@ -33,6 +40,54 @@ target_compile_definitions(relay_protocol_tests PRIVATE UNICODE _UNICODE WIN32_L
 target_compile_options(relay_protocol_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(relay_protocol_tests PRIVATE remote_relay)
 add_test(NAME relay_protocol_tests COMMAND relay_protocol_tests)
+
+add_executable(udp_envelope_tests
+	tests/protocol/udp_envelope_tests.cpp
+)
+target_compile_definitions(udp_envelope_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(udp_envelope_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(udp_envelope_tests PRIVATE remote_relay)
+add_test(NAME udp_envelope_tests COMMAND udp_envelope_tests)
+
+add_executable(data_offer_tests
+	tests/protocol/data_offer_tests.cpp
+)
+target_compile_definitions(data_offer_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(data_offer_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(data_offer_tests PRIVATE remote_relay)
+add_test(NAME data_offer_tests COMMAND data_offer_tests)
+
+add_executable(data_plane_auth_tests
+	tests/protocol/data_plane_auth_tests.cpp
+)
+target_compile_definitions(data_plane_auth_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(data_plane_auth_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(data_plane_auth_tests PRIVATE remote_relay)
+add_test(NAME data_plane_auth_tests COMMAND data_plane_auth_tests)
+
+add_executable(kcp_adapter_tests
+	tests/protocol/kcp_adapter_tests.cpp
+)
+target_compile_definitions(kcp_adapter_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(kcp_adapter_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(kcp_adapter_tests PRIVATE remote_relay)
+add_test(NAME kcp_adapter_tests COMMAND kcp_adapter_tests)
+
+add_executable(kcp_channel_tests
+	tests/protocol/kcp_channel_tests.cpp
+)
+target_compile_definitions(kcp_channel_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(kcp_channel_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(kcp_channel_tests PRIVATE remote_relay)
+add_test(NAME kcp_channel_tests COMMAND kcp_channel_tests)
+
+add_executable(kcp_udp_session_tests
+	tests/integration/kcp_udp_session_tests.cpp
+)
+target_compile_definitions(kcp_udp_session_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(kcp_udp_session_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(kcp_udp_session_tests PRIVATE remote_relay)
+add_test(NAME kcp_udp_session_tests COMMAND kcp_udp_session_tests)
 
 add_executable(rdp_transport_stream_tests
 	tests/protocol/rdp_transport_stream_tests.cpp

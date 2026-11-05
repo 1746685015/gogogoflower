@@ -165,6 +165,8 @@ IRDSRelayConnectionObserver::~IRDSRelayConnectionObserver() = default;
 
 IRDSRelayDataObserver::~IRDSRelayDataObserver() = default;
 
+IRDSRelayDataOfferObserver::~IRDSRelayDataOfferObserver() = default;
+
 IRDSRelayInvitationObserver::~IRDSRelayInvitationObserver() = default;
 
 IRDSRelayControlObserver::~IRDSRelayControlObserver() = default;
@@ -190,6 +192,7 @@ public:
 	void clearDataObserver(
 		const RDSRelaySessionId &sessionId,
 		IRDSRelayDataObserver *observer);
+	void setDataOfferObserver(IRDSRelayDataOfferObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
@@ -246,6 +249,7 @@ private:
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
+	IRDSRelayDataOfferObserver *m_dataOfferObserver;
 	IRDSRelayInvitationObserver *m_invitationObserver;
 	IRDSRelayControlObserver *m_controlObserver;
 	IRDSRelayTaskObserver *m_taskObserver;
@@ -269,6 +273,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_paired(false)
 	, m_sessionId()
 	, m_dataObservers()
+	, m_dataOfferObserver(nullptr)
 	, m_invitationObserver(nullptr)
 	, m_controlObserver(nullptr)
 	, m_taskObserver(nullptr)
@@ -347,6 +352,13 @@ void RDSRelayConnection::RDSRelayConnectionData::clearDataObserver(
 	const auto current = m_dataObservers.find(sessionId);
 	if (current != m_dataObservers.end() && current->second == observer)
 		m_dataObservers.erase(current);
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::setDataOfferObserver(
+	IRDSRelayDataOfferObserver *observer)
+{
+	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+	m_dataOfferObserver = observer;
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::setInvitationObserver(
@@ -706,6 +718,17 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		break;
 	case RDSRelayMessageType::PongRelayMessageType:
 		break;
+	case RDSRelayMessageType::DataOfferRelayMessageType:
+	{
+		RDSDataOffer offer;
+		if (DecodeDataOffer(frame.payload, &offer)
+			!= RDSDataOfferResult::SuccessDataOfferResult)
+			return WSAEPROTONOSUPPORT;
+		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
+		if (m_dataOfferObserver != nullptr)
+			m_dataOfferObserver->onRelayDataOffer(frame.sessionId, offer);
+		break;
+	}
 	case RDSRelayMessageType::TunnelDataRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
@@ -976,6 +999,11 @@ void RDSRelayConnection::clearDataObserver(
 	IRDSRelayDataObserver *observer)
 {
 	m_data->clearDataObserver(sessionId, observer);
+}
+
+void RDSRelayConnection::setDataOfferObserver(IRDSRelayDataOfferObserver *observer)
+{
+	m_data->setDataOfferObserver(observer);
 }
 
 void RDSRelayConnection::setInvitationObserver(

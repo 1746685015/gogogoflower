@@ -182,6 +182,7 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_connection(nullptr)
 	, m_sharing()
 	, m_participants()
+	, m_pendingKcpSessions()
 	, m_controllerSessionId()
 	, m_controlLeaseDuration(ControlLeaseDuration())
 	, m_controlLeaseExpires()
@@ -259,9 +260,23 @@ HRESULT RDSServerSessionController::onPaired(
 	participant.fileTasks = std::make_unique<RDSFileTaskController>(L"server", true);
 	if (!participant.fileTasks)
 		result = E_OUTOFMEMORY;
-	participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
-		connection,
-		sessionId);
+	const auto pendingKcpSession = m_pendingKcpSessions.find(sessionId);
+	if (pendingKcpSession != m_pendingKcpSessions.end())
+	{
+		participant.kcpSession = std::move(pendingKcpSession->second);
+		m_pendingKcpSessions.erase(pendingKcpSession);
+	}
+	if (participant.kcpSession)
+	{
+		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
+			participant.kcpSession.get());
+	}
+	else
+	{
+		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
+			connection,
+			sessionId);
+	}
 	if (SUCCEEDED(result))
 		participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
 	if (SUCCEEDED(result) && !participant.stream)
@@ -286,11 +301,36 @@ HRESULT RDSServerSessionController::onPaired(
 		{
 			participant.stream->abort(result);
 			participant.stream->detachConnection();
+			participant.stream->detachKcpSession();
 		}
+		if (participant.kcpSession)
+			participant.kcpSession->stop();
 		return result;
 	}
 
 	m_participants.emplace(sessionId, std::move(participant));
+	return S_OK;
+}
+
+HRESULT RDSServerSessionController::onDataOffer(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId,
+	const RDSDataOffer &offer)
+{
+	if (connection == nullptr || sessionId == RDSRelaySessionId()
+		|| offer.role != RDSDataEndpointRole::ServerDataEndpointRole)
+		return E_INVALIDARG;
+	std::unique_ptr<RDSKcpUdpSession> session =
+		std::make_unique<RDSKcpUdpSession>();
+	if (!session)
+		return E_OUTOFMEMORY;
+	const int result = session->start(offer);
+	if (result != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(result);
+	const auto existing = m_pendingKcpSessions.find(sessionId);
+	if (existing != m_pendingKcpSessions.end() && existing->second)
+		existing->second->stop();
+	m_pendingKcpSessions[sessionId] = std::move(session);
 	return S_OK;
 }
 
@@ -306,7 +346,10 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		participant->second.stream->abort(
 			HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED));
 		participant->second.stream->detachConnection();
+		participant->second.stream->detachKcpSession();
 	}
+	if (participant->second.kcpSession)
+		participant->second.kcpSession->stop();
 	if (participant->second.fileTasks)
 		participant->second.fileTasks->stop();
 	if (controllerDisconnected)
@@ -1073,8 +1116,17 @@ void RDSServerSessionController::stop()
 			continue;
 		participant.second.stream->Close();
 		participant.second.stream->detachConnection();
+		participant.second.stream->detachKcpSession();
+		if (participant.second.kcpSession)
+			participant.second.kcpSession->stop();
 	}
 	m_participants.clear();
+	for (auto &pending : m_pendingKcpSessions)
+	{
+		if (pending.second)
+			pending.second->stop();
+	}
+	m_pendingKcpSessions.clear();
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_connection = nullptr;

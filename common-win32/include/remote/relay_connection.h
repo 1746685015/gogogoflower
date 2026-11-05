@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "remote/data_offer.h"
 #include "remote/relay_protocol.h"
 
 namespace remote
@@ -64,6 +65,15 @@ public:
 	virtual void onRelayData(const std::vector<std::uint8_t> &data) = 0;
 };
 
+class IRDSRelayDataOfferObserver
+{
+public:
+	virtual ~IRDSRelayDataOfferObserver();
+	virtual void onRelayDataOffer(
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer) = 0;
+};
+
 class IRDSRelayInvitationObserver
 {
 public:
@@ -112,6 +122,7 @@ public:
 	void clearDataObserver(
 		const RDSRelaySessionId &sessionId,
 		IRDSRelayDataObserver *observer);
+	void setDataOfferObserver(IRDSRelayDataOfferObserver *observer);
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
