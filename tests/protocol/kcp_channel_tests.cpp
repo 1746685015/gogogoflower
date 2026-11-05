@@ -35,6 +35,49 @@ remote::RDSDataOffer TestOffer(remote::RDSDataEndpointRole role)
 	return offer;
 }
 
+bool BuildTestKeyPair(
+	const remote::RDSDataOffer &offer,
+	remote::RDSAeadKeyMaterial *serverKeys,
+	remote::RDSAeadKeyMaterial *clientKeys)
+{
+	if (serverKeys == nullptr || clientKeys == nullptr)
+		return false;
+	std::array<std::uint8_t, 32> sharedSecret{};
+	std::array<std::uint8_t, 32> transcriptHash{};
+	remote::RDSRelaySessionId sessionId{};
+	for (std::size_t index = 0; index < sharedSecret.size(); ++index)
+	{
+		sharedSecret[index] = static_cast<std::uint8_t>(index + 1U);
+		transcriptHash[index] = static_cast<std::uint8_t>(0x80U + index);
+	}
+	for (std::size_t index = 0; index < sessionId.size(); ++index)
+		sessionId[index] = static_cast<std::uint8_t>(0x30U + index);
+	return remote::DeriveAeadKeyMaterial(
+		sharedSecret.data(),
+		sharedSecret.size(),
+		transcriptHash.data(),
+		transcriptHash.size(),
+		sessionId,
+		offer.routeId,
+		offer.generation,
+		offer.conversationId,
+		remote::RDSDataEndpointRole::ServerDataEndpointRole,
+		3,
+		serverKeys) == remote::RDSAeadResult::SuccessAeadResult
+		&& remote::DeriveAeadKeyMaterial(
+			sharedSecret.data(),
+			sharedSecret.size(),
+			transcriptHash.data(),
+			transcriptHash.size(),
+			sessionId,
+			offer.routeId,
+			offer.generation,
+			offer.conversationId,
+			remote::RDSDataEndpointRole::ClientDataEndpointRole,
+			3,
+			clientKeys) == remote::RDSAeadResult::SuccessAeadResult;
+}
+
 bool Activate(
 	remote::RDSKcpChannel *channel,
 	const remote::RDSDataOffer &offer)
@@ -137,6 +180,86 @@ bool TestRejectsForgedReady()
 			== remote::RDSKcpChannelState::WaitingForReadyKcpChannelState;
 }
 
+bool TestEncryptedChannelRejectsReplay()
+{
+	const remote::RDSDataOffer serverOffer =
+		TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	const remote::RDSDataOffer clientOffer =
+		TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeyPair(serverOffer, &serverKeys, &clientKeys))
+	{
+		std::cerr << "encrypted stage: derive\n";
+		return false;
+	}
+	remote::RDSKcpChannel server(serverOffer, 1000U, serverKeys);
+	remote::RDSKcpChannel client(clientOffer, 2000U, clientKeys);
+	if (!Activate(&server, serverOffer) || !Activate(&client, clientOffer))
+	{
+		std::cerr << "encrypted stage: activate\n";
+		return false;
+	}
+
+	const std::vector<std::uint8_t> expected = {
+		0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U
+	};
+	if (server.write(expected.data(), expected.size())
+		!= remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+	{
+		std::cerr << "encrypted stage: write\n";
+		return false;
+	}
+	for (std::uint32_t now = 0;
+		now <= 100U && server.pendingOutputPacketCount() == 0;
+		now += 5U)
+	{
+		if (server.update(now)
+			!= remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+		{
+			std::cerr << "encrypted stage: update\n";
+			return false;
+		}
+	}
+	std::vector<std::uint8_t> packet;
+	if (!server.takeOutputPacket(&packet))
+	{
+		std::cerr << "encrypted stage: no output\n";
+		return false;
+	}
+	remote::RDSUdpEnvelope encryptedEnvelope;
+	if (remote::DecodeUdpEnvelope(packet, &encryptedEnvelope)
+		!= remote::RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
+		|| encryptedEnvelope.flags != 3
+		|| encryptedEnvelope.payload.size() <= remote::AEAD_TAG_SIZE)
+	{
+		std::cerr << "encrypted stage: envelope\n";
+		return false;
+	}
+	if (client.inputPacket(packet)
+		!= remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+	{
+		std::cerr << "encrypted stage: decrypt/input\n";
+		return false;
+	}
+	if (client.inputPacket(packet)
+		!= remote::RDSKcpChannelResult::ReplayRejectedKcpChannelResult)
+	{
+		std::cerr << "encrypted stage: replay\n";
+		return false;
+	}
+
+	std::array<std::uint8_t, 32> received{};
+	std::size_t bytesRead = 0;
+	const remote::RDSKcpChannelResult readResult =
+		client.read(received.data(), received.size(), &bytesRead);
+	if (readResult != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+		std::cerr << "encrypted stage: read " << static_cast<int>(readResult) << "\n";
+	return readResult == remote::RDSKcpChannelResult::SuccessKcpChannelResult
+		&& bytesRead == expected.size()
+		&& std::equal(expected.begin(), expected.end(), received.begin());
+}
+
 } // namespace
 
 int main()
@@ -149,6 +272,11 @@ int main()
 	if (!TestRejectsForgedReady())
 	{
 		std::cerr << "KCP channel forged-ready test failed.\n";
+		return 1;
+	}
+	if (!TestEncryptedChannelRejectsReplay())
+	{
+		std::cerr << "Encrypted KCP channel replay test failed.\n";
 		return 1;
 	}
 	std::cout << "KCP channel tests passed.\n";

@@ -238,7 +238,8 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
 		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify,
-		protocol.TypeFileCancel, protocol.TypeTaskError:
+		protocol.TypeFileCancel, protocol.TypeTaskError, protocol.TypeKeyCommit,
+		protocol.TypeKeyReveal, protocol.TypeKeyConfirmation, protocol.TypeKeyReject:
 		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeClose:
 		return errCloseRequested

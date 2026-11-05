@@ -935,6 +935,11 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 			appendLog(HresultMessage(L"RDP session setup", result));
 			setStatus(L"RDP session setup failed.");
 		}
+		else if (result == S_FALSE)
+		{
+			appendLog(L"Ephemeral key exchange started; compare the verification code on both endpoints.");
+			setStatus(L"Waiting for end-to-end key verification.");
+		}
 		else
 		{
 			appendLog(L"RDP transport is ready.");

@@ -67,6 +67,10 @@ const (
 	TypeFileListResult
 	TypeFilePullRequest
 	TypeDataOffer
+	TypeKeyCommit
+	TypeKeyReveal
+	TypeKeyConfirmation
+	TypeKeyReject
 )
 
 type Message struct {
@@ -77,7 +81,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeDataOffer
+	return messageType >= TypeRegister && messageType <= TypeKeyReject
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

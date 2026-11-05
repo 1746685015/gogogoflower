@@ -16,6 +16,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "remote/backup_archive.h"
@@ -24,6 +25,16 @@
 
 namespace
 {
+constexpr std::uint64_t KEY_EXCHANGE_REQUEST_ID = 1;
+
+bool IsKeyExchangeMessage(remote::RDSRelayMessageType messageType)
+{
+	return messageType == remote::RDSRelayMessageType::KeyCommitRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::KeyRevealRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::KeyConfirmationRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::KeyRejectRelayMessageType;
+}
+
 bool InvitationToWide(
 	const std::vector<std::uint8_t> &invitation,
 	std::wstring *connectionString)
@@ -106,8 +117,10 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_sessionId()
 	, m_viewer()
 	, m_kcpSession()
-	, m_pendingKcpSessionId()
-	, m_pendingKcpSession()
+	, m_pendingDataOfferSessionId()
+	, m_pendingDataOffer()
+	, m_hasPendingDataOffer(false)
+	, m_keyExchange()
 	, m_stream()
 	, m_controlGranted(false)
 	, m_controlPending(false)
@@ -140,18 +153,21 @@ HRESULT RDSClientSessionController::onPaired(
 {
 	if (connection == nullptr || m_sessionHost == nullptr)
 		return E_INVALIDARG;
-	std::unique_ptr<RDSKcpUdpSession> selectedKcpSession;
-	if (m_pendingKcpSessionId == sessionId)
-		selectedKcpSession = std::move(m_pendingKcpSession);
+	const bool hasDataOffer = m_hasPendingDataOffer
+		&& m_pendingDataOfferSessionId == sessionId;
+	const RDSDataOffer dataOffer = m_pendingDataOffer;
 	stop();
 	m_connection = connection;
 	m_sessionId = sessionId;
-	m_kcpSession = std::move(selectedKcpSession);
 	m_fileTasks.initialize(GetParent(m_sessionHost), connection, sessionId);
-	if (m_kcpSession)
-		m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(m_kcpSession.get());
-	else
-		m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
+	if (hasDataOffer)
+	{
+		m_pendingDataOfferSessionId = sessionId;
+		m_pendingDataOffer = dataOffer;
+		m_hasPendingDataOffer = true;
+		return beginKeyExchange(connection, sessionId);
+	}
+	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
 	return m_stream ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -163,17 +179,149 @@ HRESULT RDSClientSessionController::onDataOffer(
 	if (connection == nullptr || sessionId == RDSRelaySessionId()
 		|| offer.role != RDSDataEndpointRole::ClientDataEndpointRole)
 		return E_INVALIDARG;
+	m_pendingDataOfferSessionId = sessionId;
+	m_pendingDataOffer = offer;
+	m_hasPendingDataOffer = true;
+	return S_OK;
+}
+
+HRESULT RDSClientSessionController::beginKeyExchange(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId)
+{
+	if (connection == nullptr || !m_hasPendingDataOffer
+		|| m_pendingDataOfferSessionId != sessionId)
+		return E_INVALIDARG;
+	m_keyExchange = std::make_unique<RDSKeyExchange>();
+	if (!m_keyExchange)
+		return E_OUTOFMEMORY;
+	std::vector<std::uint8_t> commitMessage;
+	if (m_keyExchange->initialize(
+		sessionId,
+		m_pendingDataOffer,
+		1,
+		&commitMessage) != RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	const int sendResult = connection->sendTaskMessage(
+		RDSRelayMessageType::KeyCommitRelayMessageType,
+		KEY_EXCHANGE_REQUEST_ID,
+		sessionId,
+		commitMessage);
+	return sendResult == ERROR_SUCCESS ? S_FALSE : HRESULT_FROM_WIN32(sendResult);
+}
+
+HRESULT RDSClientSessionController::handleKeyExchangeMessage(
+	RDSRelayConnection *connection,
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const std::vector<std::uint8_t> &payload,
+	std::wstring *status)
+{
+	if (connection == nullptr || status == nullptr || !m_keyExchange)
+		return E_INVALIDARG;
+	if (messageType == RDSRelayMessageType::KeyRejectRelayMessageType)
+	{
+		m_keyExchange.reset();
+		*status = L"The Server rejected end-to-end key verification.";
+		return S_OK;
+	}
+
+	std::vector<std::uint8_t> response;
+	if (messageType == RDSRelayMessageType::KeyCommitRelayMessageType)
+	{
+		if (m_keyExchange->receiveCommit(payload, &response)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		const int sendResult = connection->sendTaskMessage(
+			RDSRelayMessageType::KeyRevealRelayMessageType,
+			requestId,
+			m_sessionId,
+			response);
+		*status = L"Server commitment verified; ephemeral public key revealed.";
+		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+	}
+	if (messageType == RDSRelayMessageType::KeyRevealRelayMessageType)
+	{
+		std::wstring authenticationCode;
+		if (m_keyExchange->receiveReveal(payload, &authenticationCode)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		const std::wstring prompt =
+			L"Compare this code with the Server through a trusted channel:\n\n"
+			+ authenticationCode
+			+ L"\n\nContinue only when both screens show exactly the same code.";
+		const bool accepted = MessageBoxW(
+			GetParent(m_sessionHost),
+			prompt.c_str(),
+			L"Verify end-to-end encryption",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		if (!accepted)
+		{
+			m_keyExchange->confirmAuthenticationCode(false, &response);
+			connection->sendTaskMessage(
+				RDSRelayMessageType::KeyRejectRelayMessageType,
+				requestId,
+				m_sessionId,
+				response);
+			m_keyExchange.reset();
+			*status = L"End-to-end key verification rejected locally.";
+			return S_OK;
+		}
+		if (m_keyExchange->confirmAuthenticationCode(true, &response)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		const int sendResult = connection->sendTaskMessage(
+			RDSRelayMessageType::KeyConfirmationRelayMessageType,
+			requestId,
+			m_sessionId,
+			response);
+		*status = L"Local verification accepted; waiting for the Server confirmation.";
+		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+	}
+	if (messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType)
+	{
+		if (m_keyExchange->receiveConfirmation(payload)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		if (m_keyExchange->state() != RDSKeyExchangeState::ReadyKeyExchangeState)
+		{
+			*status = L"Peer confirmation authenticated; waiting for local verification.";
+			return S_OK;
+		}
+		return completeKeyExchange(status);
+	}
+	return E_UNEXPECTED;
+}
+
+HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
+{
+	if (status == nullptr || !m_keyExchange || !m_hasPendingDataOffer)
+		return E_INVALIDARG;
+	RDSAeadKeyMaterial keyMaterial;
+	if (m_keyExchange->takeKeyMaterial(&keyMaterial)
+		!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	std::unique_ptr<RDSKcpUdpSession> session =
 		std::make_unique<RDSKcpUdpSession>();
 	if (!session)
 		return E_OUTOFMEMORY;
-	const int result = session->start(offer);
-	if (result != ERROR_SUCCESS)
-		return HRESULT_FROM_WIN32(result);
-	if (m_pendingKcpSession)
-		m_pendingKcpSession->stop();
-	m_pendingKcpSessionId = sessionId;
-	m_pendingKcpSession = std::move(session);
+	const int startResult = session->start(
+		m_pendingDataOffer,
+		std::move(keyMaterial));
+	if (startResult != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(startResult);
+	m_kcpSession = std::move(session);
+	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(m_kcpSession.get());
+	if (!m_stream)
+	{
+		m_kcpSession->stop();
+		m_kcpSession.reset();
+		return E_OUTOFMEMORY;
+	}
+	m_keyExchange.reset();
+	m_pendingDataOfferSessionId = RDSRelaySessionId();
+	m_hasPendingDataOffer = false;
+	*status = L"End-to-end key verification succeeded; encrypted KCP transport started.";
 	return S_OK;
 }
 
@@ -260,6 +408,13 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	if (connection == nullptr || connection != m_connection || status == nullptr
 		|| sessionId != m_sessionId || requestId == 0)
 		return E_INVALIDARG;
+	if (IsKeyExchangeMessage(messageType))
+		return handleKeyExchangeMessage(
+			connection,
+			messageType,
+			requestId,
+			payload,
+			status);
 	if (messageType == RDSRelayMessageType::CommandAcceptRelayMessageType)
 	{
 		if (requestId != m_activeCommandTaskId)
@@ -463,12 +618,10 @@ void RDSClientSessionController::stop()
 		m_kcpSession->stop();
 		m_kcpSession.reset();
 	}
-	if (m_pendingKcpSession)
-	{
-		m_pendingKcpSession->stop();
-		m_pendingKcpSession.reset();
-	}
-	m_pendingKcpSessionId = RDSRelaySessionId();
+	m_keyExchange.reset();
+	m_pendingDataOfferSessionId = RDSRelaySessionId();
+	m_pendingDataOffer = RDSDataOffer();
+	m_hasPendingDataOffer = false;
 	m_connection = nullptr;
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;

@@ -20,6 +20,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "remote/data_plane_auth.h"
@@ -263,6 +264,49 @@ remote::RDSDataOffer TestOffer(remote::RDSDataEndpointRole role)
 	return offer;
 }
 
+bool BuildTestKeys(
+	const remote::RDSDataOffer &offer,
+	remote::RDSAeadKeyMaterial *serverKeys,
+	remote::RDSAeadKeyMaterial *clientKeys)
+{
+	if (serverKeys == nullptr || clientKeys == nullptr)
+		return false;
+	std::array<std::uint8_t, 32> sharedSecret{};
+	std::array<std::uint8_t, 32> transcriptHash{};
+	remote::RDSRelaySessionId sessionId{};
+	for (std::size_t index = 0; index < sharedSecret.size(); ++index)
+	{
+		sharedSecret[index] = static_cast<std::uint8_t>(0x20U + index);
+		transcriptHash[index] = static_cast<std::uint8_t>(0x80U + index);
+	}
+	for (std::size_t index = 0; index < sessionId.size(); ++index)
+		sessionId[index] = static_cast<std::uint8_t>(0x40U + index);
+	return remote::DeriveAeadKeyMaterial(
+		sharedSecret.data(),
+		sharedSecret.size(),
+		transcriptHash.data(),
+		transcriptHash.size(),
+		sessionId,
+		offer.routeId,
+		offer.generation,
+		offer.conversationId,
+		remote::RDSDataEndpointRole::ServerDataEndpointRole,
+		1,
+		serverKeys) == remote::RDSAeadResult::SuccessAeadResult
+		&& remote::DeriveAeadKeyMaterial(
+			sharedSecret.data(),
+			sharedSecret.size(),
+			transcriptHash.data(),
+			transcriptHash.size(),
+			sessionId,
+			offer.routeId,
+			offer.generation,
+			offer.conversationId,
+			remote::RDSDataEndpointRole::ClientDataEndpointRole,
+			1,
+			clientKeys) == remote::RDSAeadResult::SuccessAeadResult;
+}
+
 bool WaitForActive(
 	remote::RDSKcpUdpSession *first,
 	remote::RDSKcpUdpSession *second)
@@ -320,8 +364,11 @@ bool TestRealUdpKcpStream()
 
 	remote::RDSKcpUdpSession server;
 	remote::RDSKcpUdpSession client;
-	if (server.start(serverOffer) != ERROR_SUCCESS
-		|| client.start(clientOffer) != ERROR_SUCCESS
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeys(serverOffer, &serverKeys, &clientKeys)
+		|| server.start(serverOffer, std::move(serverKeys)) != ERROR_SUCCESS
+		|| client.start(clientOffer, std::move(clientKeys)) != ERROR_SUCCESS
 		|| !WaitForActive(&server, &client))
 	{
 		std::cerr << "Session errors: " << server.lastError()

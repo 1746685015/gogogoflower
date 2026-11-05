@@ -474,7 +474,11 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 		|| messageType == RDSRelayMessageType::FileFinishRelayMessageType
 		|| messageType == RDSRelayMessageType::FileVerifyRelayMessageType
 		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType
-		|| messageType == RDSRelayMessageType::TaskErrorRelayMessageType;
+		|| messageType == RDSRelayMessageType::TaskErrorRelayMessageType
+		|| messageType == RDSRelayMessageType::KeyCommitRelayMessageType
+		|| messageType == RDSRelayMessageType::KeyRevealRelayMessageType
+		|| messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType
+		|| messageType == RDSRelayMessageType::KeyRejectRelayMessageType;
 	if (requestId == 0 || sessionId == RDSRelaySessionId()
 		|| (!clientOnly && !serverOnly && !bidirectional)
 		|| (clientOnly && m_role != RDSRelayRole::ClientRelayRole)
@@ -781,6 +785,10 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::FileListRequestRelayMessageType:
 	case RDSRelayMessageType::FileListResultRelayMessageType:
 	case RDSRelayMessageType::FilePullRequestRelayMessageType:
+	case RDSRelayMessageType::KeyCommitRelayMessageType:
+	case RDSRelayMessageType::KeyRevealRelayMessageType:
+	case RDSRelayMessageType::KeyConfirmationRelayMessageType:
+	case RDSRelayMessageType::KeyRejectRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)

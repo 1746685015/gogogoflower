@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 
+#include "remote/aead_codec.h"
 #include "remote/data_plane_auth.h"
 #include "remote/kcp_adapter.h"
 
@@ -35,6 +36,8 @@ enum class RDSKcpChannelResult
 	WrongThreadKcpChannelResult,
 	QueueFullKcpChannelResult,
 	AuthenticationFailedKcpChannelResult,
+	WrongKeyEpochKcpChannelResult,
+	ReplayRejectedKcpChannelResult,
 	ProtocolErrorKcpChannelResult
 };
 
@@ -45,6 +48,15 @@ public:
 		const RDSDataOffer &offer,
 		std::uint64_t initialPacketSequence,
 		const RDSKcpConfiguration &configuration = RDSKcpConfiguration());
+	RDSKcpChannel(
+		const RDSDataOffer &offer,
+		std::uint64_t initialPacketSequence,
+		const RDSAeadKeyMaterial &keyMaterial);
+	RDSKcpChannel(
+		const RDSDataOffer &offer,
+		std::uint64_t initialPacketSequence,
+		const RDSAeadKeyMaterial &keyMaterial,
+		const RDSKcpConfiguration &configuration);
 	~RDSKcpChannel();
 
 	RDSKcpChannelState state() const;

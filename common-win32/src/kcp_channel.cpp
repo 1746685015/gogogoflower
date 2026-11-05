@@ -36,6 +36,28 @@ remote::RDSKcpChannelResult MapAdapterResult(
 	}
 }
 
+remote::RDSKcpChannelResult MapAeadResult(remote::RDSAeadResult result)
+{
+	switch (result)
+	{
+	case remote::RDSAeadResult::SuccessAeadResult:
+		return remote::RDSKcpChannelResult::SuccessKcpChannelResult;
+	case remote::RDSAeadResult::WrongKeyEpochAeadResult:
+		return remote::RDSKcpChannelResult::WrongKeyEpochKcpChannelResult;
+	case remote::RDSAeadResult::NonceReuseRejectedAeadResult:
+		return remote::RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	case remote::RDSAeadResult::ReplayRejectedAeadResult:
+		return remote::RDSKcpChannelResult::ReplayRejectedKcpChannelResult;
+	case remote::RDSAeadResult::AuthenticationFailedAeadResult:
+		return remote::RDSKcpChannelResult::AuthenticationFailedKcpChannelResult;
+	case remote::RDSAeadResult::InvalidArgumentAeadResult:
+	case remote::RDSAeadResult::NotInitializedAeadResult:
+	case remote::RDSAeadResult::CryptoProviderErrorAeadResult:
+	default:
+		return remote::RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	}
+}
+
 } // namespace
 
 namespace remote
@@ -47,7 +69,8 @@ public:
 	RDSKcpChannelData(
 		const RDSDataOffer &offer,
 		std::uint64_t initialPacketSequence,
-		const RDSKcpConfiguration &configuration);
+		const RDSKcpConfiguration &configuration,
+		const RDSAeadKeyMaterial *keyMaterial);
 
 	RDSKcpChannelState state() const;
 	RDSKcpChannelResult buildHello(
@@ -72,6 +95,7 @@ private:
 	RDSDataOffer m_offer;
 	RDSKcpConfiguration m_configuration;
 	RDSKcpAdapter m_adapter;
+	std::unique_ptr<RDSAeadCodec> m_aeadCodec;
 	RDSKcpChannelState m_state;
 	std::uint64_t m_nextPacketSequence;
 	std::deque<std::vector<std::uint8_t>> m_outputPackets;
@@ -81,14 +105,23 @@ private:
 RDSKcpChannel::RDSKcpChannelData::RDSKcpChannelData(
 	const RDSDataOffer &offer,
 	std::uint64_t initialPacketSequence,
-	const RDSKcpConfiguration &configuration)
+	const RDSKcpConfiguration &configuration,
+	const RDSAeadKeyMaterial *keyMaterial)
 	: m_offer(offer)
 	, m_configuration(configuration)
 	, m_adapter(offer.conversationId, configuration)
+	, m_aeadCodec()
 	, m_state(RDSKcpChannelState::InvalidKcpChannelState)
 	, m_nextPacketSequence(initialPacketSequence)
 	, m_outputBytes(0)
 {
+	if (keyMaterial != nullptr)
+	{
+		m_aeadCodec = std::make_unique<RDSAeadCodec>();
+		if (!m_aeadCodec
+			|| m_aeadCodec->init(*keyMaterial) != RDSAeadResult::SuccessAeadResult)
+			return;
+	}
 	std::vector<std::uint8_t> encodedOffer;
 	if (initialPacketSequence != 0
 		&& EncodeDataOffer(offer, &encodedOffer)
@@ -119,8 +152,7 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::buildHello(
 bool RDSKcpChannel::RDSKcpChannelData::matchesRoute(
 	const RDSUdpEnvelope &envelope) const
 {
-	return envelope.flags == 0
-		&& envelope.routeId == m_offer.routeId
+	return envelope.routeId == m_offer.routeId
 		&& envelope.generation == m_offer.generation;
 }
 
@@ -150,8 +182,18 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 		|| m_state != RDSKcpChannelState::ActiveKcpChannelState
 		|| envelope.sequence == 0
 		|| envelope.payload.empty()
-		|| envelope.payload.size() > KCP_MAXIMUM_DATAGRAM_SIZE)
+		|| envelope.payload.size() > KCP_MAXIMUM_DATAGRAM_SIZE + AEAD_TAG_SIZE)
 		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	if (m_aeadCodec)
+	{
+		const RDSAeadResult result = m_aeadCodec->decrypt(&envelope);
+		if (result != RDSAeadResult::SuccessAeadResult)
+			return MapAeadResult(result);
+	}
+	else if (envelope.flags != 0)
+	{
+		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	}
 	return MapAdapterResult(
 		m_adapter.inputDatagram(envelope.payload.data(), envelope.payload.size()));
 }
@@ -206,6 +248,15 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::collectOutput()
 		envelope.generation = m_offer.generation;
 		envelope.sequence = m_nextPacketSequence++;
 		envelope.payload = std::move(datagram);
+		if (m_aeadCodec)
+		{
+			const RDSAeadResult result = m_aeadCodec->encrypt(&envelope);
+			if (result != RDSAeadResult::SuccessAeadResult)
+			{
+				m_state = RDSKcpChannelState::FailedKcpChannelState;
+				return MapAeadResult(result);
+			}
+		}
 		std::vector<std::uint8_t> packet;
 		if (EncodeUdpEnvelope(envelope, &packet)
 			!= RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
@@ -253,7 +304,33 @@ RDSKcpChannel::RDSKcpChannel(
 	: m_data(std::make_unique<RDSKcpChannelData>(
 		offer,
 		initialPacketSequence,
-		configuration))
+		configuration,
+		nullptr))
+{
+}
+
+RDSKcpChannel::RDSKcpChannel(
+	const RDSDataOffer &offer,
+	std::uint64_t initialPacketSequence,
+	const RDSAeadKeyMaterial &keyMaterial)
+	: RDSKcpChannel(
+		offer,
+		initialPacketSequence,
+		keyMaterial,
+		RDSKcpConfiguration())
+{
+}
+
+RDSKcpChannel::RDSKcpChannel(
+	const RDSDataOffer &offer,
+	std::uint64_t initialPacketSequence,
+	const RDSAeadKeyMaterial &keyMaterial,
+	const RDSKcpConfiguration &configuration)
+	: m_data(std::make_unique<RDSKcpChannelData>(
+		offer,
+		initialPacketSequence,
+		configuration,
+		&keyMaterial))
 {
 }
 

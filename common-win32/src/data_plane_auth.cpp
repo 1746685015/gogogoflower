@@ -6,13 +6,11 @@
 
 #include "remote/data_plane_auth.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <vector>
+
+#include "remote/crypto_hash.h"
 
 namespace
 {
@@ -23,38 +21,6 @@ constexpr std::size_t DATA_HELLO_PAYLOAD_SIZE =
 constexpr std::size_t DATA_READY_PREFIX_SIZE = 1;
 constexpr std::size_t DATA_READY_PAYLOAD_SIZE =
 	DATA_READY_PREFIX_SIZE + remote::DATA_PLANE_MAC_SIZE;
-
-struct RDSAlgorithmHandle
-{
-	RDSAlgorithmHandle()
-		: value(nullptr)
-	{
-	}
-
-	~RDSAlgorithmHandle()
-	{
-		if (value != nullptr)
-			BCryptCloseAlgorithmProvider(value, 0);
-	}
-
-	BCRYPT_ALG_HANDLE value;
-};
-
-struct RDSHashHandle
-{
-	RDSHashHandle()
-		: value(nullptr)
-	{
-	}
-
-	~RDSHashHandle()
-	{
-		if (value != nullptr)
-			BCryptDestroyHash(value);
-	}
-
-	BCRYPT_HASH_HANDLE value;
-};
 
 bool IsAllZero(const std::uint8_t *data, std::size_t length)
 {
@@ -75,70 +41,6 @@ bool IsOfferUsable(const remote::RDSDataOffer &offer)
 		&& offer.conversationId != 0
 		&& !IsAllZero(offer.routeId.data(), offer.routeId.size())
 		&& !IsAllZero(offer.bindingKey.data(), offer.bindingKey.size());
-}
-
-bool ComputeHmacSha256(
-	const remote::RDSDataBindingKey &key,
-	const std::uint8_t *data,
-	std::size_t length,
-	std::array<std::uint8_t, remote::DATA_PLANE_MAC_SIZE> *digest)
-{
-	if (data == nullptr || digest == nullptr
-		|| length > (std::numeric_limits<ULONG>::max)())
-		return false;
-
-	RDSAlgorithmHandle algorithm;
-	if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
-		&algorithm.value,
-		BCRYPT_SHA256_ALGORITHM,
-		nullptr,
-		BCRYPT_ALG_HANDLE_HMAC_FLAG)))
-		return false;
-
-	ULONG objectSize = 0;
-	ULONG resultSize = 0;
-	if (!BCRYPT_SUCCESS(BCryptGetProperty(
-		algorithm.value,
-		BCRYPT_OBJECT_LENGTH,
-		reinterpret_cast<PUCHAR>(&objectSize),
-		sizeof(objectSize),
-		&resultSize,
-		0)))
-		return false;
-
-	std::vector<std::uint8_t> hashObject(objectSize);
-	RDSHashHandle hash;
-	if (!BCRYPT_SUCCESS(BCryptCreateHash(
-		algorithm.value,
-		&hash.value,
-		hashObject.data(),
-		static_cast<ULONG>(hashObject.size()),
-		const_cast<PUCHAR>(key.data()),
-		static_cast<ULONG>(key.size()),
-		0)))
-		return false;
-	if (!BCRYPT_SUCCESS(BCryptHashData(
-		hash.value,
-		const_cast<PUCHAR>(data),
-		static_cast<ULONG>(length),
-		0)))
-		return false;
-	return BCRYPT_SUCCESS(BCryptFinishHash(
-		hash.value,
-		digest->data(),
-		static_cast<ULONG>(digest->size()),
-		0));
-}
-
-bool ConstantTimeEqual(
-	const std::uint8_t *left,
-	const std::uint8_t *right,
-	std::size_t length)
-{
-	std::uint8_t difference = 0;
-	for (std::size_t index = 0; index < length; ++index)
-		difference |= left[index] ^ right[index];
-	return difference == 0;
 }
 
 remote::RDSDataPlaneAuthResult BuildAuthenticatedPacket(
@@ -167,11 +69,12 @@ remote::RDSDataPlaneAuthResult BuildAuthenticatedPacket(
 	std::array<std::uint8_t, remote::DATA_PLANE_MAC_SIZE> digest{};
 	const std::size_t authenticatedLength =
 		remote::UDP_ENVELOPE_HEADER_SIZE + prefixLength;
-	if (!ComputeHmacSha256(
-		offer.bindingKey,
+	if (remote::ComputeHmacSha256(
+		offer.bindingKey.data(),
+		offer.bindingKey.size(),
 		packet->data(),
 		authenticatedLength,
-		&digest))
+		&digest) != remote::RDSCryptoHashResult::SuccessCryptoHashResult)
 		return remote::RDSDataPlaneAuthResult::CryptoErrorDataPlaneAuthResult;
 	std::copy(
 		digest.begin(),
@@ -248,11 +151,12 @@ RDSDataPlaneAuthResult VerifyDataReady(
 		return RDSDataPlaneAuthResult::InvalidPacketDataPlaneAuthResult;
 
 	std::array<std::uint8_t, DATA_PLANE_MAC_SIZE> digest{};
-	if (!ComputeHmacSha256(
-		offer.bindingKey,
+	if (ComputeHmacSha256(
+		offer.bindingKey.data(),
+		offer.bindingKey.size(),
 		unsignedPacket.data(),
 		UDP_ENVELOPE_HEADER_SIZE + DATA_READY_PREFIX_SIZE,
-		&digest))
+		&digest) != RDSCryptoHashResult::SuccessCryptoHashResult)
 		return RDSDataPlaneAuthResult::CryptoErrorDataPlaneAuthResult;
 	return ConstantTimeEqual(
 		digest.data(),

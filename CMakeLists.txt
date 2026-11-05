@@ -65,6 +65,30 @@ target_compile_options(data_plane_auth_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(data_plane_auth_tests PRIVATE remote_relay)
 add_test(NAME data_plane_auth_tests COMMAND data_plane_auth_tests)
 
+add_executable(hkdf_sha256_tests
+	tests/protocol/hkdf_sha256_tests.cpp
+)
+target_compile_definitions(hkdf_sha256_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(hkdf_sha256_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(hkdf_sha256_tests PRIVATE remote_relay)
+add_test(NAME hkdf_sha256_tests COMMAND hkdf_sha256_tests)
+
+add_executable(aead_codec_tests
+	tests/protocol/aead_codec_tests.cpp
+)
+target_compile_definitions(aead_codec_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(aead_codec_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(aead_codec_tests PRIVATE remote_relay)
+add_test(NAME aead_codec_tests COMMAND aead_codec_tests)
+
+add_executable(key_exchange_tests
+	tests/protocol/key_exchange_tests.cpp
+)
+target_compile_definitions(key_exchange_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(key_exchange_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(key_exchange_tests PRIVATE remote_relay)
+add_test(NAME key_exchange_tests COMMAND key_exchange_tests)
+
 add_executable(kcp_adapter_tests
 	tests/protocol/kcp_adapter_tests.cpp
 )

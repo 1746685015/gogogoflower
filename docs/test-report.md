@@ -25,6 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
+| x64 Debug CTest | PASS | 17/17；包含 HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
+| x86 Debug CTest | PASS | 17/17；与 x64 使用相同协议与加密向量 |
+| x64 Release CTest | PASS | 17/17 |
+| x86 Release CTest | PASS | 17/17 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -61,6 +65,12 @@
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
 | Visible AVI recorder core | PASS | 64×64、5 FPS 录制，停止后 AVI 大小与清理检查 |
 | VS debug target self-test | PASS | 可附加最小目标计算与 `--self-test`；不等于双机调试通过 |
+| RFC 5869 HKDF vectors | PASS | SHA-256 case 1/case 3 与最大输出长度边界 |
+| AES-256-GCM codec | PASS | 独立字节向量、方向密钥、AAD/payload 篡改、错误 epoch、nonce 复用拒绝 |
+| KCP replay protection | PASS | 重复包拒绝、窗口内乱序接受、窗口外旧包拒绝 |
+| ECDH + manual SAS | PASS | 双端同码/同密钥、commitment/confirmation 篡改、用户拒绝 |
+| Encrypted KCP UDP integration | PASS | 本机真实 UDP Relay；每 9 个 DATA 包丢 1 个，128 KiB 双向流一致 |
+| Go key-exchange forwarding | PASS | `KEY_COMMIT/REVEAL/CONFIRMATION/REJECT` 双向不透明转发 |
 
 ## 结果解释
 
@@ -72,7 +82,8 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - GUI Viewer 的人工画面持续性与真实键鼠事件。
 - 三个以上 Viewer 和长时间多人压力。
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
-- 局域网/公网 Relay + RDP 端到端。
+- 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
+- 控制面 TLS、长期设备身份、密码协议独立审计和跨实现互操作。
 - 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
 - 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
 - Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。

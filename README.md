@@ -16,6 +16,8 @@
 | Viewer COM 创建与本机 invitation 接受 | Verified on this machine | x64/x86 回环探针 |
 | Client/Server 原生图形 UI | Verified on this machine | x64/x86 启停烟测、后台 Relay 联调 |
 | C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
+| kturn UDP/KCP 数据面 | Verified core | 认证 Route、官方 KCP、AES-256-GCM、重放窗口、丢包下 128 KiB 双向流 |
+| E2E 临时密钥认证 | Verified core / UI acceptance pending | P-256 commit/reveal、人工六位码、HKDF 方向密钥、确认 MAC；独立安全评审待完成 |
 | Relay 承载真实 RDP 字节流 | Verified on this machine | 自定义 transport 单元测试、双进程探针、三轮 UI 闭环 |
 | invitation 安全转发 | Verified on this machine | Server-only `INVITATION` 控制帧与权限测试 |
 | Client 内嵌 Viewer | Verified on this machine | `AtlAxWin` ActiveX 宿主与 UI 集成验收 |
@@ -58,6 +60,7 @@ go build ./cmd/relay
 ```
 
 默认仅监听回环地址。公网使用前必须增加服务端身份认证和传输加密，不能把配对 KEY 当作唯一安全边界。
+即使 kturn 数据面已经端到端加密，当前控制连接仍不是 TLS，不能据此直接暴露到公网。
 
 ## 构建 Windows 原型
 

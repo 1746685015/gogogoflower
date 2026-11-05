@@ -18,6 +18,7 @@
 
 #include "rdp/rdp_viewer_probe.h"
 #include "remote/file_task_controller.h"
+#include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
@@ -82,14 +83,26 @@ public:
 private:
 	RDSClientSessionController(const RDSClientSessionController &) = delete;
 	RDSClientSessionController &operator=(const RDSClientSessionController &) = delete;
+	HRESULT beginKeyExchange(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId);
+	HRESULT handleKeyExchangeMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const std::vector<std::uint8_t> &payload,
+		std::wstring *status);
+	HRESULT completeKeyExchange(std::wstring *status);
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;
-	RDSRelaySessionId m_pendingKcpSessionId;
-	std::unique_ptr<RDSKcpUdpSession> m_pendingKcpSession;
+	RDSRelaySessionId m_pendingDataOfferSessionId;
+	RDSDataOffer m_pendingDataOffer;
+	bool m_hasPendingDataOffer;
+	std::unique_ptr<RDSKeyExchange> m_keyExchange;
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
 	bool m_controlPending;

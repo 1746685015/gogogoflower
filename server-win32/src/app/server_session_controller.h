@@ -27,6 +27,7 @@
 #include "rdp/rdp_sharing_probe.h"
 #include "recording/screen_recorder.h"
 #include "remote/file_task_controller.h"
+#include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
@@ -100,6 +101,30 @@ private:
 		std::wstring authorizedFileRoot;
 		bool controlPending;
 	};
+	struct RDSPendingSecureSession
+	{
+		RDSDataOffer offer;
+		std::unique_ptr<RDSKeyExchange> keyExchange;
+	};
+	HRESULT openParticipant(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		std::unique_ptr<RDSKcpUdpSession> kcpSession);
+	HRESULT beginKeyExchange(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		RDSPendingSecureSession *pendingSession);
+	HRESULT handleKeyExchangeMessage(
+		RDSRelayConnection *connection,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId,
+		const std::vector<std::uint8_t> &payload,
+		std::wstring *status);
+	HRESULT completeKeyExchange(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		std::wstring *status);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
 		std::uint64_t requestId,
@@ -113,7 +138,7 @@ private:
 	RDSRelayConnection *m_connection;
 	RDSSharingProbe m_sharing;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
-	std::map<RDSRelaySessionId, std::unique_ptr<RDSKcpUdpSession>> m_pendingKcpSessions;
+	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	RDSRelaySessionId m_controllerSessionId;
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;

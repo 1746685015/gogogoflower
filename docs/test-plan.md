@@ -67,6 +67,17 @@
 - 接收方选择路径、覆盖提示、SHA-256 一致后提交。
 - 任务审计不含命令、输出或文件内容；文件/命令失败不关闭 Relay/RDP session。
 
+### kturn/KCP authenticated encryption
+
+- RFC 5869 HKDF-SHA-256 官方向量和输出长度上限。
+- AES-256-GCM 独立字节向量；完整外层头 AAD、ciphertext、tag 和 key epoch 篡改拒绝。
+- 每方向 nonce 单调性、重复 sequence 拒绝、重放窗口内乱序接受和窗口外旧包拒绝。
+- P-256 commitment/reveal transcript、双方相同 SAS、confirmation HMAC 和方向密钥对应关系。
+- commitment/confirmation 篡改和任一端人工拒绝时，不启动 KCP、不释放数据密钥。
+- Go Relay 对四种密钥交换消息只做方向/会话/长度检查并原样转发。
+- 本机真实 UDP Relay 上执行 128 KiB 双向 KCP 字节流，并周期性丢弃 DATA 包验证恢复。
+- x64/x86、Debug/Release 使用同一测试集合，避免仅在开发架构通过。
+
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
 
 ## 下一批测试
@@ -78,6 +89,8 @@ Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执�
 - 三个以上 Client 的规模/压力测试、局域网双机与公网中转。
 - 100 MiB/1 GiB 文件、断网后跨连接 resume、磁盘配额/磁盘满故障注入。
 - 人工核对画面持续刷新和真实鼠标/键盘输入。
+- 两端人工比对 SAS 后的真实 RDP 画面、拒绝路径和恶意 Relay/错误码注入。
+- 控制面 TLS、证书主机名验证与密钥轮换故障注入。
 - W0-W5 弱网档位、资源增长和干净环境复现。
 
 每次正式测试记录日期、commit、系统、架构、命令、退出码和未通过项，不只保存成功截图。

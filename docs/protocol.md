@@ -55,6 +55,10 @@
 | 41 | FILE_LIST_RESULT | Server → Relay → Client | 最多 256 项的有界相对列表 |
 | 42 | FILE_PULL_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对文件路径 |
 | 43 | DATA_OFFER | Relay → Endpoint | 可选 kturn 模式的版本化二进制 UDP/KCP Route 参数；在 `PAIR_OK` 前发送 |
+| 44 | KEY_COMMIT | Endpoint → Relay → Peer | 临时 ECDH reveal 的 session-bound SHA-256 commitment |
+| 45 | KEY_REVEAL | Endpoint → Relay → Peer | 角色、epoch、256-bit nonce 和 P-256 临时公钥 |
+| 46 | KEY_CONFIRMATION | Endpoint → Relay → Peer | 用户核验后发送的 transcript confirmation HMAC |
+| 47 | KEY_REJECT | Endpoint → Relay → Peer | 空；拒绝端到端验证码或终止握手 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
 
@@ -78,8 +82,10 @@
 | 80 | N | Relay UDP 地址 |
 
 kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RDP transport 前启动 UDP
-绑定。`DATA_HELLO` 和 `DATA_READY` 使用 HMAC-SHA-256；两端 READY 后，KCP 数据使用 `RDU2`
-外层路由封装。每次 KCP output（包括重传）分配新的外层 sequence。
+绑定。PAIR 后两端先完成 `KEY_COMMIT -> KEY_REVEAL -> 人工核验六位码 -> KEY_CONFIRMATION`。
+`DATA_HELLO` 和 `DATA_READY` 使用 Relay 绑定 HMAC；只有双方确认端到端验证码后才启动 KCP。
+KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoch，nonce 为每方向
+32-bit 前缀加严格递增的 64-bit sequence。每次 KCP output（包括重传）分配新的外层 sequence。
 
 ## KEY 约束
 
@@ -146,5 +152,6 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 - Relay 和 C++ Client/Server 已支持主动 PING/PONG。
 - `INVITATION` 与 `TUNNEL_DATA` 已接入 M3 RDP transport；Relay 不记录或解析其内容。
 - kturn 只解析外层 Route，不终止 KCP、不解析 RDP 字节流。
-- KCP payload 当前尚未增加 E2E AEAD；绑定 HMAC 不能替代数据加密。
+- kturn KCP payload 已使用经临时 P-256 ECDH、commit/reveal、人工 SAS 和确认 MAC 建立的
+  E2E AES-256-GCM；绑定 HMAC 仍只用于 UDP Route 绑定，未复用为数据密钥。
 - 控制协议尚未提供 TLS；当前 kturn 仅限本机/可信实验网络，禁止直接公网部署。

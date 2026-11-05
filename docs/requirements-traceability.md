@@ -120,3 +120,17 @@
 | 文件映射等价能力 | Implemented / boundary confirmation required | `remote_file_browser_tests` 路径穿越拒绝、ADR-005 |
 | 备份上传 | Implemented / core verified | `backup_archive_tests` 与 M5 校验/续传文件通道 |
 | 固定 KEY / 可见启动 | Implemented / sign-in test pending | Credential Manager 保存/撤销、HKCU Run 启停、`--startup` 可见注册 |
+
+## kturn/KCP 工程化升级追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| 认证 UDP route | Verified on this machine | `data_plane_auth_tests`、Go dataplane tests |
+| 两端 KCP、Relay 只转发 | Verified on this machine | `kcp_channel_tests`、`kcp_udp_session_tests`、ADR-006 |
+| 临时 P-256 ECDH 与人工 SAS | Verified core / UI acceptance pending | `key_exchange_tests`、ADR-007 |
+| HKDF 方向密钥与 AES-256-GCM | Verified on this machine | RFC 5869/独立 AEAD 向量、篡改测试 |
+| nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
+| 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
+| 控制面 TLS 与 Relay 身份 | Not Started | 公网部署阻塞项 |
+| 长期端点身份/PAKE 与独立密码审计 | Not Started | 人工 SAS 不能替代该项 |
+| 真实双机 RDP/KCP 与弱网长稳 | Not Started | 需要外部环境验收 |

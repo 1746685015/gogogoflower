@@ -1,6 +1,6 @@
 # kturn/KCP 工程化升级技术清单
 
-状态：Draft，供架构评审、Issue 拆分和后续详细设计使用。
+状态：Implementation tracking。勾选项表示代码与本机测试均已完成；未勾选项不得写成已交付。
 
 本文以老师给出的 `srv / kturn / cli` 三方连接流程为主线，结合当前仓库已经完成的
 Go Relay、Win32 UI、RDP Sharing、自定义 Transport Stream、多人权限、任务通道和 M6
@@ -25,9 +25,9 @@ Go Relay、Win32 UI、RDP Sharing、自定义 Transport Stream、多人权限、
 - [ ] 新路径使用功能开关逐步启用；任一步失败都能切回已验证的 TCP 路径。
 - [ ] 配对码、session ID、KCP conv ID、授权令牌和加密密钥使用不同概念和生命周期。
 - [ ] 不把 channel ID、端口号或 KCP conv ID 当作身份认证凭证。
-- [ ] 不自行设计密码算法；只组合标准 TLS、ECDH、HKDF 和 AEAD 原语。
+- [x] 不自行设计密码算法；数据面只组合 CNG ECDH、HKDF-SHA-256 和 AES-256-GCM 标准原语。
 - [ ] 所有队列、帧、会话、超时、重试、日志和资源使用均有明确上限。
-- [ ] `Implemented`、`Verified on this machine`、`Externally Verified` 分开记录。
+- [x] `Implemented`、`Verified on this machine`、`Externally Verified` 分开记录。
 
 ## 2. 当前能力基线
 
@@ -89,10 +89,10 @@ SharingSession / Viewer-independent state         Viewer / UI
 ## 4. 必须先完成的架构决策
 
 - [ ] ADR-K01：控制面与数据面分离，以及为什么控制连接必须长期保持。
-- [ ] ADR-K02：KCP 端到端终止在两个 Win32 端点，kturn 只转发 UDP 数据报。
+- [x] ADR-K02：KCP 端到端终止在两个 Win32 端点，kturn 只转发 UDP 数据报。
 - [ ] ADR-K03：直接 COM Transport 与本地 TCP Bridge 的选择、兼容性和回退关系。
 - [ ] ADR-K04：UDP 失败时回退到 TCP 的触发条件、用户提示和审计规则。
-- [ ] ADR-K05：端到端加密、Relay 可见信息和密钥生命周期。
+- [x] ADR-K05：端到端加密、Relay 可见信息和密钥生命周期。
 - [ ] ADR-K06：RDP、文件和控制消息的 QoS 与独立队列策略。
 - [ ] ADR-K07：协议 v1/v2 兼容期和旧客户端拒绝/降级行为。
 - [ ] 更新威胁模型：UDP 欺骗、放大攻击、重放、NAT 重绑定、令牌泄漏和资源耗尽。
@@ -118,7 +118,7 @@ SharingSession / Viewer-independent state         Viewer / UI
 - [ ] 配对完成后发送 `DATA_OFFER`，包含可用传输、kturn UDP 地址和有效期。
 - [ ] 两端分别返回 `DATA_ACCEPT`，再由 Relay 发放短时 UDP 绑定凭证。
 - [ ] 每个端点获得独立 UDP 绑定 MAC 密钥；它与端到端数据加密密钥严格分离。
-- [ ] 通过控制通道交换端点临时 ECDH 公钥，派生端到端数据密钥。
+- [x] 通过控制通道交换端点临时 ECDH 公钥，派生端到端数据密钥。
 - [ ] UDP 绑定凭证与角色、session、端点、有效期和控制连接绑定。
 - [ ] invitation 继续通过控制通道传输，禁止写入普通日志。
 - [ ] 数据隧道建立失败不能破坏控制会话，应允许重试或 TCP 降级。
@@ -185,8 +185,8 @@ SharingSession / Viewer-independent state         Viewer / UI
 ### 7.3 数据流与背压
 
 - [ ] KCP 输出通过单一 UDP 发送队列，处理短写、暂时不可写和关闭竞态。
-- [ ] 每次 KCP Output（包括重传）分配新的外层 packet sequence，再执行一次 AEAD 封装。
-- [ ] KCP 输入先验证外层包，再交给 KCP；非法长度和未知 session 直接拒绝。
+- [x] 每次 KCP Output（包括重传）分配新的外层 packet sequence，再执行一次 AEAD 封装。
+- [x] KCP 输入先验证外层包，再交给 KCP；非法长度和未知 session 直接拒绝。
 - [ ] KCP 流对上提供完整读写、取消、半关闭和错误传播语义。
 - [ ] 所有缓冲区有上限；慢消费者触发背压、降级或明确断开。
 - [ ] RDP 交互与 bulk 文件传输使用独立 lane/conv，防止文件流造成交互队头阻塞。
@@ -195,13 +195,13 @@ SharingSession / Viewer-independent state         Viewer / UI
 ## 8. 数据安全清单
 
 - [ ] TCP 控制面启用 TLS 1.3，开发环境明示测试证书，生产环境禁止跳过校验。
-- [ ] 端点通过控制面交换临时 ECDH P-256 公钥。
-- [ ] 使用 HKDF-SHA-256 从共享秘密、session 和握手 transcript 派生方向密钥。
-- [ ] UDP 内层 KCP 数据使用 AES-256-GCM 等标准 AEAD 加密和认证。
-- [ ] 上行、下行使用不同密钥；不同 session 和 key epoch 不复用密钥。
-- [ ] 外层包包含 key epoch 和单调 packet sequence，接收端维护重放窗口。
+- [x] 端点通过控制面交换临时 ECDH P-256 公钥，并以 commit/reveal 固定临时密钥候选。
+- [x] 使用 HKDF-SHA-256 从共享秘密、session 和握手 transcript 派生方向密钥。
+- [x] UDP 内层 KCP 数据使用 AES-256-GCM 加密和认证。
+- [x] 上行、下行使用不同密钥；不同 session 和 key epoch 不复用密钥。
+- [x] 外层包包含 key epoch 和单调 packet sequence，接收端维护 128 包重放窗口。
 - [ ] 每次重新配对或超过密钥寿命后轮换密钥；旧 epoch 只保留短暂过渡窗口。
-- [ ] kturn 能路由但不能读取 RDP 明文；Relay 日志不包含密钥、payload 或 invitation。
+- [x] kturn 能路由但不能读取 KCP/RDP 明文；Relay 日志不包含密钥、payload 或 invitation。
 - [ ] 长期配对凭证继续放在 Windows Credential Manager，不写配置明文。
 - [ ] 敏感缓冲区在生命周期结束时清零；崩溃转储策略明确。
 - [ ] 密码协议实现必须经过独立代码审查和互操作测试，不能仅靠单元测试宣称安全。

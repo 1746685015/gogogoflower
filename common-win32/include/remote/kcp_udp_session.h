@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "remote/aead_codec.h"
 #include "remote/data_offer.h"
 
 namespace remote
@@ -44,6 +45,9 @@ public:
 	~RDSKcpUdpSession();
 
 	int start(const RDSDataOffer &offer);
+	int start(
+		const RDSDataOffer &offer,
+		RDSAeadKeyMaterial &&keyMaterial);
 	void stop();
 	RDSKcpUdpSessionState state() const;
 	int lastError() const;

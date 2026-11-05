@@ -66,6 +66,41 @@ func TestRegisterPairAndBidirectionalTunnel(t *testing.T) {
 	}
 }
 
+func TestKeyExchangeMessagesAreOpaqueAndBidirectional(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "key-exchange-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+
+	tests := []struct {
+		name        string
+		messageType protocol.MessageType
+		source      net.Conn
+		destination net.Conn
+	}{
+		{name: "server commit", messageType: protocol.TypeKeyCommit, source: serverConnection, destination: clientConnection},
+		{name: "client reveal", messageType: protocol.TypeKeyReveal, source: clientConnection, destination: serverConnection},
+		{name: "server confirmation", messageType: protocol.TypeKeyConfirmation, source: serverConnection, destination: clientConnection},
+		{name: "client reject", messageType: protocol.TypeKeyReject, source: clientConnection, destination: serverConnection},
+	}
+	for index, test := range tests {
+		payload := []byte{byte(index + 1), 0xA5}
+		writeTestMessage(t, test.source, protocol.Message{
+			Type:      test.messageType,
+			RequestID: uint64(index + 10),
+			SessionID: sessionID,
+			Payload:   payload,
+		})
+		forwarded := readTestMessage(t, test.destination)
+		if forwarded.Type != test.messageType || forwarded.RequestID != uint64(index+10) ||
+			forwarded.SessionID != sessionID || !bytes.Equal(forwarded.Payload, payload) {
+			t.Fatalf("%s forwarded message = %#v", test.name, forwarded)
+		}
+	}
+}
+
 func TestServerInvitationIsForwardedAndClientInvitationIsRejected(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()

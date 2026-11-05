@@ -5,7 +5,10 @@
 - 当前 transport 依赖 Windows 10+ 的 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`；Windows 7 兼容路径尚未实现。
 - Relay 已支持一个 Server 多 Client；当前自动验收上限为两个 Viewer，尚未执行更大规模压力测试。
 - Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；自动重连尚未实现。
-- 没有 TLS、服务端身份认证和端点身份认证；禁止直接暴露到公网。
+- 控制面没有 TLS 和 Relay 服务端身份认证；KCP 数据面已有人工 SAS 核验的临时端点认证，
+  但没有长期设备身份且密码协议组合尚未独立审计，因此禁止直接暴露到公网。
+- KCP 数据面已启用 AES-256-GCM、方向密钥、nonce 唯一性和 128 包重放窗口；尚未实现会话内
+  定时换 key epoch、断线恢复和旧 epoch 过渡窗口。
 - 已有多 Viewer 与单控制者仲裁；控制租约默认五分钟后自动撤销，也可由 Client 释放、Server 撤销或断开回收。环境变量仅用于受控测试调整租约，不是安全凭证。
 - 交互终端使用重定向管道的 `cmd.exe`，不是 ConPTY/full-screen PTY；支持持续输入、分块输出、超时和进程树中断，但不支持光标控制类终端程序。
 - 诊断/AI 辅助当前只收集用户批准的系统容量、显示器几何和会话计数；没有自动上传第三方 AI，也不会自动执行建议。日志、错误文件和截图的细粒度选择尚未实现。

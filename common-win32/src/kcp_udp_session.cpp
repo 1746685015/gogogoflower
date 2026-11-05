@@ -161,6 +161,9 @@ public:
 	~RDSKcpUdpSessionData();
 
 	int start(const RDSDataOffer &offer);
+	int start(
+		const RDSDataOffer &offer,
+		RDSAeadKeyMaterial &&keyMaterial);
 	void stop();
 	RDSKcpUdpSessionState state() const;
 	int lastError() const;
@@ -183,6 +186,9 @@ private:
 	RDSKcpChannelResult pullReads(RDSKcpChannel *channel);
 	void setState(RDSKcpUdpSessionState stateValue, int errorCode);
 	bool offerExpired() const;
+	int startInternal(
+		const RDSDataOffer &offer,
+		RDSAeadKeyMaterial *keyMaterial);
 
 	const RDSKcpUdpSessionConfiguration m_configuration;
 	mutable std::mutex m_mutex;
@@ -192,6 +198,8 @@ private:
 	std::atomic<int> m_lastError;
 	std::thread m_worker;
 	RDSDataOffer m_offer;
+	RDSAeadKeyMaterial m_keyMaterial;
+	bool m_useAead;
 	std::deque<std::vector<std::uint8_t>> m_pendingWrites;
 	std::size_t m_pendingWriteBytes;
 	std::deque<std::vector<std::uint8_t>> m_pendingReads;
@@ -205,6 +213,8 @@ RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
 	, m_stopRequested(false)
 	, m_state(RDSKcpUdpSessionState::StoppedKcpUdpSessionState)
 	, m_lastError(ERROR_SUCCESS)
+	, m_keyMaterial()
+	, m_useAead(false)
 	, m_pendingWriteBytes(0)
 	, m_pendingReadOffset(0)
 	, m_pendingReadBytes(0)
@@ -217,6 +227,22 @@ RDSKcpUdpSession::RDSKcpUdpSessionData::~RDSKcpUdpSessionData()
 }
 
 int RDSKcpUdpSession::RDSKcpUdpSessionData::start(const RDSDataOffer &offer)
+{
+	return startInternal(offer, nullptr);
+}
+
+int RDSKcpUdpSession::RDSKcpUdpSessionData::start(
+	const RDSDataOffer &offer,
+	RDSAeadKeyMaterial &&keyMaterial)
+{
+	if (!keyMaterial.isConfigured())
+		return ERROR_INVALID_PARAMETER;
+	return startInternal(offer, &keyMaterial);
+}
+
+int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
+	const RDSDataOffer &offer,
+	RDSAeadKeyMaterial *keyMaterial)
 {
 	if (m_configuration.maximumPendingWriteBytes == 0
 		|| m_configuration.maximumPendingReadBytes == 0
@@ -236,6 +262,10 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::start(const RDSDataOffer &offer)
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_offer = offer;
+		m_keyMaterial.clear();
+		m_useAead = keyMaterial != nullptr;
+		if (keyMaterial != nullptr)
+			m_keyMaterial = std::move(*keyMaterial);
 		m_pendingWrites.clear();
 		m_pendingWriteBytes = 0;
 		m_pendingReads.clear();
@@ -250,6 +280,8 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::start(const RDSDataOffer &offer)
 	}
 	catch (const std::system_error &)
 	{
+		m_keyMaterial.clear();
+		m_useAead = false;
 		setState(
 			RDSKcpUdpSessionState::FailedKcpUdpSessionState,
 			ERROR_NOT_ENOUGH_MEMORY);
@@ -264,6 +296,8 @@ void RDSKcpUdpSession::RDSKcpUdpSessionData::stop()
 	m_condition.notify_all();
 	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
 		m_worker.join();
+	m_keyMaterial.clear();
+	m_useAead = false;
 	setState(RDSKcpUdpSessionState::StoppedKcpUdpSessionState, ERROR_SUCCESS);
 }
 
@@ -455,11 +489,16 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		|| !GenerateNonZeroSequence(&helloSequence)
 		|| !GenerateRandomBytes(nonce.data(), nonce.size()))
 		return ERROR_GEN_FAILURE;
-	RDSKcpChannel channel(m_offer, packetSequence);
-	if (channel.state() == RDSKcpChannelState::InvalidKcpChannelState)
+	std::unique_ptr<RDSKcpChannel> channel;
+	if (m_useAead)
+		channel = std::make_unique<RDSKcpChannel>(m_offer, packetSequence, m_keyMaterial);
+	else
+		channel = std::make_unique<RDSKcpChannel>(m_offer, packetSequence);
+	m_keyMaterial.clear();
+	if (!channel || channel->state() == RDSKcpChannelState::InvalidKcpChannelState)
 		return WSAEINVAL;
 	std::vector<std::uint8_t> hello;
-	if (channel.buildHello(nonce, helloSequence, &hello)
+	if (channel->buildHello(nonce, helloSequence, &hello)
 		!= RDSKcpChannelResult::SuccessKcpChannelResult)
 		return WSAEINVAL;
 
@@ -469,7 +508,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		if (offerExpired())
 			return WSAETIMEDOUT;
 		const auto now = std::chrono::steady_clock::now();
-		if (channel.state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
+		if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
 			&& now >= nextHello)
 		{
 			const int result = sendPacket(socketValue, hello);
@@ -490,34 +529,34 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 			return WSAGetLastError();
 		if (selection > 0 && FD_ISSET(socketValue, &readSet))
 		{
-			const int result = receivePackets(socketValue, &channel);
+			const int result = receivePackets(socketValue, channel.get());
 			if (result != ERROR_SUCCESS)
 				return result;
 		}
 
-		if (channel.state() != RDSKcpChannelState::ActiveKcpChannelState)
+		if (channel->state() != RDSKcpChannelState::ActiveKcpChannelState)
 			continue;
 		if (state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 			setState(RDSKcpUdpSessionState::ActiveKcpUdpSessionState, ERROR_SUCCESS);
 
-		RDSKcpChannelResult channelResult = pushWrites(&channel);
+		RDSKcpChannelResult channelResult = pushWrites(channel.get());
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
 			&& channelResult != RDSKcpChannelResult::QueueFullKcpChannelResult)
 			return WSAEPROTONOSUPPORT;
-		channelResult = channel.update(MonotonicMilliseconds());
+		channelResult = channel->update(MonotonicMilliseconds());
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult)
 			return channelResult == RDSKcpChannelResult::QueueFullKcpChannelResult
 				? WSAENOBUFS
 				: WSAEPROTONOSUPPORT;
 
 		std::vector<std::uint8_t> packet;
-		while (channel.takeOutputPacket(&packet))
+		while (channel->takeOutputPacket(&packet))
 		{
 			const int result = sendPacket(socketValue, packet);
 			if (result != ERROR_SUCCESS)
 				return result;
 		}
-		channelResult = pullReads(&channel);
+		channelResult = pullReads(channel.get());
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
 			&& channelResult != RDSKcpChannelResult::NoDataKcpChannelResult)
 			return WSAEPROTONOSUPPORT;
@@ -647,6 +686,13 @@ RDSKcpUdpSession::~RDSKcpUdpSession() = default;
 int RDSKcpUdpSession::start(const RDSDataOffer &offer)
 {
 	return m_data->start(offer);
+}
+
+int RDSKcpUdpSession::start(
+	const RDSDataOffer &offer,
+	RDSAeadKeyMaterial &&keyMaterial)
+{
+	return m_data->start(offer, std::move(keyMaterial));
 }
 
 void RDSKcpUdpSession::stop()

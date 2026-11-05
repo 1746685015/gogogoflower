@@ -13,11 +13,15 @@ target_compile_options(remote_common PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(remote_common PUBLIC Ole32 OleAut32)
 
 add_library(remote_relay STATIC
+	src/aead_codec.cpp
 	src/backup_archive.cpp
+	src/crypto_hash.cpp
 	src/data_offer.cpp
 	src/data_plane_auth.cpp
 	src/diagnostics.cpp
 	src/file_transfer.cpp
+	src/hkdf_sha256.cpp
+	src/key_exchange.cpp
 	src/kcp_adapter.cpp
 	src/kcp_channel.cpp
 	src/kcp_udp_session.cpp
