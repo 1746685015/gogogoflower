@@ -37,6 +37,9 @@ public:
 		const std::wstring &attendeeName,
 		CTRL_LEVEL controlLevel,
 		int *changedAttendees);
+	HRESULT selectNextSharedDisplay(std::wstring *description);
+	HRESULT refreshSharedDisplay(std::wstring *description);
+	HRESULT getSharedDesktopRect(RECT *bounds) const;
 	void close();
 	bool isOpen() const;
 
@@ -45,6 +48,7 @@ private:
 	RDSSharingProbe &operator=(const RDSSharingProbe &) = delete;
 
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
+	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
 };
 }

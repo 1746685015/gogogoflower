@@ -10,12 +10,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "command/command_task_runner.h"
+#include "command/terminal_task_runner.h"
 
 namespace
 {
@@ -70,6 +73,36 @@ bool TestCancellation()
 		&result))
 		&& result.status == remote::RDSCommandCompletionStatus::CancelledCommandCompletionStatus;
 }
+
+bool TestInteractiveTerminal()
+{
+	remote::RDSTerminalTaskRunner runner;
+	std::atomic<bool> cancelRequested(false);
+	std::vector<std::uint8_t> output;
+	remote::RDSCommandResult result;
+	HRESULT runResult = E_PENDING;
+	std::thread worker([&]() {
+		runResult = runner.run(
+			5,
+			&cancelRequested,
+			[&output](const std::vector<std::uint8_t> &chunk) {
+				output.insert(output.end(), chunk.begin(), chunk.end());
+				return true;
+			},
+			&result);
+	});
+	HRESULT inputResult = HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+	for (int attempt = 0; attempt < 20 && FAILED(inputResult); ++attempt)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(25));
+		inputResult = runner.writeInput(L"echo M6-terminal-output\r\nexit\r\n");
+	}
+	worker.join();
+	return SUCCEEDED(inputResult) && SUCCEEDED(runResult)
+		&& result.status == remote::RDSCommandCompletionStatus::CompletedCommandCompletionStatus
+		&& result.exitCode == 0
+		&& ContainsText(output, "M6-terminal-output");
+}
 }
 
 int main()
@@ -88,6 +121,11 @@ int main()
 	{
 		std::cerr << "Command cancellation test failed.\n";
 		return 3;
+	}
+	if (!TestInteractiveTerminal())
+	{
+		std::cerr << "Interactive terminal test failed.\n";
+		return 4;
 	}
 	std::cout << "Command task runner tests passed.\n";
 	return 0;

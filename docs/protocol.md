@@ -50,6 +50,10 @@
 | 29 | FILE_CANCEL | 双向 | UTF-8 原因 |
 | 30 | TASK_ERROR | 双向 | UTF-8 错误摘要 |
 | 31-32 | DIAGNOSTIC_* | Client 请求；Server 响应 | 与命令/文件类型分离的诊断载荷 |
+| 33-39 | TERMINAL_* | Client 开启/输入/关闭；Server 决策/输出/结果 | 1-3600 秒会话、UTF-8 输入、OEM 输出块、退出状态 |
+| 40 | FILE_LIST_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对目录；空表示根 |
+| 41 | FILE_LIST_RESULT | Server → Relay → Client | 最多 256 项的有界相对列表 |
+| 42 | FILE_PULL_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对文件路径 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
 
@@ -95,6 +99,13 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 - `FILE_ACCEPT` 的偏移用于 `.rds.part` 断点续传；隐藏 `.meta` 将部分文件绑定到 offer 摘要，不同 offer 会从零开始。错误/交叠偏移拒绝，完整文件经 SHA-256 校验后才原子提交。
 - 相同命令请求 ID 会拒绝；重复文件 offer 返回当前确认偏移。断线会取消活动任务，重新连接后必须重新授权。
 - Relay 只校验消息方向、session 和长度，不解析命令或文件内容。
+
+## M6 高级任务边界
+
+- 交互终端必须由 Server 逐次批准；默认 900 秒，最长 3600 秒，总输出限制为 16 MiB，关闭/超时会终止 Job Object 进程树。
+- 诊断请求用位掩码选择系统容量、显示器几何和应用会话计数；当前不采集屏幕像素、主机名、KEY、命令输出或文件内容。
+- 文件列表和拉取只允许 Client 发起。Server 为每个 session 选择独立授权根目录；绝对路径、`.`/`..`、控制字符和重解析点拒绝。
+- 拉取文件仍走新的 `FILE_OFFER` 请求，因此接收端必须选择保存位置并完成 SHA-256 校验。
 
 ## 心跳与超时
 

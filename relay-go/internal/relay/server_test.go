@@ -170,13 +170,30 @@ func TestTaskMessagesEnforceDirectionAndAllowBidirectionalFiles(t *testing.T) {
 		t.Fatalf("client command result response = %d, want TypeError", result.Type)
 	}
 
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeTerminalOpen,
+		RequestID: 11,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeTerminalOpen {
+		t.Fatalf("terminal open forward type = %d, want TypeTerminalOpen", result.Type)
+	}
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeTerminalOutput,
+		RequestID: 11,
+		SessionID: sessionID,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeError {
+		t.Fatalf("client terminal output response = %d, want TypeError", result.Type)
+	}
+
 	for _, endpoint := range []struct {
 		connection net.Conn
 		peer       net.Conn
 		requestID  uint64
 	}{
-		{clientConnection, serverConnection, 11},
-		{serverConnection, clientConnection, 12},
+		{clientConnection, serverConnection, 12},
+		{serverConnection, clientConnection, 13},
 	} {
 		writeTestMessage(t, endpoint.connection, protocol.Message{
 			Type:      protocol.TypeFileOffer,

@@ -8,20 +8,25 @@
 
 #include <windows.h>
 
+#include <string>
+
 #include "app/server_session_controller.h"
 #include "remote/relay_app_window.h"
 
 int WINAPI wWinMain(
 	HINSTANCE instance,
 	HINSTANCE,
-	PWSTR,
+	PWSTR commandLine,
 	int showCommand)
 {
 	remote::RDSServerSessionController controller;
+	const bool autoConnect = commandLine != nullptr
+		&& std::wstring(commandLine) == L"--startup";
 	return remote::RunRelayApplication(
 		instance,
 		showCommand,
 		remote::RDSRelayRole::ServerRelayRole,
-		&controller);
+		&controller,
+		autoConnect);
 }
 

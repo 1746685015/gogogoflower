@@ -30,6 +30,11 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 | Permission | 控制请求、唯一控制者、拒绝/释放/撤销和断开回收 | 隐蔽授权、跨 session 授权 |
 | Command Task | 逐次确认、Job Object、输出/退出码、超时/取消和审计 | 继承键鼠授权、隐蔽执行 |
 | File Task | 双向 offer、分块/偏移、ACK、resume、SHA-256 和原子提交 | 未经接收方选择目标、解析 RDP |
+| Terminal Task | 显式批准、持续 stdin/stdout、超时/中断、Job Object 清理 | 隐蔽 shell、继承其他权限 |
+| Diagnostics | 用户批准的有界系统/显示/会话摘要 | 自动上传 AI、自动执行建议、采集用户内容 |
+| Display / Recorder | 共享矩形切换、可见 AVI 录制和磁盘检查 | 隐蔽录制、音频、压缩编码 |
+| Remote Browser / Backup | 授权根目录、路径限制、流式归档、复用校验传输 | 驱动级盘符、整机默认采集 |
+| Persistent Config | Credential Manager、显式撤销、可见 HKCU 登录启动 | 硬编码 KEY、Windows 服务、规避安全软件 |
 
 ## Relay 并发模型
 
@@ -58,8 +63,9 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 - 文件按 48 KiB 块读取，接收端只接受精确或完全重复的偏移；`.rds.part` 在 SHA-256 一致后才提交。
 - 任务审计为 JSON Lines，只含 UTC、角色、匿名 session 前缀、request ID、事件和结果。
 
-## 下一阶段
+## M6 外部验收边界
 
-1. 在 M6 增加交互式终端、调试/AI 辅助等可选工作流。
-2. 继续保持所有高风险扩展的独立授权和可终止性。
-3. 在 M7 执行独立机器、弱网和长期资源测试。
+- 终端、备份归档、路径限制和 AVI 核心已自动测试；UI 完整人工演示仍需保存证据。
+- 双屏需要第二块物理显示器；固定启动需要重新登录；VS 调试需要另一台安装匹配 Remote Tools 的机器。
+- 文件浏览是 ADR-005 的用户态等价能力，需老师确认是否接受，不能标成真实盘符映射。
+- 后续 M7 执行独立机器、弱网、长稳和完整故障注入；这些未执行项不因 M6 代码提交而自动变成 Verified。

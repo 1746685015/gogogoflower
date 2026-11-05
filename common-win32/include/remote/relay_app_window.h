@@ -29,7 +29,8 @@ class RDSRelayAppWindow
 public:
 	RDSRelayAppWindow(
 		RDSRelayRole role,
-		IRDSRelayApplicationController *controller);
+		IRDSRelayApplicationController *controller,
+		bool autoConnect);
 	virtual ~RDSRelayAppWindow() override;
 
 	int init(HINSTANCE instance, int showCommand);
@@ -82,6 +83,15 @@ private:
 	void toggleControlPermission();
 	void submitCommand();
 	void offerFile();
+	void toggleRecording();
+	void offerBackup();
+	void savePersistentConnection();
+	void forgetPersistentConnection();
+	void setStartupEnabled(bool enabled);
+	void performApplicationAction(RDSApplicationAction action);
+	void performApplicationAction(
+		RDSApplicationAction action,
+		const std::wstring &argument);
 	void appendLog(const std::wstring &message);
 	void setConnectionControlsEnabled(bool enabled);
 	void setStatus(const std::wstring &status);
@@ -107,13 +117,16 @@ private:
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
+	bool m_recordingActive;
+	bool m_autoConnect;
 };
 
 int RunRelayApplication(
 	HINSTANCE instance,
 	int showCommand,
 	RDSRelayRole role,
-	IRDSRelayApplicationController *controller);
+	IRDSRelayApplicationController *controller,
+	bool autoConnect = false);
 }
 
 #endif // REMOTE_RELAY_APP_WINDOW_H_

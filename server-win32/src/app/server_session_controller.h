@@ -22,7 +22,9 @@
 #include <vector>
 
 #include "command/command_task_runner.h"
+#include "command/terminal_task_runner.h"
 #include "rdp/rdp_sharing_probe.h"
+#include "recording/screen_recorder.h"
 #include "remote/file_task_controller.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
@@ -74,6 +76,11 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) override;
+	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
+	virtual HRESULT performApplicationAction(
+		RDSApplicationAction action,
+		const std::wstring &argument,
+		std::wstring *status) override;
 
 private:
 	RDSServerSessionController(const RDSServerSessionController &) = delete;
@@ -83,12 +90,17 @@ private:
 		std::wstring name;
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
 		std::unique_ptr<RDSFileTaskController> fileTasks;
+		std::wstring authorizedFileRoot;
 		bool controlPending;
 	};
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
 		std::uint64_t requestId,
 		RDSCommandOffer offer);
+	void runTerminalTask(
+		RDSRelaySessionId sessionId,
+		std::uint64_t requestId,
+		std::uint32_t timeoutSeconds);
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
@@ -98,6 +110,7 @@ private:
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;
 	RDSCommandTaskRunner m_commandRunner;
+	RDSScreenRecorder m_screenRecorder;
 	std::thread m_commandWorker;
 	std::atomic<bool> m_commandCancelRequested;
 	std::atomic<bool> m_commandCanReply;
@@ -105,6 +118,14 @@ private:
 	RDSRelaySessionId m_commandSessionId;
 	std::uint64_t m_commandRequestId;
 	bool m_commandActive;
+	RDSTerminalTaskRunner m_terminalRunner;
+	std::thread m_terminalWorker;
+	std::atomic<bool> m_terminalCancelRequested;
+	std::atomic<bool> m_terminalCanReply;
+	std::mutex m_terminalMutex;
+	RDSRelaySessionId m_terminalSessionId;
+	std::uint64_t m_terminalRequestId;
+	bool m_terminalActive;
 	std::map<RDSRelaySessionId, std::set<std::uint64_t>> m_seenTaskIds;
 };
 }

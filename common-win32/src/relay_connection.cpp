@@ -439,12 +439,22 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 {
 	const bool clientOnly = messageType == RDSRelayMessageType::CommandOfferRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandCancelRelayMessageType
-		|| messageType == RDSRelayMessageType::DiagnosticRequestRelayMessageType;
+		|| messageType == RDSRelayMessageType::DiagnosticRequestRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalOpenRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalInputRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalCloseRelayMessageType
+		|| messageType == RDSRelayMessageType::FileListRequestRelayMessageType
+		|| messageType == RDSRelayMessageType::FilePullRequestRelayMessageType;
 	const bool serverOnly = messageType == RDSRelayMessageType::CommandAcceptRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandRejectRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandOutputRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandResultRelayMessageType
-		|| messageType == RDSRelayMessageType::DiagnosticResultRelayMessageType;
+		|| messageType == RDSRelayMessageType::DiagnosticResultRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalAcceptRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalRejectRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalOutputRelayMessageType
+		|| messageType == RDSRelayMessageType::TerminalResultRelayMessageType
+		|| messageType == RDSRelayMessageType::FileListResultRelayMessageType;
 	const bool bidirectional = messageType == RDSRelayMessageType::FileOfferRelayMessageType
 		|| messageType == RDSRelayMessageType::FileAcceptRelayMessageType
 		|| messageType == RDSRelayMessageType::FileChunkRelayMessageType
@@ -738,6 +748,16 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::TaskErrorRelayMessageType:
 	case RDSRelayMessageType::DiagnosticRequestRelayMessageType:
 	case RDSRelayMessageType::DiagnosticResultRelayMessageType:
+	case RDSRelayMessageType::TerminalOpenRelayMessageType:
+	case RDSRelayMessageType::TerminalAcceptRelayMessageType:
+	case RDSRelayMessageType::TerminalRejectRelayMessageType:
+	case RDSRelayMessageType::TerminalInputRelayMessageType:
+	case RDSRelayMessageType::TerminalOutputRelayMessageType:
+	case RDSRelayMessageType::TerminalCloseRelayMessageType:
+	case RDSRelayMessageType::TerminalResultRelayMessageType:
+	case RDSRelayMessageType::FileListRequestRelayMessageType:
+	case RDSRelayMessageType::FileListResultRelayMessageType:
+	case RDSRelayMessageType::FilePullRequestRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)

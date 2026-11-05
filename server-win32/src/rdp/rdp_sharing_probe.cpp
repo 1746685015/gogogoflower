@@ -14,12 +14,69 @@
 
 #include <oaidl.h>
 
+#include <algorithm>
+#include <sstream>
+#include <vector>
+
 #include "remote/scoped_bstr.h"
 
 namespace remote
 {
+namespace
+{
+struct RDSDisplayInformation
+{
+	std::wstring device;
+	RECT bounds;
+	bool primary;
+};
+
+BOOL CALLBACK AddDisplay(
+	HMONITOR monitor,
+	HDC,
+	LPRECT,
+	LPARAM parameter)
+{
+	std::vector<RDSDisplayInformation> *displays =
+		reinterpret_cast<std::vector<RDSDisplayInformation> *>(parameter);
+	MONITORINFOEXW information = {};
+	information.cbSize = sizeof(information);
+	if (displays == nullptr || !GetMonitorInfoW(monitor, &information))
+		return TRUE;
+	RDSDisplayInformation display;
+	display.device = information.szDevice;
+	display.bounds = information.rcMonitor;
+	display.primary = (information.dwFlags & MONITORINFOF_PRIMARY) != 0;
+	displays->push_back(display);
+	return TRUE;
+}
+
+std::vector<RDSDisplayInformation> EnumerateDisplays()
+{
+	std::vector<RDSDisplayInformation> displays;
+	EnumDisplayMonitors(
+		nullptr,
+		nullptr,
+		&AddDisplay,
+		reinterpret_cast<LPARAM>(&displays));
+	return displays;
+}
+
+std::wstring DisplayDescription(const RDSDisplayInformation &display)
+{
+	std::wostringstream description;
+	description << display.device << L" "
+		<< display.bounds.right - display.bounds.left << L"x"
+		<< display.bounds.bottom - display.bounds.top;
+	if (display.primary)
+		description << L" (primary)";
+	return description.str();
+}
+}
+
 RDSSharingProbe::RDSSharingProbe()
 	: m_session()
+	, m_sharedDisplayDevice()
 	, m_isOpen(false)
 {
 }
@@ -196,11 +253,94 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 	return S_OK;
 }
 
+HRESULT RDSSharingProbe::selectNextSharedDisplay(std::wstring *description)
+{
+	if (description == nullptr)
+		return E_POINTER;
+	if (!m_isOpen || !m_session)
+		return CO_E_NOTINITIALIZED;
+	const std::vector<RDSDisplayInformation> displays = EnumerateDisplays();
+	if (displays.empty())
+		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+
+	auto current = std::find_if(
+		displays.begin(),
+		displays.end(),
+		[this](const RDSDisplayInformation &display) {
+			return display.device == m_sharedDisplayDevice;
+		});
+	if (m_sharedDisplayDevice.empty())
+		m_sharedDisplayDevice = displays.front().device;
+	else if (current == displays.end() || ++current == displays.end())
+		m_sharedDisplayDevice.clear();
+	else
+		m_sharedDisplayDevice = current->device;
+	return refreshSharedDisplay(description);
+}
+
+HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
+{
+	if (description == nullptr)
+		return E_POINTER;
+	if (!m_isOpen || !m_session)
+		return CO_E_NOTINITIALIZED;
+	const std::vector<RDSDisplayInformation> displays = EnumerateDisplays();
+	if (displays.empty())
+		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+
+	RECT bounds = {};
+	if (m_sharedDisplayDevice.empty())
+	{
+		bounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+		bounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+		bounds.right = bounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+		bounds.bottom = bounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+		*description = L"All displays "
+			+ std::to_wstring(bounds.right - bounds.left) + L"x"
+			+ std::to_wstring(bounds.bottom - bounds.top);
+	}
+	else
+	{
+		const auto selected = std::find_if(
+			displays.begin(),
+			displays.end(),
+			[this](const RDSDisplayInformation &display) {
+				return display.device == m_sharedDisplayDevice;
+			});
+		if (selected == displays.end())
+		{
+			m_sharedDisplayDevice.clear();
+			return refreshSharedDisplay(description);
+		}
+		bounds = selected->bounds;
+		*description = DisplayDescription(*selected);
+	}
+	return m_session->SetDesktopSharedRect(
+		bounds.left,
+		bounds.top,
+		bounds.right,
+		bounds.bottom);
+}
+
+HRESULT RDSSharingProbe::getSharedDesktopRect(RECT *bounds) const
+{
+	if (bounds == nullptr)
+		return E_POINTER;
+	if (!m_isOpen || !m_session)
+		return CO_E_NOTINITIALIZED;
+	return m_session->GetDesktopSharedRect(
+		&bounds->left,
+		&bounds->top,
+		&bounds->right,
+		&bounds->bottom);
+}
+
 void RDSSharingProbe::close()
 {
 	if (m_isOpen && m_session)
 		m_session->Close();
 	m_isOpen = false;
+	m_sharedDisplayDevice.clear();
 	m_session.Reset();
 }
 

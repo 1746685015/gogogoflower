@@ -9,20 +9,26 @@
 #include "app/server_session_controller.h"
 
 #include <windows.h>
+#include <shlobj.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cwchar>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "remote/backup_archive.h"
+#include "remote/diagnostics.h"
+#include "remote/remote_file_browser.h"
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
 
@@ -116,6 +122,57 @@ bool AutoApproveTasks()
 		static_cast<DWORD>(value.size()));
 	return length == 1 && value[0] == L'1';
 }
+
+HRESULT SendTaskFailure(
+	remote::RDSRelayConnection *connection,
+	std::uint64_t requestId,
+	const remote::RDSRelaySessionId &sessionId,
+	const std::wstring &reason,
+	std::wstring *status)
+{
+	if (connection == nullptr || status == nullptr)
+		return E_INVALIDARG;
+	std::vector<std::uint8_t> payload;
+	if (remote::EncodeTaskText(reason, &payload)
+		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	const int sendResult = connection->sendTaskMessage(
+		remote::RDSRelayMessageType::TaskErrorRelayMessageType,
+		requestId,
+		sessionId,
+		payload);
+	*status = reason;
+	return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+}
+
+bool ChooseAuthorizedRoot(HWND owner, std::wstring *root)
+{
+	BROWSEINFOW dialog = {};
+	dialog.hwndOwner = owner;
+	dialog.lpszTitle = L"Choose the only folder this Viewer may browse for this session";
+	dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+	PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&dialog);
+	if (item == nullptr)
+		return false;
+	std::array<wchar_t, MAX_PATH> path = {};
+	const bool selected = SHGetPathFromIDListW(item, path.data()) != FALSE
+		&& remote::CanonicalRemoteRoot(path.data(), root);
+	CoTaskMemFree(item);
+	return selected;
+}
+
+bool AutomaticAuthorizedRoot(std::wstring *root)
+{
+	if (root == nullptr || !AutoApproveTasks())
+		return false;
+	std::vector<wchar_t> path(32768, L'\0');
+	const DWORD length = GetEnvironmentVariableW(
+		L"RDS_TASK_BROWSE_ROOT",
+		path.data(),
+		static_cast<DWORD>(path.size()));
+	return length > 0 && length < path.size()
+		&& remote::CanonicalRemoteRoot(path.data(), root);
+}
 }
 
 namespace remote
@@ -129,6 +186,7 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_controlLeaseDuration(ControlLeaseDuration())
 	, m_controlLeaseExpires()
 	, m_commandRunner()
+	, m_screenRecorder()
 	, m_commandWorker()
 	, m_commandCancelRequested(false)
 	, m_commandCanReply(false)
@@ -136,6 +194,14 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_commandSessionId()
 	, m_commandRequestId(0)
 	, m_commandActive(false)
+	, m_terminalRunner()
+	, m_terminalWorker()
+	, m_terminalCancelRequested(false)
+	, m_terminalCanReply(false)
+	, m_terminalMutex()
+	, m_terminalSessionId()
+	, m_terminalRequestId(0)
+	, m_terminalActive(false)
 	, m_seenTaskIds()
 {
 }
@@ -189,6 +255,7 @@ HRESULT RDSServerSessionController::onPaired(
 	RDSServerParticipant participant;
 	participant.name = participantName;
 	participant.controlPending = false;
+	participant.authorizedFileRoot.clear();
 	participant.fileTasks = std::make_unique<RDSFileTaskController>(L"server", true);
 	if (!participant.fileTasks)
 		result = E_OUTOFMEMORY;
@@ -253,6 +320,14 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		{
 			m_commandCancelRequested.store(true);
 			m_commandCanReply.store(false);
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_terminalMutex);
+		if (m_terminalActive && m_terminalSessionId == sessionId)
+		{
+			m_terminalCancelRequested.store(true);
+			m_terminalCanReply.store(false);
 		}
 	}
 	m_seenTaskIds.erase(sessionId);
@@ -364,6 +439,389 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		AppendTaskAuditRecord(L"server", L"command-cancel", sessionId, requestId, L"requested");
 		return S_OK;
 	}
+	if (messageType == RDSRelayMessageType::FileListRequestRelayMessageType)
+	{
+		std::wstring relativePath;
+		if (DecodeTaskText(payload, &relativePath)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult
+			|| !IsSafeRemoteRelativePath(relativePath, true))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote directory path is invalid.",
+				status);
+		}
+		auto participant = m_participants.find(sessionId);
+		if (participant == m_participants.end())
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		if (participant->second.authorizedFileRoot.empty()
+			&& !AutomaticAuthorizedRoot(&participant->second.authorizedFileRoot)
+			&& !ChooseAuthorizedRoot(
+				GetParent(m_sessionHost),
+				&participant->second.authorizedFileRoot))
+		{
+			std::vector<std::uint8_t> reason;
+			EncodeTaskText(L"the Server user did not authorize a browse root", &reason);
+			connection->sendTaskMessage(
+				RDSRelayMessageType::TaskErrorRelayMessageType,
+				requestId,
+				sessionId,
+				reason);
+			*status = L"Remote file browsing denied; no folder was authorized.";
+			return S_OK;
+		}
+		std::wstring directory;
+		if (!ResolveRemotePath(
+			participant->second.authorizedFileRoot,
+			relativePath,
+			true,
+			&directory))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote directory escapes the authorized root.",
+				status);
+		}
+		const DWORD attributes = GetFileAttributesW(directory.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES
+			|| (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+			|| (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote directory is unavailable or not authorized.",
+				status);
+		}
+		std::wstring listing;
+		HRESULT result = BuildRemoteDirectoryListing(directory, relativePath, &listing);
+		std::vector<std::uint8_t> response;
+		if (SUCCEEDED(result) && EncodeTaskText(listing, &response)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+		if (FAILED(result))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote directory listing could not be created.",
+				status);
+		}
+		const int sendResult = connection->sendTaskMessage(
+			RDSRelayMessageType::FileListResultRelayMessageType,
+			requestId,
+			sessionId,
+			response);
+		*status = L"Returned a bounded listing from the explicitly authorized folder.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"file-list-returned",
+			sessionId,
+			requestId,
+			L"approved-root");
+		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+	}
+	if (messageType == RDSRelayMessageType::FilePullRequestRelayMessageType)
+	{
+		std::wstring relativePath;
+		if (DecodeTaskText(payload, &relativePath)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult
+			|| !IsSafeRemoteRelativePath(relativePath, false))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote file path is invalid.",
+				status);
+		}
+		auto participant = m_participants.find(sessionId);
+		if (participant == m_participants.end()
+			|| participant->second.authorizedFileRoot.empty()
+			|| !participant->second.fileTasks)
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"No remote browse root is authorized for this session.",
+				status);
+		}
+		std::wstring filePath;
+		if (!ResolveRemotePath(
+			participant->second.authorizedFileRoot,
+			relativePath,
+			false,
+			&filePath))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote file escapes the authorized root.",
+				status);
+		}
+		WIN32_FILE_ATTRIBUTE_DATA information = {};
+		if (!GetFileAttributesExW(
+			filePath.c_str(),
+			GetFileExInfoStandard,
+			&information)
+			|| (information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY
+				| FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote file is unavailable or not authorized.",
+				status);
+		}
+		const std::uint64_t size =
+			(static_cast<std::uint64_t>(information.nFileSizeHigh) << 32U)
+			| information.nFileSizeLow;
+		const std::wstring prompt = L"Send this file from the authorized browse root?\n\n"
+			+ relativePath + L"\n" + std::to_wstring(size) + L" bytes";
+		if (!AutoApproveTasks() && MessageBoxW(
+			GetParent(m_sessionHost),
+			prompt.c_str(),
+			L"Approve remote file download",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+		{
+			std::vector<std::uint8_t> reason;
+			EncodeTaskText(L"the Server user denied this file download", &reason);
+			connection->sendTaskMessage(
+				RDSRelayMessageType::TaskErrorRelayMessageType,
+				requestId,
+				sessionId,
+				reason);
+			*status = L"Remote file download denied by the Server user.";
+			return S_OK;
+		}
+		const HRESULT result = participant->second.fileTasks->offerFile(filePath, status);
+		if (SUCCEEDED(result))
+		{
+			AppendTaskAuditRecord(
+				L"server",
+				L"file-pull-approved",
+				sessionId,
+				requestId,
+				L"offered");
+		}
+		if (FAILED(result))
+		{
+			return SendTaskFailure(
+				connection,
+				requestId,
+				sessionId,
+				L"Remote file could not be offered; another transfer may be active.",
+				status);
+		}
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::TerminalInputRelayMessageType)
+	{
+		std::wstring input;
+		if (DecodeTaskText(payload, &input)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult || input.empty())
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		std::lock_guard<std::mutex> lock(m_terminalMutex);
+		if (!m_terminalActive || m_terminalRequestId != requestId
+			|| m_terminalSessionId != sessionId)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		const HRESULT result = m_terminalRunner.writeInput(input + L"\r\n");
+		if (FAILED(result))
+			return result;
+		*status = L"Interactive terminal input forwarded to the approved shell.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"terminal-input",
+			sessionId,
+			requestId,
+			L"forwarded");
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::TerminalCloseRelayMessageType)
+	{
+		std::lock_guard<std::mutex> lock(m_terminalMutex);
+		if (!m_terminalActive || m_terminalRequestId != requestId
+			|| m_terminalSessionId != sessionId)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		m_terminalCancelRequested.store(true);
+		*status = L"Interactive terminal close requested; process tree is stopping.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"terminal-close",
+			sessionId,
+			requestId,
+			L"requested");
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::TerminalOpenRelayMessageType)
+	{
+		std::uint32_t timeoutSeconds = 0;
+		if (DecodeTerminalOpen(payload, &timeoutSeconds)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		if (!m_seenTaskIds[sessionId].insert(requestId).second)
+			return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+		bool busy = false;
+		{
+			std::lock_guard<std::mutex> commandLock(m_commandMutex);
+			busy = m_commandActive;
+		}
+		{
+			std::lock_guard<std::mutex> terminalLock(m_terminalMutex);
+			busy = busy || m_terminalActive;
+		}
+		if (busy)
+		{
+			std::vector<std::uint8_t> reason;
+			EncodeTaskText(L"another command or terminal task is active", &reason);
+			const int sendResult = connection->sendTaskMessage(
+				RDSRelayMessageType::TerminalRejectRelayMessageType,
+				requestId,
+				sessionId,
+				reason);
+			*status = L"Interactive terminal rejected because another task is active.";
+			return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+		}
+		const std::wstring prompt = L"A connected Viewer requests an interactive "
+			L"command shell for up to " + std::to_wstring(timeoutSeconds)
+			+ L" seconds. Every input remains visible in the task status and can be "
+				L"interrupted; content is not written to the audit log. Approve?";
+		const bool approved = AutoApproveTasks()
+			|| MessageBoxW(
+				GetParent(m_sessionHost),
+				prompt.c_str(),
+				L"Approve interactive terminal",
+				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		if (!approved)
+		{
+			std::vector<std::uint8_t> reason;
+			EncodeTaskText(L"the Server user denied the interactive terminal", &reason);
+			const int sendResult = connection->sendTaskMessage(
+				RDSRelayMessageType::TerminalRejectRelayMessageType,
+				requestId,
+				sessionId,
+				reason);
+			*status = L"Interactive terminal denied by the local Server user.";
+			AppendTaskAuditRecord(
+				L"server",
+				L"terminal-denied",
+				sessionId,
+				requestId,
+				L"denied");
+			return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+		}
+		if (m_terminalWorker.joinable())
+			m_terminalWorker.join();
+		const int sendResult = connection->sendTaskMessage(
+			RDSRelayMessageType::TerminalAcceptRelayMessageType,
+			requestId,
+			sessionId,
+			{});
+		if (sendResult != ERROR_SUCCESS)
+			return HRESULT_FROM_WIN32(sendResult);
+		{
+			std::lock_guard<std::mutex> lock(m_terminalMutex);
+			m_terminalActive = true;
+			m_terminalSessionId = sessionId;
+			m_terminalRequestId = requestId;
+			m_terminalCancelRequested.store(false);
+			m_terminalCanReply.store(true);
+		}
+		try
+		{
+			m_terminalWorker = std::thread(
+				&RDSServerSessionController::runTerminalTask,
+				this,
+				sessionId,
+				requestId,
+				timeoutSeconds);
+		}
+		catch (const std::system_error &)
+		{
+			std::lock_guard<std::mutex> lock(m_terminalMutex);
+			m_terminalActive = false;
+			m_terminalCanReply.store(false);
+			return E_OUTOFMEMORY;
+		}
+		*status = L"Interactive terminal approved and visibly active.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"terminal-approved",
+			sessionId,
+			requestId,
+			L"active");
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::DiagnosticRequestRelayMessageType)
+	{
+		std::uint32_t categories = 0;
+		if (DecodeDiagnosticRequest(payload, &categories)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		if (!m_seenTaskIds[sessionId].insert(requestId).second)
+			return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+		const bool approved = AutoApproveTasks()
+			|| MessageBoxW(
+				GetParent(m_sessionHost),
+				L"A Viewer requests a bounded diagnostic summary containing system "
+				L"capacity, display geometry, and application session counts. No "
+				L"screenshots, command output, file contents, host name, or pairing "
+				L"key will be collected. Approve this one request?",
+				L"Approve diagnostic summary",
+				MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES;
+		if (!approved)
+		{
+			std::vector<std::uint8_t> reason;
+			EncodeTaskText(L"the Server user denied diagnostic collection", &reason);
+			const int sendResult = connection->sendTaskMessage(
+				RDSRelayMessageType::TaskErrorRelayMessageType,
+				requestId,
+				sessionId,
+				reason);
+			*status = L"Diagnostic request denied by the local Server user.";
+			AppendTaskAuditRecord(
+				L"server",
+				L"diagnostic-denied",
+				sessionId,
+				requestId,
+				L"denied");
+			return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+		}
+		std::wstring report;
+		HRESULT result = CollectSelectedDiagnostics(
+			categories,
+			m_participants.size(),
+			m_controllerSessionId != RDSRelaySessionId(),
+			&report);
+		std::vector<std::uint8_t> response;
+		if (SUCCEEDED(result) && EncodeTaskText(report, &response)
+			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
+			result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+		if (FAILED(result))
+			return result;
+		const int sendResult = connection->sendTaskMessage(
+			RDSRelayMessageType::DiagnosticResultRelayMessageType,
+			requestId,
+			sessionId,
+			response);
+		*status = L"Approved diagnostic summary returned for human review.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"diagnostic-approved",
+			sessionId,
+			requestId,
+			L"returned");
+		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+	}
 	if (messageType != RDSRelayMessageType::CommandOfferRelayMessageType)
 	{
 		const auto participant = m_participants.find(sessionId);
@@ -393,7 +851,12 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	}
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
-		if (m_commandActive)
+		bool terminalActive = false;
+		{
+			std::lock_guard<std::mutex> terminalLock(m_terminalMutex);
+			terminalActive = m_terminalActive;
+		}
+		if (m_commandActive || terminalActive)
 		{
 			std::vector<std::uint8_t> reason;
 			EncodeTaskText(L"another command task is active", &reason);
@@ -538,8 +1001,65 @@ void RDSServerSessionController::runCommandTask(
 	m_commandRequestId = 0;
 }
 
+void RDSServerSessionController::runTerminalTask(
+	RDSRelaySessionId sessionId,
+	std::uint64_t requestId,
+	std::uint32_t timeoutSeconds)
+{
+	RDSCommandResult terminalResult;
+	const HRESULT runResult = m_terminalRunner.run(
+		timeoutSeconds,
+		&m_terminalCancelRequested,
+		[this, &sessionId, requestId](const std::vector<std::uint8_t> &output) {
+			return m_terminalCanReply.load()
+				&& m_connection != nullptr
+				&& m_connection->sendTaskMessage(
+					RDSRelayMessageType::TerminalOutputRelayMessageType,
+					requestId,
+					sessionId,
+					output) == ERROR_SUCCESS;
+		},
+		&terminalResult);
+	if (!m_terminalCanReply.load())
+	{
+		std::lock_guard<std::mutex> lock(m_terminalMutex);
+		m_terminalActive = false;
+		m_terminalSessionId = RDSRelaySessionId();
+		m_terminalRequestId = 0;
+		return;
+	}
+	if (FAILED(runResult))
+		terminalResult.status = RDSCommandCompletionStatus::FailedCommandCompletionStatus;
+	std::vector<std::uint8_t> resultPayload;
+	if (EncodeCommandResult(terminalResult, &resultPayload)
+		== RDSTaskDecodeResult::SuccessTaskDecodeResult)
+	{
+		m_connection->sendTaskMessage(
+			RDSRelayMessageType::TerminalResultRelayMessageType,
+			requestId,
+			sessionId,
+			resultPayload);
+	}
+	AppendTaskAuditRecord(
+		L"server",
+		L"terminal-finished",
+		sessionId,
+		requestId,
+		std::to_wstring(static_cast<unsigned int>(terminalResult.status)));
+	m_terminalCanReply.store(false);
+	std::lock_guard<std::mutex> lock(m_terminalMutex);
+	m_terminalActive = false;
+	m_terminalSessionId = RDSRelaySessionId();
+	m_terminalRequestId = 0;
+}
+
 void RDSServerSessionController::stop()
 {
+	m_screenRecorder.stop();
+	m_terminalCancelRequested.store(true);
+	m_terminalCanReply.store(false);
+	if (m_terminalWorker.joinable())
+		m_terminalWorker.join();
 	m_commandCancelRequested.store(true);
 	m_commandCanReply.store(false);
 	if (m_commandWorker.joinable())
@@ -558,6 +1078,9 @@ void RDSServerSessionController::stop()
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_connection = nullptr;
+	m_terminalActive = false;
+	m_terminalSessionId = RDSRelaySessionId();
+	m_terminalRequestId = 0;
 	m_seenTaskIds.clear();
 }
 
@@ -708,5 +1231,127 @@ HRESULT RDSServerSessionController::offerFile(
 	if (participant == m_participants.end() || !participant->second.fileTasks)
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 	return participant->second.fileTasks->offerFile(path, status);
+}
+
+bool RDSServerSessionController::supportsApplicationAction(
+	RDSApplicationAction action) const
+{
+	return action == RDSApplicationAction::CycleSharedDisplayApplicationAction
+		|| action == RDSApplicationAction::RefreshSharedDisplayApplicationAction
+		|| action == RDSApplicationAction::ToggleRecordingApplicationAction
+		|| action == RDSApplicationAction::OfferBackupApplicationAction;
+}
+
+HRESULT RDSServerSessionController::performApplicationAction(
+	RDSApplicationAction action,
+	const std::wstring &argument,
+	std::wstring *status)
+{
+	UNREFERENCED_PARAMETER(argument);
+	if (status == nullptr)
+		return E_POINTER;
+	if (action == RDSApplicationAction::OfferBackupApplicationAction)
+	{
+		if (m_participants.empty())
+			return HRESULT_FROM_WIN32(ERROR_NOT_CONNECTED);
+		const std::size_t separator = argument.find(L'\n');
+		if (separator == std::wstring::npos || separator == 0
+			|| separator + 1U >= argument.size())
+			return E_INVALIDARG;
+		const std::wstring sourceDirectory = argument.substr(0, separator);
+		const std::wstring archivePath = argument.substr(separator + 1U);
+		RDSBackupSummary summary;
+		HRESULT result = InspectBackupScope(sourceDirectory, &summary);
+		if (FAILED(result))
+			return result;
+		const std::wstring prompt = L"Create and upload a backup of the selected "
+			L"folder only?\n\nFiles: " + std::to_wstring(summary.fileCount)
+			+ L"\nContent bytes: " + std::to_wstring(summary.contentBytes);
+		if (!AutoApproveTasks() && MessageBoxW(
+			GetParent(m_sessionHost),
+			prompt.c_str(),
+			L"Approve backup upload",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		std::atomic<bool> cancelRequested(false);
+		result = CreateBackupArchive(
+			sourceDirectory,
+			archivePath,
+			&cancelRequested,
+			&summary);
+		if (FAILED(result))
+			return result;
+		auto participant = m_controllerSessionId == RDSRelaySessionId()
+			? m_participants.begin()
+			: m_participants.find(m_controllerSessionId);
+		if (participant == m_participants.end() || !participant->second.fileTasks)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		result = participant->second.fileTasks->offerFile(archivePath, status);
+		if (SUCCEEDED(result))
+		{
+			*status = L"Backup archive created from " + std::to_wstring(summary.fileCount)
+				+ L" files and offered through the verified file channel. " + *status;
+			AppendTaskAuditRecord(
+				L"server",
+				L"backup-offered",
+				participant->first,
+				0,
+				L"pending");
+		}
+		return result;
+	}
+	if (action == RDSApplicationAction::ToggleRecordingApplicationAction)
+	{
+		if (m_screenRecorder.isRecording())
+		{
+			const HRESULT result = m_screenRecorder.stop();
+			if (FAILED(result))
+				return result;
+			*status = L"Visible session recording stopped and the AVI file was finalized.";
+			AppendTaskAuditRecord(
+				L"server",
+				L"recording-stopped",
+				m_controllerSessionId,
+				0,
+				L"completed");
+			return S_OK;
+		}
+		if (argument.empty())
+			return E_INVALIDARG;
+		if (!AutoApproveTasks()
+			&& MessageBoxW(
+				GetParent(m_sessionHost),
+				L"Record the currently shared desktop region to the selected AVI file? "
+				L"Recording remains visible in the application status and can be stopped "
+				L"from the Tools menu.",
+				L"Start visible session recording",
+				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		RECT bounds = {};
+		HRESULT result = m_sharing.getSharedDesktopRect(&bounds);
+		if (FAILED(result))
+			return result;
+		result = m_screenRecorder.start(argument, bounds);
+		if (FAILED(result))
+			return result;
+		*status = L"RECORDING ACTIVE: the shared desktop region is being saved visibly.";
+		AppendTaskAuditRecord(
+			L"server",
+			L"recording-started",
+			m_controllerSessionId,
+			0,
+			L"active");
+		return S_OK;
+	}
+	std::wstring display;
+	HRESULT result = E_NOTIMPL;
+	if (action == RDSApplicationAction::CycleSharedDisplayApplicationAction)
+		result = m_sharing.selectNextSharedDisplay(&display);
+	else if (action == RDSApplicationAction::RefreshSharedDisplayApplicationAction)
+		result = m_sharing.refreshSharedDisplay(&display);
+	if (FAILED(result))
+		return result;
+	*status = L"Shared desktop region: " + display + L".";
+	return S_OK;
 }
 }

@@ -56,6 +56,16 @@ const (
 	TypeTaskError
 	TypeDiagnosticRequest
 	TypeDiagnosticResult
+	TypeTerminalOpen
+	TypeTerminalAccept
+	TypeTerminalReject
+	TypeTerminalInput
+	TypeTerminalOutput
+	TypeTerminalClose
+	TypeTerminalResult
+	TypeFileListRequest
+	TypeFileListResult
+	TypeFilePullRequest
 )
 
 type Message struct {
@@ -66,7 +76,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeDiagnosticResult
+	return messageType >= TypeRegister && messageType <= TypeFilePullRequest
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

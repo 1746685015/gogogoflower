@@ -380,4 +380,58 @@ RDSTaskDecodeResult DecodeTaskText(
 		? RDSTaskDecodeResult::SuccessTaskDecodeResult
 		: RDSTaskDecodeResult::InvalidEncodingTaskDecodeResult;
 }
+
+RDSTaskDecodeResult EncodeDiagnosticRequest(
+	std::uint32_t categories,
+	std::vector<std::uint8_t> *payload)
+{
+	if (payload == nullptr || categories == 0
+		|| (categories & ~TASK_DIAGNOSTIC_ALL) != 0)
+		return RDSTaskDecodeResult::InvalidArgumentTaskDecodeResult;
+	payload->resize(sizeof(categories));
+	WriteUint32(categories, payload->data());
+	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
+}
+
+RDSTaskDecodeResult DecodeDiagnosticRequest(
+	const std::vector<std::uint8_t> &payload,
+	std::uint32_t *categories)
+{
+	if (categories == nullptr)
+		return RDSTaskDecodeResult::InvalidArgumentTaskDecodeResult;
+	if (payload.size() != sizeof(*categories))
+		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+	const std::uint32_t decoded = ReadUint32(payload.data());
+	if (decoded == 0 || (decoded & ~TASK_DIAGNOSTIC_ALL) != 0)
+		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+	*categories = decoded;
+	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
+}
+
+RDSTaskDecodeResult EncodeTerminalOpen(
+	std::uint32_t timeoutSeconds,
+	std::vector<std::uint8_t> *payload)
+{
+	if (payload == nullptr || timeoutSeconds == 0
+		|| timeoutSeconds > TASK_MAXIMUM_TERMINAL_TIMEOUT_SECONDS)
+		return RDSTaskDecodeResult::InvalidArgumentTaskDecodeResult;
+	payload->resize(sizeof(timeoutSeconds));
+	WriteUint32(timeoutSeconds, payload->data());
+	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
+}
+
+RDSTaskDecodeResult DecodeTerminalOpen(
+	const std::vector<std::uint8_t> &payload,
+	std::uint32_t *timeoutSeconds)
+{
+	if (timeoutSeconds == nullptr)
+		return RDSTaskDecodeResult::InvalidArgumentTaskDecodeResult;
+	if (payload.size() != sizeof(*timeoutSeconds))
+		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+	const std::uint32_t decoded = ReadUint32(payload.data());
+	if (decoded == 0 || decoded > TASK_MAXIMUM_TERMINAL_TIMEOUT_SECONDS)
+		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+	*timeoutSeconds = decoded;
+	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
+}
 }

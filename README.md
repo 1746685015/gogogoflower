@@ -1,6 +1,6 @@
 # Remote Desktop Course Project
 
-这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。当前已完成 M0-M5：同机 Relay 端到端 RDP、多 Viewer 独立隧道、单控制者仲裁、授权命令任务和可续传文件任务均已自动验收。
+这是一个按课程实施方案推进的 Win32/C++ + Go 远程协助系统。M0-M5 的同机核心闭环已自动验收；M6 高级能力已完成代码与本机核心测试，涉及双机、双显示器、登录启动和老师验收边界的项目仍如实保留外部验收状态。
 
 ## 当前状态
 
@@ -24,8 +24,15 @@
 | 单控制者仲裁与切换 | Verified on this machine | A 获权、B 拒绝、A 释放、B 获权、撤销与断开隔离 |
 | 授权命令任务 | Verified on this machine | Server 明确确认、输出/退出码、超时/取消、JSONL 审计 |
 | 双向文件任务 | Verified on this machine | 48 KiB 分块、ACK 偏移、断点续传、取消、SHA-256 校验 |
+| 交互终端 | Verified core / UI acceptance pending | 持续 `cmd.exe`、分块输出、退出码、15 分钟默认超时、Job Object 中断 |
+| 同意式诊断 / AI 辅助入口 | Implemented | Server 逐次确认、内容有界、Client 人工复核；不会自动执行 AI 建议 |
+| 多显示器共享区域切换 | Implemented | 显示器枚举、单屏/完整虚拟桌面切换、`WM_DISPLAYCHANGE` 刷新 |
+| 可见会话录屏 | Verified core | 用户选路径与确认、5 FPS AVI、磁盘余量检测、停止后文件完整性测试 |
+| 文件映射等价能力 | Implemented / boundary confirmation required | 单会话授权根目录、路径穿越拒绝、列表和校验下载；不冒充盘符映射 |
+| 用户选择备份上传 | Verified core | 流式 `.rdsbackup`、范围/容量确认、现有 SHA-256 续传通道 |
+| 固定 KEY / 可见常驻 | Implemented | Windows Credential Manager、显式保存/撤销、可启停 HKCU 登录启动 |
+| VS 远程调试 | Implemented / external verification required | 可构建目标、只读前置检查和断点/单步/变量工作流 |
 | 局域网/公网双机闭环 | Not Tested | 仍需独立机器和安全部署前置条件 |
-| 录屏与高级扩展 | Not Started | 后续 M6 |
 
 状态定义见 [需求追踪矩阵](docs/requirements-traceability.md)。只有实际运行过验收步骤的项目才标记为 Verified。
 
@@ -95,6 +102,7 @@ ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
 ./tools/test-ui-rdp-integration.ps1 -ClientCount 2 -ControlLeaseSeconds 2
 ./tools/test-task-channel-integration.ps1
 ./tools/test-ui-rdp-integration.ps1 -TestTasks
+./tools/check-vs-remote-debug.ps1 -SkipDebuggerCheck
 ```
 
 Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 完成真实 TCP 配对。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、已认证参与者、控制授权/撤回和优雅退出，并连续运行三轮。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
@@ -141,6 +149,7 @@ Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client �
 - [需求追踪矩阵](docs/requirements-traceability.md)
 - [测试计划](docs/test-plan.md) / [测试报告](docs/test-report.md)
 - [部署说明](docs/deployment.md)
+- [VS 远程调试工作流](docs/vs-remote-debugging.md)
 
 ## License
 

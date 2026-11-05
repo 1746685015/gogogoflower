@@ -18,6 +18,18 @@
 
 namespace remote
 {
+enum class RDSApplicationAction
+{
+	RequestDiagnosticsApplicationAction = 0,
+	CycleSharedDisplayApplicationAction,
+	RefreshSharedDisplayApplicationAction,
+	ToggleRecordingApplicationAction,
+	ToggleTerminalApplicationAction,
+	OfferBackupApplicationAction,
+	BrowseRemoteFilesApplicationAction,
+	DownloadRemoteFileApplicationAction
+};
+
 class IRDSRelayApplicationController
 {
 public:
@@ -61,6 +73,11 @@ public:
 		std::wstring *status) = 0;
 	virtual HRESULT offerFile(
 		const std::wstring &path,
+		std::wstring *status) = 0;
+	virtual bool supportsApplicationAction(RDSApplicationAction action) const = 0;
+	virtual HRESULT performApplicationAction(
+		RDSApplicationAction action,
+		const std::wstring &argument,
 		std::wstring *status) = 0;
 };
 }

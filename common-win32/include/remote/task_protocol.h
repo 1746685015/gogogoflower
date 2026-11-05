@@ -24,6 +24,13 @@ constexpr std::size_t TASK_MAXIMUM_FILE_NAME_BYTES = 1024;
 constexpr std::size_t TASK_MAXIMUM_FILE_CHUNK_BYTES = 48U * 1024U;
 constexpr std::uint32_t TASK_DEFAULT_COMMAND_TIMEOUT_SECONDS = 30;
 constexpr std::uint32_t TASK_MAXIMUM_COMMAND_TIMEOUT_SECONDS = 300;
+constexpr std::uint32_t TASK_DEFAULT_TERMINAL_TIMEOUT_SECONDS = 900;
+constexpr std::uint32_t TASK_MAXIMUM_TERMINAL_TIMEOUT_SECONDS = 3600;
+constexpr std::uint32_t TASK_DIAGNOSTIC_SYSTEM = 1U << 0U;
+constexpr std::uint32_t TASK_DIAGNOSTIC_DISPLAYS = 1U << 1U;
+constexpr std::uint32_t TASK_DIAGNOSTIC_APPLICATION = 1U << 2U;
+constexpr std::uint32_t TASK_DIAGNOSTIC_ALL = TASK_DIAGNOSTIC_SYSTEM
+	| TASK_DIAGNOSTIC_DISPLAYS | TASK_DIAGNOSTIC_APPLICATION;
 
 using RDSSha256Digest = std::array<std::uint8_t, TASK_SHA256_SIZE>;
 
@@ -121,6 +128,18 @@ RDSTaskDecodeResult EncodeTaskText(
 RDSTaskDecodeResult DecodeTaskText(
 	const std::vector<std::uint8_t> &payload,
 	std::wstring *text);
+RDSTaskDecodeResult EncodeDiagnosticRequest(
+	std::uint32_t categories,
+	std::vector<std::uint8_t> *payload);
+RDSTaskDecodeResult DecodeDiagnosticRequest(
+	const std::vector<std::uint8_t> &payload,
+	std::uint32_t *categories);
+RDSTaskDecodeResult EncodeTerminalOpen(
+	std::uint32_t timeoutSeconds,
+	std::vector<std::uint8_t> *payload);
+RDSTaskDecodeResult DecodeTerminalOpen(
+	const std::vector<std::uint8_t> &payload,
+	std::uint32_t *timeoutSeconds);
 }
 
 #endif // REMOTE_TASK_PROTOCOL_H_

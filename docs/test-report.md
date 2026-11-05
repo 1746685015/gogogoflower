@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-11-01（Asia/Shanghai）
+测试日期：2026-11-05（Asia/Shanghai）
 
 ## 环境
 
@@ -56,6 +56,11 @@
 | File transfer state machine | PASS | 空/小/200 KB、重复块、错误偏移、resume、元数据隔离、损坏、取消、目标路径不可用 |
 | Bidirectional Relay file task | PASS | Client→Server 1.5 MiB、Server→Client 空文件，SHA-256 相同 |
 | Task audit | PASS | JSONL 记录角色/session/request/result，不记录命令或文件内容 |
+| Interactive terminal core | PASS | 持续 shell 输入、分块输出、exit 0、超时/中断基础设施 |
+| Backup archive | PASS | 两文件/嵌套目录流式归档，文件数与字节结构复核 |
+| Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
+| Visible AVI recorder core | PASS | 64×64、5 FPS 录制，停止后 AVI 大小与清理检查 |
+| VS debug target self-test | PASS | 可附加最小目标计算与 `--self-test`；不等于双机调试通过 |
 
 ## 结果解释
 
@@ -69,5 +74,7 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
 - 局域网/公网 Relay + RDP 端到端。
 - 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
+- 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
+- Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。
 
 这些项目在完成前不得标记为 Verified。

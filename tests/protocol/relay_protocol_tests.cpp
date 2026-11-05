@@ -132,10 +132,24 @@ bool TestTaskPayloadRoundTrips()
 		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
 		return false;
 	remote::RDSFileChunk chunkOutput;
-	return remote::DecodeFileChunk(payload, &chunkOutput)
+	if (remote::DecodeFileChunk(payload, &chunkOutput)
 		== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
 		&& chunkOutput.offset == chunkInput.offset
-		&& chunkOutput.data == chunkInput.data;
+		&& chunkOutput.data == chunkInput.data)
+	{
+		std::uint32_t categories = 0;
+		return remote::EncodeDiagnosticRequest(remote::TASK_DIAGNOSTIC_ALL, &payload)
+			== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+			&& remote::DecodeDiagnosticRequest(payload, &categories)
+				== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+			&& categories == remote::TASK_DIAGNOSTIC_ALL
+			&& remote::EncodeTerminalOpen(900, &payload)
+				== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+			&& remote::DecodeTerminalOpen(payload, &categories)
+				== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+			&& categories == 900;
+	}
+	return false;
 }
 
 bool TestTaskPayloadRejection()
@@ -147,7 +161,11 @@ bool TestTaskPayloadRejection()
 		!= remote::RDSTaskDecodeResult::PayloadTooLargeTaskDecodeResult)
 		return false;
 	payload = {0, 0, 0, 0};
-	return remote::DecodeCommandOffer(payload, &offer)
+	if (remote::DecodeCommandOffer(payload, &offer)
+		!= remote::RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult)
+		return false;
+	std::uint32_t categories = 0;
+	return remote::DecodeDiagnosticRequest(payload, &categories)
 		== remote::RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
 }
 }

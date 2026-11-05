@@ -67,6 +67,11 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) override;
+	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
+	virtual HRESULT performApplicationAction(
+		RDSApplicationAction action,
+		const std::wstring &argument,
+		std::wstring *status) override;
 
 private:
 	RDSClientSessionController(const RDSClientSessionController &) = delete;
@@ -81,6 +86,10 @@ private:
 	bool m_controlPending;
 	std::uint64_t m_nextTaskId;
 	std::uint64_t m_activeCommandTaskId;
+	std::uint64_t m_activeDiagnosticTaskId;
+	std::uint64_t m_activeTerminalTaskId;
+	bool m_terminalReady;
+	std::uint64_t m_activeFileBrowseTaskId;
 	RDSFileTaskController m_fileTasks;
 };
 }

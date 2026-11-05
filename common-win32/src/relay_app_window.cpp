@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <objbase.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "remote/com_apartment.h"
+#include "remote/persistent_config.h"
 
 namespace
 {
@@ -43,6 +45,17 @@ constexpr int CONNECT_MENU_ID = 2002;
 constexpr int DISCONNECT_MENU_ID = 2003;
 constexpr int ABOUT_MENU_ID = 2004;
 constexpr int SEND_FILE_MENU_ID = 2005;
+constexpr int REQUEST_DIAGNOSTICS_MENU_ID = 2006;
+constexpr int CYCLE_DISPLAY_MENU_ID = 2007;
+constexpr int TOGGLE_RECORDING_MENU_ID = 2008;
+constexpr int SAVE_PAIRING_MENU_ID = 2009;
+constexpr int FORGET_PAIRING_MENU_ID = 2010;
+constexpr int ENABLE_STARTUP_MENU_ID = 2011;
+constexpr int DISABLE_STARTUP_MENU_ID = 2012;
+constexpr int TOGGLE_TERMINAL_MENU_ID = 2013;
+constexpr int OFFER_BACKUP_MENU_ID = 2014;
+constexpr int BROWSE_REMOTE_FILES_MENU_ID = 2015;
+constexpr int DOWNLOAD_REMOTE_FILE_MENU_ID = 2016;
 
 struct RDSRelayInvitationEvent
 {
@@ -92,13 +105,47 @@ std::wstring HresultMessage(const wchar_t *operation, HRESULT result)
 		<< std::hex << std::uppercase << static_cast<unsigned long>(result) << L".";
 	return message.str();
 }
+
+bool ChooseFolder(HWND owner, std::wstring *path)
+{
+	if (path == nullptr)
+		return false;
+	IFileOpenDialog *dialog = nullptr;
+	HRESULT result = CoCreateInstance(
+		CLSID_FileOpenDialog,
+		nullptr,
+		CLSCTX_INPROC_SERVER,
+		IID_PPV_ARGS(&dialog));
+	if (FAILED(result))
+		return false;
+	FILEOPENDIALOGOPTIONS options = {};
+	result = dialog->GetOptions(&options);
+	if (SUCCEEDED(result))
+		result = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+	if (SUCCEEDED(result))
+		result = dialog->Show(owner);
+	IShellItem *item = nullptr;
+	if (SUCCEEDED(result))
+		result = dialog->GetResult(&item);
+	PWSTR selectedPath = nullptr;
+	if (SUCCEEDED(result))
+		result = item->GetDisplayName(SIGDN_FILESYSPATH, &selectedPath);
+	if (SUCCEEDED(result) && selectedPath != nullptr)
+		*path = selectedPath;
+	CoTaskMemFree(selectedPath);
+	if (item != nullptr)
+		item->Release();
+	dialog->Release();
+	return SUCCEEDED(result) && !path->empty();
+}
 }
 
 namespace remote
 {
 RDSRelayAppWindow::RDSRelayAppWindow(
 	RDSRelayRole role,
-	IRDSRelayApplicationController *controller)
+	IRDSRelayApplicationController *controller,
+	bool autoConnect)
 	: m_role(role)
 	, m_instance(nullptr)
 	, m_window(nullptr)
@@ -119,6 +166,8 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_dpi(96)
 	, m_connection(this)
 	, m_controller(controller)
+	, m_recordingActive(false)
+	, m_autoConnect(autoConnect)
 {
 	m_connection.setInvitationObserver(this);
 	m_connection.setControlObserver(this);
@@ -187,6 +236,16 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 
 	ShowWindow(m_window, showCommand);
 	UpdateWindow(m_window);
+	if (m_autoConnect && m_role == RDSRelayRole::ServerRelayRole)
+	{
+		if (WindowText(m_keyEdit).empty())
+			appendLog(L"Visible startup mode did not register because no saved pairing exists.");
+		else
+		{
+			appendLog(L"Visible startup mode requested; attempting registration with saved settings.");
+			connectToRelay();
+		}
+	}
 	return ERROR_SUCCESS;
 }
 
@@ -310,6 +369,44 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			submitCommand();
 		else if (command == SEND_FILE_MENU_ID)
 			offerFile();
+		else if (command == REQUEST_DIAGNOSTICS_MENU_ID)
+		{
+			performApplicationAction(
+				RDSApplicationAction::RequestDiagnosticsApplicationAction);
+		}
+		else if (command == CYCLE_DISPLAY_MENU_ID)
+		{
+			performApplicationAction(
+				RDSApplicationAction::CycleSharedDisplayApplicationAction);
+		}
+		else if (command == TOGGLE_RECORDING_MENU_ID)
+			toggleRecording();
+		else if (command == SAVE_PAIRING_MENU_ID)
+			savePersistentConnection();
+		else if (command == FORGET_PAIRING_MENU_ID)
+			forgetPersistentConnection();
+		else if (command == ENABLE_STARTUP_MENU_ID)
+			setStartupEnabled(true);
+		else if (command == DISABLE_STARTUP_MENU_ID)
+			setStartupEnabled(false);
+		else if (command == TOGGLE_TERMINAL_MENU_ID)
+		{
+			performApplicationAction(
+				RDSApplicationAction::ToggleTerminalApplicationAction);
+		}
+		else if (command == OFFER_BACKUP_MENU_ID)
+			offerBackup();
+		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
+		{
+			performApplicationAction(
+				RDSApplicationAction::BrowseRemoteFilesApplicationAction);
+		}
+		else if (command == DOWNLOAD_REMOTE_FILE_MENU_ID)
+		{
+			performApplicationAction(
+				RDSApplicationAction::DownloadRemoteFileApplicationAction,
+				WindowText(m_commandEdit));
+		}
 		else if (command == DISCONNECT_MENU_ID)
 			disconnectFromRelay();
 		else if (command == EXIT_MENU_ID)
@@ -326,6 +423,15 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	}
 	case WM_SIZE:
 		layoutControls(LOWORD(longParameter), HIWORD(longParameter));
+		return 0;
+	case WM_DISPLAYCHANGE:
+		if (m_controller != nullptr
+			&& m_controller->supportsApplicationAction(
+				RDSApplicationAction::RefreshSharedDisplayApplicationAction))
+		{
+			performApplicationAction(
+				RDSApplicationAction::RefreshSharedDisplayApplicationAction);
+		}
 		return 0;
 	case WM_TIMER:
 		if (wordParameter == CONTROL_LEASE_TIMER_ID)
@@ -493,6 +599,20 @@ bool RDSRelayAppWindow::createControls()
 	SendMessageW(m_portEdit, EM_SETLIMITTEXT, 5, 0);
 	SendMessageW(m_keyEdit, EM_SETLIMITTEXT, 128, 0);
 	SendMessageW(m_commandEdit, EM_SETLIMITTEXT, 4096, 0);
+	RDSPersistentConnection savedConnection;
+	if (SUCCEEDED(LoadPersistentConnection(
+		m_role == RDSRelayRole::ServerRelayRole,
+		&savedConnection)))
+	{
+		SetWindowTextW(m_addressEdit, savedConnection.address.c_str());
+		SetWindowTextW(m_portEdit, std::to_wstring(savedConnection.port).c_str());
+		SetWindowTextW(m_keyEdit, savedConnection.pairingKey.c_str());
+		appendLog(L"Opt-in connection settings loaded from Windows Credential Manager.");
+		SecureZeroMemory(
+			savedConnection.pairingKey.data(),
+			savedConnection.pairingKey.size() * sizeof(wchar_t));
+		savedConnection.pairingKey.clear();
+	}
 
 	RECT clientArea = {};
 	GetClientRect(m_window, &clientArea);
@@ -511,15 +631,80 @@ bool RDSRelayAppWindow::createApplicationMenu()
 	HMENU applicationMenu = CreateMenu();
 	HMENU fileMenu = CreatePopupMenu();
 	HMENU sessionMenu = CreatePopupMenu();
+	HMENU toolsMenu = CreatePopupMenu();
+	HMENU pairingMenu = CreatePopupMenu();
 	HMENU helpMenu = CreatePopupMenu();
 	if (applicationMenu == nullptr || fileMenu == nullptr
-		|| sessionMenu == nullptr || helpMenu == nullptr)
+		|| sessionMenu == nullptr || toolsMenu == nullptr || pairingMenu == nullptr
+		|| helpMenu == nullptr)
 		return false;
 
 	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"E&xit");
 	InsertMenuW(fileMenu, 0, MF_BYPOSITION | MF_STRING, SEND_FILE_MENU_ID, L"&Send file...");
+	InsertMenuW(
+		fileMenu,
+		1,
+		MF_BYPOSITION
+			| (m_controller != nullptr && m_controller->supportsApplicationAction(
+				RDSApplicationAction::OfferBackupApplicationAction) ? MF_STRING : MF_GRAYED),
+		OFFER_BACKUP_MENU_ID,
+		L"Create and send &backup...");
 	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"&Connect / Register");
 	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::RequestDiagnosticsApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		REQUEST_DIAGNOSTICS_MENU_ID,
+		L"Request &diagnostics...");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::CycleSharedDisplayApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		CYCLE_DISPLAY_MENU_ID,
+		L"Next shared &display");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::ToggleRecordingApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		TOGGLE_RECORDING_MENU_ID,
+		L"Start / stop &recording...");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::ToggleTerminalApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		TOGGLE_TERMINAL_MENU_ID,
+		L"Open / close interactive &terminal");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::BrowseRemoteFilesApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		BROWSE_REMOTE_FILES_MENU_ID,
+		L"Browse approved remote &folder");
+	AppendMenuW(
+		toolsMenu,
+		m_controller != nullptr && m_controller->supportsApplicationAction(
+			RDSApplicationAction::DownloadRemoteFileApplicationAction)
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		DOWNLOAD_REMOTE_FILE_MENU_ID,
+		L"Download remote path in command box");
+	AppendMenuW(pairingMenu, MF_STRING, SAVE_PAIRING_MENU_ID, L"&Save settings securely...");
+	AppendMenuW(pairingMenu, MF_STRING, FORGET_PAIRING_MENU_ID, L"&Forget and revoke pairing");
+	AppendMenuW(
+		pairingMenu,
+		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
+		ENABLE_STARTUP_MENU_ID,
+		L"Enable visible &startup");
+	AppendMenuW(
+		pairingMenu,
+		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
+		DISABLE_STARTUP_MENU_ID,
+		L"Disable startup");
 	AppendMenuW(helpMenu, MF_STRING, ABOUT_MENU_ID, L"&About");
 	AppendMenuW(
 		applicationMenu,
@@ -531,6 +716,16 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(sessionMenu),
 		L"&Session");
+	AppendMenuW(
+		applicationMenu,
+		MF_POPUP,
+		reinterpret_cast<UINT_PTR>(toolsMenu),
+		L"&Tools");
+	AppendMenuW(
+		applicationMenu,
+		MF_POPUP,
+		reinterpret_cast<UINT_PTR>(pairingMenu),
+		L"&Pairing");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
@@ -891,6 +1086,237 @@ void RDSRelayAppWindow::offerFile()
 	setStatus(status);
 }
 
+void RDSRelayAppWindow::offerBackup()
+{
+	if (m_controller == nullptr || !m_controller->supportsApplicationAction(
+		RDSApplicationAction::OfferBackupApplicationAction))
+		return;
+	std::wstring sourceDirectory;
+	if (!ChooseFolder(m_window, &sourceDirectory))
+		return;
+	std::vector<wchar_t> archivePath(32768, L'\0');
+	OPENFILENAMEW dialog = {};
+	dialog.lStructSize = sizeof(dialog);
+	dialog.hwndOwner = m_window;
+	dialog.lpstrFile = archivePath.data();
+	dialog.nMaxFile = static_cast<DWORD>(archivePath.size());
+	dialog.lpstrFilter = L"Remote Desktop backup\0*.rdsbackup\0\0";
+	dialog.lpstrDefExt = L"rdsbackup";
+	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
+	if (!GetSaveFileNameW(&dialog))
+		return;
+	std::wstring status;
+	const HRESULT result = m_controller->performApplicationAction(
+		RDSApplicationAction::OfferBackupApplicationAction,
+		sourceDirectory + L"\n" + archivePath.data(),
+		&status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Backup upload", result));
+		return;
+	}
+	appendLog(status);
+	setStatus(status);
+}
+
+void RDSRelayAppWindow::performApplicationAction(RDSApplicationAction action)
+{
+	performApplicationAction(action, std::wstring());
+}
+
+void RDSRelayAppWindow::performApplicationAction(
+	RDSApplicationAction action,
+	const std::wstring &argument)
+{
+	if (m_controller == nullptr || !m_controller->supportsApplicationAction(action))
+		return;
+	std::wstring status;
+	const HRESULT result = m_controller->performApplicationAction(
+		action,
+		argument,
+		&status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Application action", result));
+		return;
+	}
+	if (!status.empty())
+	{
+		appendLog(status);
+		setStatus(status);
+	}
+}
+
+void RDSRelayAppWindow::toggleRecording()
+{
+	if (m_controller == nullptr
+		|| !m_controller->supportsApplicationAction(
+			RDSApplicationAction::ToggleRecordingApplicationAction))
+		return;
+	std::wstring path;
+	if (!m_recordingActive)
+	{
+		std::vector<wchar_t> buffer(32768, L'\0');
+		OPENFILENAMEW dialog = {};
+		dialog.lStructSize = sizeof(dialog);
+		dialog.hwndOwner = m_window;
+		dialog.lpstrFile = buffer.data();
+		dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+		dialog.lpstrFilter = L"AVI recording\0*.avi\0\0";
+		dialog.lpstrDefExt = L"avi";
+		dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
+		if (!GetSaveFileNameW(&dialog))
+			return;
+		path = buffer.data();
+	}
+	std::wstring status;
+	const HRESULT result = m_controller->performApplicationAction(
+		RDSApplicationAction::ToggleRecordingApplicationAction,
+		path,
+		&status);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Session recording", result));
+		return;
+	}
+	m_recordingActive = !m_recordingActive;
+	appendLog(status);
+	setStatus(status);
+}
+
+void RDSRelayAppWindow::savePersistentConnection()
+{
+	RDSPersistentConnection connection;
+	connection.address = WindowText(m_addressEdit);
+	connection.pairingKey = WindowText(m_keyEdit);
+	const std::wstring portText = WindowText(m_portEdit);
+	wchar_t *end = nullptr;
+	const unsigned long port = std::wcstoul(portText.c_str(), &end, 10);
+	const bool validKey = connection.pairingKey.size() >= 8
+		&& connection.pairingKey.size() <= 128
+		&& std::all_of(
+			connection.pairingKey.begin(),
+			connection.pairingKey.end(),
+			[](wchar_t character) {
+				return (character >= L'a' && character <= L'z')
+					|| (character >= L'A' && character <= L'Z')
+					|| (character >= L'0' && character <= L'9')
+					|| character == L'-' || character == L'_';
+			});
+	if (connection.address.empty() || end == nullptr || *end != L'\0'
+		|| port == 0 || port > 65535 || !validKey)
+	{
+		SecureZeroMemory(
+			connection.pairingKey.data(),
+			connection.pairingKey.size() * sizeof(wchar_t));
+		MessageBoxW(
+			m_window,
+			L"Enter a valid address, port, and 8-128 character pairing key first.",
+			L"Cannot save pairing",
+			MB_OK | MB_ICONWARNING);
+		return;
+	}
+	if (MessageBoxW(
+		m_window,
+		L"Save this pairing key for the current Windows user in Credential "
+		L"Manager? It can be revoked at any time from the Pairing menu.",
+		L"Save pairing securely",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+	{
+		SecureZeroMemory(
+			connection.pairingKey.data(),
+			connection.pairingKey.size() * sizeof(wchar_t));
+		return;
+	}
+	connection.port = static_cast<std::uint16_t>(port);
+	const HRESULT result = SavePersistentConnection(
+		m_role == RDSRelayRole::ServerRelayRole,
+		connection);
+	SecureZeroMemory(
+		connection.pairingKey.data(),
+		connection.pairingKey.size() * sizeof(wchar_t));
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Secure pairing save", result));
+		return;
+	}
+	appendLog(L"Pairing settings saved in Windows Credential Manager by explicit request.");
+	setStatus(L"Pairing settings saved securely; startup remains opt-in.");
+}
+
+void RDSRelayAppWindow::forgetPersistentConnection()
+{
+	if (MessageBoxW(
+		m_window,
+		L"Forget the saved pairing, disable Server startup, clear the key field, "
+		L"and disconnect the current session?",
+		L"Revoke saved pairing",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+		return;
+	if (m_connection.isRunning())
+		disconnectFromRelay();
+	const HRESULT deleteResult = DeletePersistentConnection(
+		m_role == RDSRelayRole::ServerRelayRole);
+	HRESULT startupResult = S_OK;
+	if (m_role == RDSRelayRole::ServerRelayRole)
+		startupResult = SetServerStartupEnabled(false);
+	SetWindowTextW(m_keyEdit, L"");
+	if (FAILED(deleteResult) || FAILED(startupResult))
+	{
+		appendLog(HresultMessage(
+			L"Pairing revocation",
+			FAILED(deleteResult) ? deleteResult : startupResult));
+		return;
+	}
+	appendLog(L"Saved pairing revoked, startup disabled, and active session disconnected.");
+	setStatus(L"Saved pairing revoked.");
+}
+
+void RDSRelayAppWindow::setStartupEnabled(bool enabled)
+{
+	if (m_role != RDSRelayRole::ServerRelayRole)
+		return;
+	if (enabled)
+	{
+		RDSPersistentConnection saved;
+		const HRESULT loadResult = LoadPersistentConnection(true, &saved);
+		if (SUCCEEDED(loadResult))
+		{
+			SecureZeroMemory(
+				saved.pairingKey.data(),
+				saved.pairingKey.size() * sizeof(wchar_t));
+		}
+		if (FAILED(loadResult))
+		{
+			MessageBoxW(
+				m_window,
+				L"Save valid pairing settings securely before enabling startup.",
+				L"Startup not enabled",
+				MB_OK | MB_ICONWARNING);
+			return;
+		}
+		if (MessageBoxW(
+			m_window,
+			L"Start the Server visibly when this Windows user signs in and register "
+			L"using the saved pairing? The window will remain visible and this can "
+			L"be disabled from the same menu.",
+			L"Enable visible startup",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return;
+	}
+	const HRESULT result = SetServerStartupEnabled(enabled);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Startup setting", result));
+		return;
+	}
+	const std::wstring status = enabled
+		? L"Visible per-user Server startup enabled."
+		: L"Server startup disabled.";
+	appendLog(status);
+	setStatus(status);
+}
+
 void RDSRelayAppWindow::appendLog(const std::wstring &message)
 {
 	const std::wstring line = message + L"\r\n";
@@ -923,14 +1349,15 @@ int RunRelayApplication(
 	HINSTANCE instance,
 	int showCommand,
 	RDSRelayRole role,
-	IRDSRelayApplicationController *controller)
+	IRDSRelayApplicationController *controller,
+	bool autoConnect)
 {
 	SetProcessDPIAware();
 	RDSComApartment apartment(COINIT_APARTMENTTHREADED);
 	if (!apartment.isInitialized())
 		return static_cast<int>(apartment.result());
 
-	RDSRelayAppWindow application(role, controller);
+	RDSRelayAppWindow application(role, controller, autoConnect);
 	const int result = application.init(instance, showCommand);
 	if (result != ERROR_SUCCESS)
 	{

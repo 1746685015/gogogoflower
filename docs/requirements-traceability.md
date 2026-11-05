@@ -15,17 +15,17 @@
 | A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
 | A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 请求 ID、Server 授权、输出、退出码、审计 |
 | A5 | 工具下发 | Implemented | file task | 用户确认、分块与 SHA-256；可信来源策略待 M6 工作流 |
-| B0 | 远程终端 | Implemented | one-shot command task | 输出、超时、取消已验证；交互式会话待 M6 |
-| B0 | VS 远程调试 | Not Started | 计划 debug workflow | 断点、单步、变量 |
-| B0 | 远程 AI 辅助 | Not Started | 计划 diagnostics workflow | 建议、人工确认、复核 |
+| B0 | 远程终端 | Implemented / core verified | `RDSTerminalTaskRunner` / terminal frames | 增量输入输出、退出码、超时与 Job Object 中断单元测试；UI 人工验收待执行 |
+| B0 | VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target` / workflow | 目标自检通过；双机断点、单步和变量证据待外部环境 |
+| B0 | 远程 AI 辅助 | Implemented | consent diagnostics workflow | Server 确认后返回有界摘要，Client 提示人工复核；不自动执行建议 |
 | B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
-| B1 | 文件映射 | Not Started | 待 ADR | 等价方案演示 |
-| B1 | 备份上传 | Not Started | 计划 backup task | 范围确认、校验 |
+| B1 | 文件映射 | Implemented / boundary confirmation required | authorized remote browser / ADR-005 | 根目录授权、相对列表、穿越拒绝和校验下载；非盘符映射 |
+| B1 | 备份上传 | Implemented / core verified | backup archive + file task | 用户选范围、文件数/字节确认、流式归档与 SHA-256 通道 |
 | B1 | 权限切换 | Not Started | 计划 permission/session | 低权限与授权重连 |
-| B2 | 录屏 | Not Started | 计划 recorder | 录像与回放 |
+| B2 | 录屏 | Implemented / core verified | `RDSScreenRecorder` | 显式确认、可见状态、AVI 生成/终止/磁盘检查；人工回放待验收 |
 | B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |
-| B2 | 双屏 | Not Started | 计划 display/viewer | 显示器枚举与切换 |
-| B2 | 固定 KEY/常驻 | In Progress | Relay REGISTER | 当前仅内存 KEY；常驻和撤销未实现 |
+| B2 | 双屏 | Implemented / multi-monitor test pending | Sharing `SetDesktopSharedRect` | 枚举、单屏/虚拟桌面切换与显示变化刷新；当前机器缺双屏证据 |
+| B2 | 固定 KEY/常驻 | Implemented / sign-in test pending | Credential Manager / HKCU Run | 显式保存、可见启动、禁用和撤销；尚未执行重新登录验收 |
 | C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
@@ -107,3 +107,16 @@
 | SHA-256 完整性 | Verified on this machine | 双向 probe 对源文件和接收文件重新计算摘要 |
 | 断点续传与取消 | Verified on this machine | `.rds.part` resume 单元测试；取消清理/保留测试 |
 | 文件覆盖授权 | Implemented | 交互式 `GetSaveFileName` + `OFN_OVERWRITEPROMPT` |
+
+## M6 追踪
+
+| 工作项 | 状态 | 证据 |
+| --- | --- | --- |
+| 交互终端 | Implemented / core verified | `command_task_runner_tests` 覆盖持续输入、输出与退出；Relay 方向测试 |
+| VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target --self-test`、`docs/vs-remote-debugging.md` |
+| 同意式诊断 / AI 辅助 | Implemented | `DIAGNOSTIC_REQUEST/RESULT`、逐次确认、有界摘要和内容无关审计 |
+| 多显示器 | Implemented / external verification required | `EnumDisplayMonitors`、`SetDesktopSharedRect`、显示变化刷新 |
+| 可见录屏 | Implemented / core verified | `screen_recorder_tests` 生成并完成 AVI；授权/停止 UI 已实现 |
+| 文件映射等价能力 | Implemented / boundary confirmation required | `remote_file_browser_tests` 路径穿越拒绝、ADR-005 |
+| 备份上传 | Implemented / core verified | `backup_archive_tests` 与 M5 校验/续传文件通道 |
+| 固定 KEY / 可见启动 | Implemented / sign-in test pending | Credential Manager 保存/撤销、HKCU Run 启停、`--startup` 可见注册 |
