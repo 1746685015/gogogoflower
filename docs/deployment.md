@@ -29,6 +29,23 @@ Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext`
 不会降级连接，生产部署不得设置该选项。kturn 对应环境变量为 `KTURN_CONTROL_TLS_CERT` 和
 `KTURN_CONTROL_TLS_KEY`。
 
+公网预备配置还必须按机器容量调整以下有界参数，不能直接删除上限：
+
+- `RELAY_MAX_CONNECTIONS` / `KTURN_MAX_CONNECTIONS`：全局控制连接上限，默认 1024。
+- `*_MAX_CONNECTIONS_PER_IP`：单源 IP 控制连接上限，默认 32。
+- `*_MAX_NEW_CONNECTIONS_PER_MINUTE` / `*_NEW_CONNECTION_BURST`：单 IP 新连接令牌桶，
+  默认 120 次/分钟、64 次突发。
+- `*_MAX_SESSIONS`、`*_MAX_SESSIONS_PER_SERVER` 与 `*_MAX_SESSIONS_PER_IP`：全局/单 Server/
+  单 Client IP 活跃会话（也即已签发 Route）上限，默认 4096/8/16。
+- `*_AUTH_FAILURE_LIMIT`、`*_AUTH_FAILURE_WINDOW`、`*_AUTH_BACKOFF`：失败窗口和指数退避，
+  默认 8 次/1 分钟/5 秒。
+- `KTURN_DATA_MAX_PACKETS_PER_SECOND`、`KTURN_DATA_MAX_BYTES_PER_SECOND` 及两个 burst 参数：
+  单 UDP Route 令牌桶，默认 5000 包/s、10 MiB/s、1000 包和 2 MiB 突发。
+
+单 IP 判断基于直接 TCP peer 地址；同一 NAT 后的用户共享连接和会话额度。若前置四层代理或负载均衡器，
+不能盲目信任应用头中的来源地址，必须在完成可信代理设计后重新制定限流边界。当前限流状态只在单个
+进程内，不是跨实例全局配额。
+
 3. 用 Ctrl+C 停止；服务通过 Context 关闭 listener 和活动连接。
 
 可使用 `config.example` 中的环境变量。示例不含真实 KEY 或凭据。
@@ -76,7 +93,7 @@ M5 授权任务通道的使用规则：
 
 - 已完成 TLS 和 Relay 服务端身份校验；仍需真实公网证书续期、告警和双机验收。
 - Client/Server 身份认证、凭据轮换和撤销。
-- 速率/连接数限制与审计。
+- 已有单进程速率/连接数/会话限制；仍需分布式配额、容量压测、告警和审计策略。
 - 被控端授权 UI 和立即断开。
 - 密钥与日志安全复核。
 

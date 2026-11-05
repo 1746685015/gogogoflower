@@ -10,13 +10,15 @@ var (
 	ErrDuplicateKey = errors.New("server key is already registered")
 	ErrNotFound     = errors.New("registered server was not found")
 	ErrAlreadyKnown = errors.New("endpoint is already registered")
+	ErrSessionLimit = errors.New("session capacity limit reached")
 )
 
 type record struct {
-	key       string
-	serverID  uint64
-	sessionID [16]byte
-	server    bool
+	key            string
+	serverID       uint64
+	sessionID      [16]byte
+	server         bool
+	activeSessions int
 }
 
 type route struct {
@@ -30,17 +32,25 @@ type Peer struct {
 }
 
 type Manager struct {
-	mutex     sync.Mutex
-	servers   map[string]uint64
-	endpoints map[uint64]*record
-	routes    map[[16]byte]route
+	mutex                    sync.Mutex
+	servers                  map[string]uint64
+	endpoints                map[uint64]*record
+	routes                   map[[16]byte]route
+	maximumSessions          int
+	maximumSessionsPerServer int
 }
 
 func NewManager() *Manager {
+	return NewManagerWithLimits(0, 0)
+}
+
+func NewManagerWithLimits(maximumSessions int, maximumSessionsPerServer int) *Manager {
 	return &Manager{
-		servers:   make(map[string]uint64),
-		endpoints: make(map[uint64]*record),
-		routes:    make(map[[16]byte]route),
+		servers:                  make(map[string]uint64),
+		endpoints:                make(map[uint64]*record),
+		routes:                   make(map[[16]byte]route),
+		maximumSessions:          maximumSessions,
+		maximumSessionsPerServer: maximumSessionsPerServer,
 	}
 }
 
@@ -77,6 +87,11 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		delete(manager.servers, key)
 		return [16]byte{}, 0, ErrNotFound
 	}
+	if (manager.maximumSessions > 0 && len(manager.routes) >= manager.maximumSessions) ||
+		(manager.maximumSessionsPerServer > 0 &&
+			serverRecord.activeSessions >= manager.maximumSessionsPerServer) {
+		return [16]byte{}, 0, ErrSessionLimit
+	}
 
 	sessionID, err := manager.newSessionID()
 	if err != nil {
@@ -87,6 +102,7 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		sessionID: sessionID,
 	}
 	manager.routes[sessionID] = route{serverID: serverID, clientID: clientID}
+	serverRecord.activeSessions++
 	return sessionID, serverID, nil
 }
 
@@ -123,6 +139,10 @@ func (manager *Manager) Remove(endpointID uint64) []Peer {
 
 	if !endpointRecord.server {
 		delete(manager.routes, endpointRecord.sessionID)
+		if serverRecord := manager.endpoints[endpointRecord.serverID]; serverRecord != nil &&
+			serverRecord.activeSessions > 0 {
+			serverRecord.activeSessions--
+		}
 		return []Peer{{
 			EndpointID: endpointRecord.serverID,
 			SessionID:  endpointRecord.sessionID,

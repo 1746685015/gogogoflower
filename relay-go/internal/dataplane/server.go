@@ -10,29 +10,44 @@ import (
 )
 
 type Statistics struct {
-	Received  uint64
-	Bound     uint64
-	Forwarded uint64
-	Dropped   uint64
+	Received    uint64
+	Bound       uint64
+	Forwarded   uint64
+	Dropped     uint64
+	RateLimited uint64
 }
 
 type Server struct {
-	registry  *Registry
-	logger    *log.Logger
-	received  atomic.Uint64
-	bound     atomic.Uint64
-	forwarded atomic.Uint64
-	dropped   atomic.Uint64
+	registry    *Registry
+	logger      *log.Logger
+	received    atomic.Uint64
+	bound       atomic.Uint64
+	forwarded   atomic.Uint64
+	dropped     atomic.Uint64
+	rateLimited atomic.Uint64
+	rateLimiter *routeRateLimiter
 }
 
 func NewServer(registry *Registry, logger *log.Logger) (*Server, error) {
+	return NewServerWithConfig(registry, logger, ServerConfig{})
+}
+
+func NewServerWithConfig(registry *Registry, logger *log.Logger, config ServerConfig) (*Server, error) {
 	if registry == nil {
 		return nil, errors.New("data plane route registry is required")
+	}
+	normalizedConfig, err := normalizeServerConfig(config)
+	if err != nil {
+		return nil, err
 	}
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	return &Server{registry: registry, logger: logger}, nil
+	return &Server{
+		registry:    registry,
+		logger:      logger,
+		rateLimiter: newRouteRateLimiter(normalizedConfig),
+	}, nil
 }
 
 func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error {
@@ -67,10 +82,11 @@ func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error 
 
 func (server *Server) Statistics() Statistics {
 	return Statistics{
-		Received:  server.received.Load(),
-		Bound:     server.bound.Load(),
-		Forwarded: server.forwarded.Load(),
-		Dropped:   server.dropped.Load(),
+		Received:    server.received.Load(),
+		Bound:       server.bound.Load(),
+		Forwarded:   server.forwarded.Load(),
+		Dropped:     server.dropped.Load(),
+		RateLimited: server.rateLimited.Load(),
 	}
 }
 
@@ -87,6 +103,11 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 			server.dropped.Add(1)
 			return
 		}
+		if !server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+			server.rateLimited.Add(1)
+			server.dropped.Add(1)
+			return
+		}
 		server.bound.Add(1)
 		if state == ActiveRouteState {
 			server.sendReady(connection, envelope.RouteID, envelope.Sequence)
@@ -94,6 +115,11 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 	case TypeData:
 		peer, err := server.registry.Peer(envelope, source)
 		if err != nil {
+			server.dropped.Add(1)
+			return
+		}
+		if !server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+			server.rateLimited.Add(1)
 			server.dropped.Add(1)
 			return
 		}

@@ -72,6 +72,9 @@
 | ECDH + manual SAS | PASS | 双端同码/同密钥、commitment/confirmation 篡改、用户拒绝 |
 | Encrypted KCP UDP integration | PASS | 本机真实 UDP Relay；每 9 个 DATA 包丢 1 个，128 KiB 双向流一致 |
 | Go key-exchange forwarding | PASS | `KEY_COMMIT/REVEAL/CONFIRMATION/REJECT` 双向不透明转发 |
+| Control admission limits | PASS | 全局/单 IP 同时连接、新连接令牌桶、失败窗口、指数退避、跟踪表硬上限 |
+| Session capacity limits | PASS | 全局/单 Server/单 Client IP session 上限、`CAPACITY_LIMIT`、断开后恢复 |
+| UDP per-route rate limits | PASS | 包/字节双令牌桶、Route 隔离、状态上限、超额丢弃统计 |
 
 ## 结果解释
 

@@ -88,6 +88,32 @@ func TestRegisterRejectsDuplicateKey(t *testing.T) {
 	}
 }
 
+func TestPairEnforcesGlobalAndPerServerLimits(t *testing.T) {
+	manager := NewManagerWithLimits(2, 1)
+	if err := manager.Register("server-key-a", 1); err != nil {
+		t.Fatalf("Register(server A) error = %v", err)
+	}
+	if err := manager.Register("server-key-b", 2); err != nil {
+		t.Fatalf("Register(server B) error = %v", err)
+	}
+	if _, _, err := manager.Pair("server-key-a", 10); err != nil {
+		t.Fatalf("Pair(server A) error = %v", err)
+	}
+	if _, _, err := manager.Pair("server-key-a", 11); !errors.Is(err, ErrSessionLimit) {
+		t.Fatalf("second Pair(server A) error = %v, want ErrSessionLimit", err)
+	}
+	if _, _, err := manager.Pair("server-key-b", 20); err != nil {
+		t.Fatalf("Pair(server B) error = %v", err)
+	}
+	if _, _, err := manager.Pair("server-key-b", 21); !errors.Is(err, ErrSessionLimit) {
+		t.Fatalf("global capacity Pair() error = %v, want ErrSessionLimit", err)
+	}
+	manager.Remove(10)
+	if _, _, err := manager.Pair("server-key-a", 12); err != nil {
+		t.Fatalf("Pair() after removal error = %v", err)
+	}
+}
+
 func TestPairRejectsMissingServer(t *testing.T) {
 	t.Parallel()
 

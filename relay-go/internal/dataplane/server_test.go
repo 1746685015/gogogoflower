@@ -14,10 +14,16 @@ func TestUDPServerForwardsOnlyActiveRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create returned an error: %v", err)
 	}
-	dataServer, err := NewServer(registry, nil)
+	dataServer, err := NewServerWithConfig(registry, nil, ServerConfig{
+		MaximumPacketsPerSecond: 1,
+		MaximumBytesPerSecond:   1024 * 1024,
+		PacketBurst:             4,
+		ByteBurst:               1024 * 1024,
+	})
 	if err != nil {
 		t.Fatalf("NewServer returned an error: %v", err)
 	}
+	dataServer.rateLimiter.now = func() time.Time { return time.Unix(1000, 0) }
 	relayConnection := listenUDP(t)
 	serverConnection := listenUDP(t)
 	clientConnection := listenUDP(t)
@@ -84,9 +90,12 @@ func TestUDPServerForwardsOnlyActiveRoute(t *testing.T) {
 	if received := readUDP(t, serverConnection); string(received) != string(replyPacket) {
 		t.Fatalf("reply packet mismatch: %x", received)
 	}
+	writeUDP(t, serverConnection, relayAddress, dataPacket)
+	expectUDPTimeout(t, clientConnection)
 
 	statistics := dataServer.Statistics()
-	if statistics.Forwarded != 2 || statistics.Dropped == 0 || statistics.Bound != 2 {
+	if statistics.Forwarded != 2 || statistics.Dropped < 2 || statistics.Bound != 2 ||
+		statistics.RateLimited != 1 {
 		t.Fatalf("unexpected statistics: %#v", statistics)
 	}
 }

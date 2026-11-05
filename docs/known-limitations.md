@@ -5,8 +5,11 @@
 - 当前 transport 依赖 Windows 10+ 的 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`；Windows 7 兼容路径尚未实现。
 - Relay 已支持一个 Server 多 Client；当前自动验收上限为两个 Viewer，尚未执行更大规模压力测试。
 - Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；自动重连尚未实现。
+- Relay/kturn 已有单进程全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证失败和单 UDP Route
+  令牌桶限制；同一 NAT 用户会共享 IP 配额，且尚无跨实例共享配额、可信代理来源传递、设备维度限速和
+  真实公网容量曲线。
 - 控制面已使用 Go `crypto/tls` 与 Win32 Schannel，并默认校验 Relay 系统证书链和主机名；本机测试证书
-  只允许通过显式 SHA-256 指纹固定。尚无长期设备身份、一次性配对令牌和公网限速/配额，密码协议组合也
+  只允许通过显式 SHA-256 指纹固定。尚无长期设备身份、一次性配对令牌和跨实例公网配额，密码协议组合也
   未独立审计，因此仍禁止直接作为公网产品部署。
 - KCP 数据面已启用 AES-256-GCM、方向密钥、nonce 唯一性和 128 包重放窗口；尚未实现会话内
   定时换 key epoch、断线恢复和旧 epoch 过渡窗口。

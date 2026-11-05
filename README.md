@@ -17,6 +17,7 @@
 | Client/Server 原生图形 UI | Verified on this machine | x64/x86 启停烟测、后台 Relay 联调 |
 | C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
 | TLS 控制面与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Win32 Schannel、系统信任/测试证书固定、错误指纹拒绝 |
+| Relay/kturn 资源治理 | Verified core | 全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证退避、单 Route UDP 包/字节令牌桶 |
 | kturn UDP/KCP 数据面 | Verified core | 认证 Route、官方 KCP、AES-256-GCM、重放窗口、丢包下 128 KiB 双向流 |
 | E2E 临时密钥认证 | Verified core / UI acceptance pending | P-256 commit/reveal、人工六位码、HKDF 方向密钥、确认 MAC；独立安全评审待完成 |
 | Relay 承载真实 RDP 字节流 | Verified on this machine | 自定义 transport 单元测试、双进程探针、三轮 UI 闭环 |
@@ -67,8 +68,9 @@ Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝�
 系统信任、主机名、有效期、服务器用途和撤销检查；上面的自签名证书只能用于本机测试，自动化脚本会通过
 `RDS_RELAY_CERT_SHA256` 固定其精确 SHA-256 指纹。生产环境禁止使用测试证书或测试指纹模式。
 
-TLS 已消除控制面明文，但配对 KEY 仍只是查找凭证。长期设备身份、一次性令牌、限速/配额和公网双机
-验收未完成前，仍不能直接把当前版本作为公网产品部署。
+TLS 已消除控制面明文，但配对 KEY 仍只是查找凭证。长期设备身份、一次性令牌、跨实例限速/配额和公网双机
+验收未完成前，仍不能直接把当前版本作为公网产品部署。当前版本已有单进程连接、会话与 UDP Route
+配额，但还没有跨实例共享限流、设备维度限流和生产容量数据。
 
 ## 构建 Windows 原型
 

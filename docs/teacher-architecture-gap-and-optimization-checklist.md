@@ -130,7 +130,8 @@ fail closed。
 
 - [ ] 默认生成至少 128-bit 密码学随机的一次性配对令牌，不鼓励用户自选短 KEY。
 - [ ] 配对令牌包含有效期、最大使用次数和服务端绑定，使用后立即失效。
-- [ ] REGISTER/CONNECT 失败按 IP、设备和目标 Server 三个维度限速并指数退避。
+- [ ] REGISTER/CONNECT 已按源 IP 与操作类型执行有界失败窗口和指数退避；设备和目标 Server 维度
+      需在长期设备身份/不泄露 token 的目标标识设计完成后补充。
 - [ ] 首次 SAS 核验成功后保存长期设备公钥/指纹，不保存 ECDH 临时私钥。
 - [ ] 后续连接显示已知设备名称与指纹变化，身份变化必须重新人工批准。
 - [ ] 提供设备列表、最后连接时间、权限范围和撤销入口。
@@ -143,14 +144,17 @@ fail closed。
 
 当前缺口：已有包长和 route TTL，但没有完整公网连接、带宽与无效包配额证据。
 
-- [ ] 限制每 IP 新连接速率、未配对连接数和 REGISTER/CONNECT 失败次数。
-- [ ] 限制全局、每 Server 和每 IP 的活动 route/session 数量。
-- [ ] 为每 route 设置包速率、字节速率、突发桶、队列和内存上限。
-- [ ] 无效 UDP 包只增加聚合指标，日志必须采样和限频。
-- [ ] 未认证包不产生大于请求的数据响应，保持放大系数不超过 1。
-- [ ] kturn 主循环不为每个数据包创建 goroutine 或线程。
-- [ ] Server 控制连接断开时批量撤销其 route；Client 断开只撤销自己的 route。
-- [ ] 进程优雅退出停止新连接、撤销 route、关闭 socket 并等待 worker 回收。
+- [x] 限制每 IP 同时连接数和 REGISTER/CONNECT 失败次数。
+- [x] 为每 IP 新建连接速率增加独立令牌桶，与同时连接上限分别生效。
+- [x] 限制全局/每 Server session 数量和全局/每 IP control 连接数量。
+- [x] 增加每 Client IP 的活动 session/route 上限；默认 16，同一 NAT 用户共享额度，且只信任直接 peer。
+- [x] 为每 route 设置包速率、字节速率、突发桶和有界 limiter 状态。
+- [ ] 如引入用户态 UDP 发送队列，必须设置每 Route 队列/内存上限；当前路径直接使用 UDP socket。
+- [x] 无效 UDP 包只增加聚合指标，不逐包写日志。
+- [x] 未认证 UDP 包不产生响应，不形成反射放大。
+- [x] kturn 主循环不为每个数据包创建 goroutine 或线程。
+- [x] Server 控制连接断开时批量撤销其 route；Client 断开只撤销自己的 route。
+- [x] 进程优雅退出停止新连接、撤销 route、关闭 socket 并等待 worker 回收。
 - [ ] 配置云安全组只开放 TLS/TCP 控制端口和 UDP 数据端口；管理端口不对公网开放。
 
 验收门禁：流量压测期间内存、goroutine、线程和句柄有稳定上限，单一 session 不能饿死其他
@@ -313,7 +317,7 @@ permission / heartbeat / recovery / fallback / close / task metadata
 ### Phase G1：公网安全门禁
 
 - [x] 完成 Schannel ↔ Go TLS、证书/hostname 验证和 TLS/TCP fallback 核心链路。
-- [ ] 完成随机一次性配对令牌、失败限速和公网资源配额。
+- [ ] 完成随机一次性配对令牌；失败限速和单实例公网资源配额已完成，跨实例配额仍待实现。
 - [ ] 门禁：控制面抓包无明文，错误证书 fail closed，UDP 禁用时可安全 fallback。
 
 ### Phase G2：老师兼容后端

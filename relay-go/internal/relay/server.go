@@ -22,22 +22,42 @@ import (
 )
 
 const (
-	minimumKeyLength = 8
-	maximumKeyLength = 128
+	minimumKeyLength                      = 8
+	maximumKeyLength                      = 128
+	defaultMaximumConnections             = 1024
+	defaultMaximumConnectionsPerIP        = 32
+	defaultMaximumNewConnectionsPerMinute = 120
+	defaultNewConnectionBurst             = 64
+	defaultMaximumSessions                = 4096
+	defaultMaximumSessionsPerServer       = 8
+	defaultMaximumSessionsPerIP           = 16
+	defaultAuthenticationFailureLimit     = 8
+	defaultAuthenticationFailureWindow    = time.Minute
+	defaultAuthenticationBackoff          = 5 * time.Second
 )
 
 var errCloseRequested = errors.New("endpoint requested session close")
 
 type Config struct {
-	Address        string
-	MaximumPayload uint32
-	PairTimeout    time.Duration
-	IdleTimeout    time.Duration
-	WriteTimeout   time.Duration
-	DataAddress    string
-	DataRouteTTL   time.Duration
-	DataRegistry   *dataplane.Registry
-	TLSConfig      *tls.Config
+	Address                        string
+	MaximumPayload                 uint32
+	PairTimeout                    time.Duration
+	IdleTimeout                    time.Duration
+	WriteTimeout                   time.Duration
+	DataAddress                    string
+	DataRouteTTL                   time.Duration
+	DataRegistry                   *dataplane.Registry
+	TLSConfig                      *tls.Config
+	MaximumConnections             int
+	MaximumConnectionsPerIP        int
+	MaximumNewConnectionsPerMinute int
+	NewConnectionBurst             int
+	MaximumSessions                int
+	MaximumSessionsPerServer       int
+	MaximumSessionsPerIP           int
+	AuthenticationFailureLimit     int
+	AuthenticationFailureWindow    time.Duration
+	AuthenticationBackoff          time.Duration
 }
 
 type KeyRequest struct {
@@ -58,20 +78,26 @@ type Server struct {
 	waitGroup  sync.WaitGroup
 	dataMutex  sync.Mutex
 	dataRoutes map[[16]byte][16]byte
+	admission  *admissionController
 }
 
 type endpoint struct {
-	id           uint64
-	connection   net.Conn
-	writerMutex  sync.Mutex
-	closeOnce    sync.Once
-	paired       atomic.Bool
-	registeredAt time.Time
-	known        bool
-	serverRole   bool
+	id              uint64
+	connection      net.Conn
+	writerMutex     sync.Mutex
+	closeOnce       sync.Once
+	paired          atomic.Bool
+	registeredAt    time.Time
+	known           bool
+	serverRole      bool
+	addressKey      string
+	sessionAdmitted bool
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
+	if err := applyResourceDefaults(&config); err != nil {
+		return nil, err
+	}
 	if config.Address == "" {
 		return nil, errors.New("relay address is required")
 	}
@@ -110,11 +136,72 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	}
 
 	return &Server{
-		config:     config,
-		logger:     logger,
-		sessions:   session.NewManager(),
+		config: config,
+		logger: logger,
+		sessions: session.NewManagerWithLimits(
+			config.MaximumSessions,
+			config.MaximumSessionsPerServer,
+		),
 		dataRoutes: make(map[[16]byte][16]byte),
+		admission:  newAdmissionController(config),
 	}, nil
+}
+
+func applyResourceDefaults(config *Config) error {
+	if config.MaximumConnections < 0 || config.MaximumConnectionsPerIP < 0 ||
+		config.MaximumNewConnectionsPerMinute < 0 || config.NewConnectionBurst < 0 ||
+		config.MaximumSessions < 0 || config.MaximumSessionsPerServer < 0 ||
+		config.MaximumSessionsPerIP < 0 ||
+		config.AuthenticationFailureLimit < 0 ||
+		config.AuthenticationFailureWindow < 0 || config.AuthenticationBackoff < 0 {
+		return errors.New("resource limits must not be negative")
+	}
+	if config.MaximumConnections == 0 {
+		config.MaximumConnections = defaultMaximumConnections
+	}
+	if config.MaximumConnectionsPerIP == 0 {
+		config.MaximumConnectionsPerIP = defaultMaximumConnectionsPerIP
+	}
+	if config.MaximumNewConnectionsPerMinute == 0 {
+		config.MaximumNewConnectionsPerMinute = defaultMaximumNewConnectionsPerMinute
+	}
+	if config.NewConnectionBurst == 0 {
+		config.NewConnectionBurst = defaultNewConnectionBurst
+	}
+	if config.MaximumSessions == 0 {
+		config.MaximumSessions = defaultMaximumSessions
+	}
+	if config.MaximumSessionsPerServer == 0 {
+		config.MaximumSessionsPerServer = defaultMaximumSessionsPerServer
+		if config.MaximumSessionsPerServer > config.MaximumSessions {
+			config.MaximumSessionsPerServer = config.MaximumSessions
+		}
+	}
+	if config.MaximumSessionsPerIP == 0 {
+		config.MaximumSessionsPerIP = defaultMaximumSessionsPerIP
+		if config.MaximumSessionsPerIP > config.MaximumSessions {
+			config.MaximumSessionsPerIP = config.MaximumSessions
+		}
+	}
+	if config.AuthenticationFailureLimit == 0 {
+		config.AuthenticationFailureLimit = defaultAuthenticationFailureLimit
+	}
+	if config.AuthenticationFailureWindow == 0 {
+		config.AuthenticationFailureWindow = defaultAuthenticationFailureWindow
+	}
+	if config.AuthenticationBackoff == 0 {
+		config.AuthenticationBackoff = defaultAuthenticationBackoff
+	}
+	if config.MaximumConnectionsPerIP > config.MaximumConnections {
+		return errors.New("per-IP connection limit must not exceed the global connection limit")
+	}
+	if config.MaximumSessionsPerServer > config.MaximumSessions {
+		return errors.New("per-server session limit must not exceed the global session limit")
+	}
+	if config.MaximumSessionsPerIP > config.MaximumSessions {
+		return errors.New("per-IP session limit must not exceed the global session limit")
+	}
+	return nil
 }
 
 func (server *Server) ListenAndServe(ctx context.Context) error {
@@ -145,10 +232,17 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 			}
 			return fmt.Errorf("accept relay connection: %w", err)
 		}
+		addressKey, admitted := server.admission.acquire(connection.RemoteAddr())
+		if !admitted {
+			server.logger.Print("connection rejected by admission limits")
+			_ = connection.Close()
+			continue
+		}
 
 		currentEndpoint := &endpoint{
 			id:         server.nextID.Add(1),
 			connection: connection,
+			addressKey: addressKey,
 		}
 		server.endpoints.Store(currentEndpoint.id, currentEndpoint)
 		server.waitGroup.Add(1)
@@ -158,6 +252,7 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 
 func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
 	defer server.waitGroup.Done()
+	defer server.admission.release(currentEndpoint.addressKey)
 	defer server.cleanupEndpoint(currentEndpoint)
 
 	for {
@@ -265,19 +360,27 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
 	}
+	authenticationKey := currentEndpoint.addressKey + "|register"
+	if allowed, _ := server.admission.authenticationAllowed(authenticationKey); !allowed {
+		server.sendError(currentEndpoint, message.RequestID, "RATE_LIMITED", "too many authentication failures; retry later")
+		return errCloseRequested
+	}
 
 	key, err := decodeKey(message.Payload)
 	if err != nil {
+		server.admission.recordAuthenticationFailure(authenticationKey)
 		server.sendError(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
 		return nil
 	}
 	if err := server.sessions.Register(key, currentEndpoint.id); err != nil {
 		if errors.Is(err, session.ErrDuplicateKey) {
+			server.admission.recordAuthenticationFailure(authenticationKey)
 			server.sendError(currentEndpoint, message.RequestID, "DUPLICATE_KEY", "server key is already registered")
 			return nil
 		}
 		return fmt.Errorf("register endpoint: %w", err)
 	}
+	server.admission.recordAuthenticationSuccess(authenticationKey)
 
 	currentEndpoint.known = true
 	currentEndpoint.serverRole = true
@@ -293,9 +396,15 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
 	}
+	authenticationKey := currentEndpoint.addressKey + "|connect"
+	if allowed, _ := server.admission.authenticationAllowed(authenticationKey); !allowed {
+		server.sendPairFailed(currentEndpoint, message.RequestID, "RATE_LIMITED", "too many authentication failures; retry later")
+		return errCloseRequested
+	}
 
 	key, err := decodeKey(message.Payload)
 	if err != nil {
+		server.admission.recordAuthenticationFailure(authenticationKey)
 		server.sendPairFailed(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
 		return nil
 	}
@@ -303,19 +412,31 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 	sessionID, serverID, err := server.sessions.Pair(key, currentEndpoint.id)
 	if err != nil {
 		if errors.Is(err, session.ErrNotFound) {
+			server.admission.recordAuthenticationFailure(authenticationKey)
 			server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server is not available")
+			return nil
+		}
+		if errors.Is(err, session.ErrSessionLimit) {
+			server.sendPairFailed(currentEndpoint, message.RequestID, "CAPACITY_LIMIT", "relay session capacity is currently full")
 			return nil
 		}
 		return fmt.Errorf("pair endpoint: %w", err)
 	}
-
-	currentEndpoint.known = true
 	serverValue, exists := server.endpoints.Load(serverID)
 	if !exists {
 		server.sessions.Remove(currentEndpoint.id)
 		server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server disconnected")
 		return nil
 	}
+	if !server.admission.acquireSession(currentEndpoint.addressKey) {
+		server.sessions.Remove(currentEndpoint.id)
+		server.sendPairFailed(currentEndpoint, message.RequestID, "CAPACITY_LIMIT", "source IP session capacity is currently full")
+		return nil
+	}
+	server.admission.recordAuthenticationSuccess(authenticationKey)
+
+	currentEndpoint.known = true
+	currentEndpoint.sessionAdmitted = true
 	serverEndpoint := serverValue.(*endpoint)
 	currentEndpoint.paired.Store(true)
 	serverEndpoint.paired.Store(true)
@@ -390,6 +511,10 @@ func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64
 }
 
 func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
+	if currentEndpoint.sessionAdmitted {
+		server.admission.releaseSession(currentEndpoint.addressKey)
+		currentEndpoint.sessionAdmitted = false
+	}
 	peers := server.sessions.Remove(currentEndpoint.id)
 	server.endpoints.Delete(currentEndpoint.id)
 	currentEndpoint.close()

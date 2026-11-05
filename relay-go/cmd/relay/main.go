@@ -16,11 +16,21 @@ import (
 )
 
 const (
-	defaultAddress        = "127.0.0.1:39090"
-	defaultMaximumPayload = 64 * 1024
-	defaultPairTimeout    = 2 * time.Minute
-	defaultIdleTimeout    = 2 * time.Minute
-	defaultWriteTimeout   = 10 * time.Second
+	defaultAddress                        = "127.0.0.1:39090"
+	defaultMaximumPayload                 = 64 * 1024
+	defaultPairTimeout                    = 2 * time.Minute
+	defaultIdleTimeout                    = 2 * time.Minute
+	defaultWriteTimeout                   = 10 * time.Second
+	defaultMaximumConnections             = 1024
+	defaultMaximumConnectionsPerIP        = 32
+	defaultMaximumNewConnectionsPerMinute = 120
+	defaultNewConnectionBurst             = 64
+	defaultMaximumSessions                = 4096
+	defaultMaximumSessionsPerServer       = 8
+	defaultMaximumSessionsPerIP           = 16
+	defaultAuthenticationFailureLimit     = 8
+	defaultAuthenticationFailureWindow    = time.Minute
+	defaultAuthenticationBackoff          = 5 * time.Second
 )
 
 func main() {
@@ -55,6 +65,56 @@ func main() {
 		envBool("RELAY_ALLOW_INSECURE_PLAINTEXT", false),
 		"allow plaintext only on an explicit loopback listener for tests",
 	)
+	maximumConnections := flag.Int(
+		"max-connections",
+		envInt("RELAY_MAX_CONNECTIONS", defaultMaximumConnections),
+		"maximum simultaneous control connections",
+	)
+	maximumConnectionsPerIP := flag.Int(
+		"max-connections-per-ip",
+		envInt("RELAY_MAX_CONNECTIONS_PER_IP", defaultMaximumConnectionsPerIP),
+		"maximum simultaneous control connections from one IP address",
+	)
+	maximumNewConnectionsPerMinute := flag.Int(
+		"max-new-connections-per-minute",
+		envInt("RELAY_MAX_NEW_CONNECTIONS_PER_MINUTE", defaultMaximumNewConnectionsPerMinute),
+		"maximum new control connections per minute from one IP address",
+	)
+	newConnectionBurst := flag.Int(
+		"new-connection-burst",
+		envInt("RELAY_NEW_CONNECTION_BURST", defaultNewConnectionBurst),
+		"maximum immediate new control connection burst from one IP address",
+	)
+	maximumSessions := flag.Int(
+		"max-sessions",
+		envInt("RELAY_MAX_SESSIONS", defaultMaximumSessions),
+		"maximum simultaneous paired sessions",
+	)
+	maximumSessionsPerServer := flag.Int(
+		"max-sessions-per-server",
+		envInt("RELAY_MAX_SESSIONS_PER_SERVER", defaultMaximumSessionsPerServer),
+		"maximum simultaneous sessions for one registered server",
+	)
+	maximumSessionsPerIP := flag.Int(
+		"max-sessions-per-ip",
+		envInt("RELAY_MAX_SESSIONS_PER_IP", defaultMaximumSessionsPerIP),
+		"maximum simultaneous paired sessions from one client IP address",
+	)
+	authenticationFailureLimit := flag.Int(
+		"auth-failure-limit",
+		envInt("RELAY_AUTH_FAILURE_LIMIT", defaultAuthenticationFailureLimit),
+		"authentication failures allowed per IP and operation before backoff",
+	)
+	authenticationFailureWindow := flag.Duration(
+		"auth-failure-window",
+		envDuration("RELAY_AUTH_FAILURE_WINDOW", defaultAuthenticationFailureWindow),
+		"authentication failure counting window",
+	)
+	authenticationBackoff := flag.Duration(
+		"auth-backoff",
+		envDuration("RELAY_AUTH_BACKOFF", defaultAuthenticationBackoff),
+		"initial authentication retry backoff",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "relay ", log.Ldate|log.Ltime|log.LUTC)
@@ -68,12 +128,22 @@ func main() {
 		logger.Fatalf("TLS configuration error: %v", err)
 	}
 	relayServer, err := relay.NewServer(relay.Config{
-		Address:        *address,
-		MaximumPayload: uint32(*maximumPayload),
-		PairTimeout:    *pairTimeout,
-		IdleTimeout:    *idleTimeout,
-		WriteTimeout:   defaultWriteTimeout,
-		TLSConfig:      tlsConfig,
+		Address:                        *address,
+		MaximumPayload:                 uint32(*maximumPayload),
+		PairTimeout:                    *pairTimeout,
+		IdleTimeout:                    *idleTimeout,
+		WriteTimeout:                   defaultWriteTimeout,
+		TLSConfig:                      tlsConfig,
+		MaximumConnections:             *maximumConnections,
+		MaximumConnectionsPerIP:        *maximumConnectionsPerIP,
+		MaximumNewConnectionsPerMinute: *maximumNewConnectionsPerMinute,
+		NewConnectionBurst:             *newConnectionBurst,
+		MaximumSessions:                *maximumSessions,
+		MaximumSessionsPerServer:       *maximumSessionsPerServer,
+		MaximumSessionsPerIP:           *maximumSessionsPerIP,
+		AuthenticationFailureLimit:     *authenticationFailureLimit,
+		AuthenticationFailureWindow:    *authenticationFailureWindow,
+		AuthenticationBackoff:          *authenticationBackoff,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("configuration error: %v", err)
@@ -107,6 +177,19 @@ func envString(name string, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func envInt(name string, fallback int) int {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsedValue, err := strconv.ParseInt(value, 10, 31)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid %s value, using default\n", name)
+		return fallback
+	}
+	return int(parsedValue)
 }
 
 func envUint(name string, fallback uint) uint {

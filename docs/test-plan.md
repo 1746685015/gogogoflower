@@ -85,6 +85,15 @@
 - 错误 SHA-256 指纹必须在发送 REGISTER/CONNECT 前失败，不能回退明文。
 - kturn 的 TLS 控制 listener 与 UDP 数据 listener 必须能同时启动和完成配对。
 - 后续故障注入补充错误主机名、过期证书、未知 CA、截断握手和极端 TLS record 分片。
+
+### Admission and resource limits
+
+- 全局与单 IP 控制连接上限拒绝超额连接，释放后容量恢复。
+- REGISTER/CONNECT 失败达到窗口阈值后触发指数退避，成功认证清理对应操作桶。
+- 认证失败跟踪表有硬上限和空闲清理，随机来源不能造成无界内存增长。
+- 全局、单 Server 与单 Client IP session 上限返回结构化 `CAPACITY_LIMIT`，断开后名额恢复；
+  session 配额同时约束其 UDP Route 签发。
+- 每 UDP Route 的包/字节令牌桶相互隔离，超额包只计数并丢弃，不影响其他 Route。
 - x64/x86、Debug/Release 使用同一测试集合，避免仅在开发架构通过。
 
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。

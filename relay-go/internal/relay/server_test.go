@@ -350,6 +350,123 @@ func TestMissingServerReturnsPairFailed(t *testing.T) {
 	}
 }
 
+func TestAuthenticationFailuresTriggerBackoff(t *testing.T) {
+	address, stopServer := startTestServerWithConfig(t, Config{
+		MaximumPayload:              testMaximumPayload,
+		PairTimeout:                 5 * time.Second,
+		IdleTimeout:                 5 * time.Second,
+		WriteTimeout:                2 * time.Second,
+		AuthenticationFailureLimit:  2,
+		AuthenticationFailureWindow: time.Minute,
+		AuthenticationBackoff:       time.Minute,
+	})
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+	for requestID := uint64(1); requestID <= 2; requestID++ {
+		sendKeyMessage(t, connection, protocol.TypeConnect, requestID, "missing-key")
+		result := readTestMessage(t, connection)
+		if result.Type != protocol.TypePairFailed {
+			t.Fatalf("failure %d response type = %d, want TypePairFailed", requestID, result.Type)
+		}
+		if response := decodeErrorResponse(t, result); response.Code != "SERVER_UNAVAILABLE" {
+			t.Fatalf("failure %d code = %q, want SERVER_UNAVAILABLE", requestID, response.Code)
+		}
+	}
+
+	sendKeyMessage(t, connection, protocol.TypeConnect, 3, "missing-key")
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypePairFailed {
+		t.Fatalf("limited response type = %d, want TypePairFailed", result.Type)
+	}
+	if response := decodeErrorResponse(t, result); response.Code != "RATE_LIMITED" {
+		t.Fatalf("limited response code = %q, want RATE_LIMITED", response.Code)
+	}
+}
+
+func TestPerServerSessionLimitReturnsCapacityError(t *testing.T) {
+	address, stopServer := startTestServerWithConfig(t, Config{
+		MaximumPayload:           testMaximumPayload,
+		PairTimeout:              5 * time.Second,
+		IdleTimeout:              5 * time.Second,
+		WriteTimeout:             2 * time.Second,
+		MaximumSessions:          2,
+		MaximumSessionsPerServer: 1,
+	})
+	defer stopServer()
+
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	firstClient := dialTestEndpoint(t, address)
+	defer firstClient.Close()
+	secondClient := dialTestEndpoint(t, address)
+	defer secondClient.Close()
+	sendKeyMessage(t, serverConnection, protocol.TypeRegister, 1, "capacity-key")
+	_ = readTestMessage(t, serverConnection)
+	sendKeyMessage(t, firstClient, protocol.TypeConnect, 2, "capacity-key")
+	_ = readTestMessage(t, serverConnection)
+	_ = readTestMessage(t, firstClient)
+
+	sendKeyMessage(t, secondClient, protocol.TypeConnect, 3, "capacity-key")
+	result := readTestMessage(t, secondClient)
+	if result.Type != protocol.TypePairFailed {
+		t.Fatalf("capacity response type = %d, want TypePairFailed", result.Type)
+	}
+	if response := decodeErrorResponse(t, result); response.Code != "CAPACITY_LIMIT" {
+		t.Fatalf("capacity response code = %q, want CAPACITY_LIMIT", response.Code)
+	}
+}
+
+func TestPerIPSessionLimitReturnsCapacityAndRecovers(t *testing.T) {
+	address, stopServer := startTestServerWithConfig(t, Config{
+		MaximumPayload:           testMaximumPayload,
+		PairTimeout:              5 * time.Second,
+		IdleTimeout:              5 * time.Second,
+		WriteTimeout:             2 * time.Second,
+		MaximumSessions:          2,
+		MaximumSessionsPerServer: 2,
+		MaximumSessionsPerIP:     1,
+	})
+	defer stopServer()
+
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	firstClient := dialTestEndpoint(t, address)
+	secondClient := dialTestEndpoint(t, address)
+	defer secondClient.Close()
+	defer firstClient.Close()
+
+	sendKeyMessage(t, serverConnection, protocol.TypeRegister, 1, "per-ip-capacity-key")
+	_ = readTestMessage(t, serverConnection)
+	sendKeyMessage(t, firstClient, protocol.TypeConnect, 2, "per-ip-capacity-key")
+	_ = readTestMessage(t, serverConnection)
+	_ = readTestMessage(t, firstClient)
+
+	sendKeyMessage(t, secondClient, protocol.TypeConnect, 3, "per-ip-capacity-key")
+	result := readTestMessage(t, secondClient)
+	if result.Type != protocol.TypePairFailed {
+		t.Fatalf("capacity response type = %d, want TypePairFailed", result.Type)
+	}
+	if response := decodeErrorResponse(t, result); response.Code != "CAPACITY_LIMIT" {
+		t.Fatalf("capacity response code = %q, want CAPACITY_LIMIT", response.Code)
+	}
+
+	if err := firstClient.Close(); err != nil {
+		t.Fatalf("close first client: %v", err)
+	}
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeClose {
+		t.Fatalf("disconnect response type = %d, want TypeClose", result.Type)
+	}
+	sendKeyMessage(t, secondClient, protocol.TypeConnect, 4, "per-ip-capacity-key")
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypePairOK {
+		t.Fatalf("recovered server response type = %d, want TypePairOK", result.Type)
+	}
+	if result := readTestMessage(t, secondClient); result.Type != protocol.TypePairOK {
+		t.Fatalf("recovered client response type = %d, want TypePairOK", result.Type)
+	}
+}
+
 func TestPingBeforeRegistrationIsRejected(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()
@@ -564,18 +681,22 @@ func startTestServer(t *testing.T) (string, func()) {
 
 func startTestServerWithTimeouts(t *testing.T, pairTimeout time.Duration, idleTimeout time.Duration) (string, func()) {
 	t.Helper()
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen() error = %v", err)
-	}
-	relayServer, err := NewServer(Config{
-		Address:        listener.Addr().String(),
+	return startTestServerWithConfig(t, Config{
 		MaximumPayload: testMaximumPayload,
 		PairTimeout:    pairTimeout,
 		IdleTimeout:    idleTimeout,
 		WriteTimeout:   2 * time.Second,
-	}, log.New(io.Discard, "", 0))
+	})
+}
+
+func startTestServerWithConfig(t *testing.T, config Config) (string, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	config.Address = listener.Addr().String()
+	relayServer, err := NewServer(config, log.New(io.Discard, "", 0))
 	if err != nil {
 		listener.Close()
 		t.Fatalf("NewServer() error = %v", err)

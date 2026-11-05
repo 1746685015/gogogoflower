@@ -18,13 +18,27 @@ import (
 )
 
 const (
-	defaultControlAddress = "127.0.0.1:50031"
-	defaultDataAddress    = "127.0.0.1:50033"
-	defaultMaximumPayload = 64 * 1024
-	defaultPairTimeout    = 2 * time.Minute
-	defaultIdleTimeout    = 2 * time.Minute
-	defaultWriteTimeout   = 10 * time.Second
-	defaultDataRouteTTL   = 2 * time.Minute
+	defaultControlAddress                 = "127.0.0.1:50031"
+	defaultDataAddress                    = "127.0.0.1:50033"
+	defaultMaximumPayload                 = 64 * 1024
+	defaultPairTimeout                    = 2 * time.Minute
+	defaultIdleTimeout                    = 2 * time.Minute
+	defaultWriteTimeout                   = 10 * time.Second
+	defaultDataRouteTTL                   = 2 * time.Minute
+	defaultMaximumConnections             = 1024
+	defaultMaximumConnectionsPerIP        = 32
+	defaultMaximumNewConnectionsPerMinute = 120
+	defaultNewConnectionBurst             = 64
+	defaultMaximumSessions                = 4096
+	defaultMaximumSessionsPerServer       = 8
+	defaultMaximumSessionsPerIP           = 16
+	defaultAuthenticationFailureLimit     = 8
+	defaultAuthenticationFailureWindow    = time.Minute
+	defaultAuthenticationBackoff          = 5 * time.Second
+	defaultDataMaximumPacketsPerSecond    = 5000
+	defaultDataMaximumBytesPerSecond      = 10 * 1024 * 1024
+	defaultDataPacketBurst                = 1000
+	defaultDataByteBurst                  = 2 * 1024 * 1024
 )
 
 func main() {
@@ -63,6 +77,76 @@ func main() {
 		envBool("KTURN_ALLOW_INSECURE_PLAINTEXT", false),
 		"allow plaintext only on an explicit loopback listener for tests",
 	)
+	maximumConnections := flag.Int(
+		"max-connections",
+		envInt("KTURN_MAX_CONNECTIONS", defaultMaximumConnections),
+		"maximum simultaneous control connections",
+	)
+	maximumConnectionsPerIP := flag.Int(
+		"max-connections-per-ip",
+		envInt("KTURN_MAX_CONNECTIONS_PER_IP", defaultMaximumConnectionsPerIP),
+		"maximum simultaneous control connections from one IP address",
+	)
+	maximumNewConnectionsPerMinute := flag.Int(
+		"max-new-connections-per-minute",
+		envInt("KTURN_MAX_NEW_CONNECTIONS_PER_MINUTE", defaultMaximumNewConnectionsPerMinute),
+		"maximum new control connections per minute from one IP address",
+	)
+	newConnectionBurst := flag.Int(
+		"new-connection-burst",
+		envInt("KTURN_NEW_CONNECTION_BURST", defaultNewConnectionBurst),
+		"maximum immediate new control connection burst from one IP address",
+	)
+	maximumSessions := flag.Int(
+		"max-sessions",
+		envInt("KTURN_MAX_SESSIONS", defaultMaximumSessions),
+		"maximum simultaneous paired sessions",
+	)
+	maximumSessionsPerServer := flag.Int(
+		"max-sessions-per-server",
+		envInt("KTURN_MAX_SESSIONS_PER_SERVER", defaultMaximumSessionsPerServer),
+		"maximum simultaneous sessions for one registered server",
+	)
+	maximumSessionsPerIP := flag.Int(
+		"max-sessions-per-ip",
+		envInt("KTURN_MAX_SESSIONS_PER_IP", defaultMaximumSessionsPerIP),
+		"maximum simultaneous paired sessions from one client IP address",
+	)
+	authenticationFailureLimit := flag.Int(
+		"auth-failure-limit",
+		envInt("KTURN_AUTH_FAILURE_LIMIT", defaultAuthenticationFailureLimit),
+		"authentication failures allowed per IP and operation before backoff",
+	)
+	authenticationFailureWindow := flag.Duration(
+		"auth-failure-window",
+		envDuration("KTURN_AUTH_FAILURE_WINDOW", defaultAuthenticationFailureWindow),
+		"authentication failure counting window",
+	)
+	authenticationBackoff := flag.Duration(
+		"auth-backoff",
+		envDuration("KTURN_AUTH_BACKOFF", defaultAuthenticationBackoff),
+		"initial authentication retry backoff",
+	)
+	dataMaximumPacketsPerSecond := flag.Int(
+		"data-max-packets-per-second",
+		envInt("KTURN_DATA_MAX_PACKETS_PER_SECOND", defaultDataMaximumPacketsPerSecond),
+		"maximum sustained UDP packets per second for one route",
+	)
+	dataMaximumBytesPerSecond := flag.Int(
+		"data-max-bytes-per-second",
+		envInt("KTURN_DATA_MAX_BYTES_PER_SECOND", defaultDataMaximumBytesPerSecond),
+		"maximum sustained UDP bytes per second for one route",
+	)
+	dataPacketBurst := flag.Int(
+		"data-packet-burst",
+		envInt("KTURN_DATA_PACKET_BURST", defaultDataPacketBurst),
+		"maximum UDP packet burst for one route",
+	)
+	dataByteBurst := flag.Int(
+		"data-byte-burst",
+		envInt("KTURN_DATA_BYTE_BURST", defaultDataByteBurst),
+		"maximum UDP byte burst for one route",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "kturn ", log.Ldate|log.Ltime|log.LUTC)
@@ -76,20 +160,39 @@ func main() {
 		logger.Fatalf("TLS configuration error: %v", err)
 	}
 	registry := dataplane.NewRegistry()
-	dataServer, err := dataplane.NewServer(registry, logger)
+	dataServer, err := dataplane.NewServerWithConfig(
+		registry,
+		logger,
+		dataplane.ServerConfig{
+			MaximumPacketsPerSecond: *dataMaximumPacketsPerSecond,
+			MaximumBytesPerSecond:   *dataMaximumBytesPerSecond,
+			PacketBurst:             *dataPacketBurst,
+			ByteBurst:               *dataByteBurst,
+		},
+	)
 	if err != nil {
 		logger.Fatalf("data plane configuration error: %v", err)
 	}
 	controlServer, err := relay.NewServer(relay.Config{
-		Address:        *controlAddress,
-		MaximumPayload: uint32(*maximumPayload),
-		PairTimeout:    defaultPairTimeout,
-		IdleTimeout:    defaultIdleTimeout,
-		WriteTimeout:   defaultWriteTimeout,
-		DataAddress:    *dataAddress,
-		DataRouteTTL:   *dataRouteTTL,
-		DataRegistry:   registry,
-		TLSConfig:      tlsConfig,
+		Address:                        *controlAddress,
+		MaximumPayload:                 uint32(*maximumPayload),
+		PairTimeout:                    defaultPairTimeout,
+		IdleTimeout:                    defaultIdleTimeout,
+		WriteTimeout:                   defaultWriteTimeout,
+		DataAddress:                    *dataAddress,
+		DataRouteTTL:                   *dataRouteTTL,
+		DataRegistry:                   registry,
+		TLSConfig:                      tlsConfig,
+		MaximumConnections:             *maximumConnections,
+		MaximumConnectionsPerIP:        *maximumConnectionsPerIP,
+		MaximumNewConnectionsPerMinute: *maximumNewConnectionsPerMinute,
+		NewConnectionBurst:             *newConnectionBurst,
+		MaximumSessions:                *maximumSessions,
+		MaximumSessionsPerServer:       *maximumSessionsPerServer,
+		MaximumSessionsPerIP:           *maximumSessionsPerIP,
+		AuthenticationFailureLimit:     *authenticationFailureLimit,
+		AuthenticationFailureWindow:    *authenticationFailureWindow,
+		AuthenticationBackoff:          *authenticationBackoff,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("control plane configuration error: %v", err)
@@ -150,6 +253,19 @@ func envString(name string, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func envInt(name string, fallback int) int {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsedValue, err := strconv.ParseInt(value, 10, 31)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid %s value, using default\n", name)
+		return fallback
+	}
+	return int(parsedValue)
 }
 
 func envUint(name string, fallback uint) uint {
