@@ -26,9 +26,9 @@ Direct COM Transport 路径更短、端口更少，也减少 XML 改写和本地
 流程的课程验收价值，也受 Windows API 可用性限制。目标架构应保留 Direct COM 作为首选后端，
 同时补充经过加固的 Loopback Bridge 兼容后端，而不是退回只有一种实现。
 
-公网部署的最大阻塞项不是 KCP，而是控制面仍为明文 TCP。当前 KCP DATA 已有端到端 AEAD，
-但 pairing KEY、invitation、权限/任务消息以及 TCP fallback 仍未获得 TLS 保护。TLS 和 Relay
-身份验证完成前，不得把控制端口直接暴露到不可信公网。
+控制面已从明文 TCP 升级为 Go TLS + Win32 Schannel，pairing KEY、invitation、权限/任务消息和
+TCP fallback 均在 TLS 内传输。当前公网阻塞项已转为长期设备身份、一次性配对令牌、限速/配额、
+证书运维和独立双机验收；这些完成前仍不得把控制端口直接暴露到不可信公网。
 
 ## 2. 当前基线：必须保留的优势
 
@@ -107,18 +107,18 @@ TCP/KCP 选择、恢复和指标仍散布在 session/controller 生命周期中�
 
 #### 4.1 控制面 TLS 与 Relay 身份
 
-当前缺口：`RDSRelayConnection` 和 Go Relay 使用明文 TCP。KCP DATA 加密不能保护 pairing KEY、
-invitation、任务消息和 TCP fallback。
+本阶段核心实现已完成；剩余项主要是更完整的证书故障注入、TLS 版本遥测和独立公网验收。
 
-- [ ] Go Relay/kturn 使用 `crypto/tls` 包装控制 listener。
-- [ ] 公网模式缺少证书或私钥时拒绝启动，不允许静默退回明文。
-- [ ] Win32 使用 Schannel 建立 TLS，并把实际 Relay DNS 名称作为 target name/SNI。
-- [ ] 校验证书链、有效期、服务器认证用途、撤销状态和 SAN/hostname。
-- [ ] 禁止“忽略证书错误继续连接”的生产开关。
-- [ ] TLS 成功前禁止发送 `REGISTER`、`CONNECT`、KEY 或 invitation。
-- [ ] TCP fallback 必须运行在 TLS 连接内，禁止 TLS 失败后降级为明文。
+- [x] Go Relay/kturn 使用 `crypto/tls` 包装控制 listener。
+- [x] 公网模式缺少证书或私钥时拒绝启动，不允许静默退回明文。
+- [x] Win32 使用 Schannel 建立 TLS，并把实际 Relay DNS 名称作为 target name/SNI。
+- [x] 生产模式校验证书链、有效期、服务器认证用途、撤销状态和 SAN/hostname。
+- [x] 禁止“忽略证书错误继续连接”的生产开关；测试模式仅允许精确 SHA-256 叶证书固定。
+- [x] TLS 成功前禁止发送 `REGISTER`、`CONNECT`、KEY 或 invitation。
+- [x] TCP fallback 必须运行在 TLS 连接内，禁止 TLS 失败后降级为明文。
 - [ ] 协议日志记录 TLS 版本和匿名证书指纹，不记录会话密钥或完整证书内容。
-- [ ] 自动测试覆盖正确证书、错误主机名、过期证书、未知 CA、截断握手和 TLS 后帧分片。
+- [ ] 自动测试已覆盖正确证书、缺证书、错误指纹和 TLS 后帧；仍需错误主机名、过期证书、
+      未知 CA、截断握手和极端 TLS 分片故障注入。
 - [ ] 独立公网环境验证 TLS 1.3；如保留 TLS 1.2，单独记录兼容原因和配置边界。
 
 验收门禁：抓包看不到 KEY、invitation、任务 payload 或 TCP fallback RDP 明文；错误证书全部
@@ -312,7 +312,7 @@ permission / heartbeat / recovery / fallback / close / task metadata
 
 ### Phase G1：公网安全门禁
 
-- [ ] 完成 Schannel ↔ Go TLS、证书/hostname 验证和 TLS/TCP fallback。
+- [x] 完成 Schannel ↔ Go TLS、证书/hostname 验证和 TLS/TCP fallback 核心链路。
 - [ ] 完成随机一次性配对令牌、失败限速和公网资源配额。
 - [ ] 门禁：控制面抓包无明文，错误证书 fail closed，UDP 禁用时可安全 fallback。
 

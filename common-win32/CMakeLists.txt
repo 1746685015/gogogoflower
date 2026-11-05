@@ -31,6 +31,7 @@ add_library(remote_relay STATIC
 	src/relay_protocol.cpp
 	src/task_audit.cpp
 	src/task_protocol.cpp
+	src/tls_client_stream.cpp
 	src/udp_envelope.cpp
 )
 
@@ -41,7 +42,7 @@ target_include_directories(remote_relay
 
 target_compile_definitions(remote_relay PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_relay PUBLIC Bcrypt Ws2_32 PRIVATE kcp_vendor)
+target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Secur32 Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
 	src/file_task_controller.cpp

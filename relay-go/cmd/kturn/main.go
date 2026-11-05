@@ -14,6 +14,7 @@ import (
 
 	"github.com/1746685015/gogogoflower/relay-go/internal/dataplane"
 	"github.com/1746685015/gogogoflower/relay-go/internal/relay"
+	"github.com/1746685015/gogogoflower/relay-go/internal/securetransport"
 )
 
 const (
@@ -47,9 +48,33 @@ func main() {
 		envDuration("KTURN_DATA_ROUTE_TTL", defaultDataRouteTTL),
 		"UDP data route lifetime",
 	)
+	tlsCertificate := flag.String(
+		"tls-cert",
+		envString("KTURN_CONTROL_TLS_CERT", ""),
+		"PEM server certificate for the TLS control listener",
+	)
+	tlsPrivateKey := flag.String(
+		"tls-key",
+		envString("KTURN_CONTROL_TLS_KEY", ""),
+		"PEM private key for the TLS control listener",
+	)
+	allowInsecurePlaintext := flag.Bool(
+		"allow-insecure-plaintext",
+		envBool("KTURN_ALLOW_INSECURE_PLAINTEXT", false),
+		"allow plaintext only on an explicit loopback listener for tests",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "kturn ", log.Ldate|log.Ltime|log.LUTC)
+	tlsConfig, err := securetransport.LoadServerConfig(
+		*tlsCertificate,
+		*tlsPrivateKey,
+		*allowInsecurePlaintext,
+		*controlAddress,
+	)
+	if err != nil {
+		logger.Fatalf("TLS configuration error: %v", err)
+	}
 	registry := dataplane.NewRegistry()
 	dataServer, err := dataplane.NewServer(registry, logger)
 	if err != nil {
@@ -64,6 +89,7 @@ func main() {
 		DataAddress:    *dataAddress,
 		DataRouteTTL:   *dataRouteTTL,
 		DataRegistry:   registry,
+		TLSConfig:      tlsConfig,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("control plane configuration error: %v", err)
@@ -82,7 +108,9 @@ func main() {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	logger.Print("development transport: the control plane is not TLS yet; keep listeners on trusted networks")
+	if tlsConfig == nil {
+		logger.Print("test-only plaintext control listener enabled on loopback")
+	}
 	errorsChannel := make(chan error, 2)
 	go func() {
 		errorsChannel <- controlServer.ListenAndServe(ctx)
@@ -101,6 +129,19 @@ func main() {
 		logger.Fatalf("kturn stopped with error: %v", secondError)
 	}
 	logger.Print("kturn stopped")
+}
+
+func envBool(name string, fallback bool) bool {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsedValue, err := strconv.ParseBool(value)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid %s value, using default\n", name)
+		return fallback
+	}
+	return parsedValue
 }
 
 func envString(name string, fallback string) string {

@@ -1,0 +1,56 @@
+/*
+ * File: tls_client_stream_tests.cpp
+ * Purpose: Verify strict Relay TLS certificate fingerprint parsing.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <windows.h>
+
+#include <cstdint>
+#include <iostream>
+#include <string>
+
+#include "remote/tls_client_stream.h"
+
+namespace
+{
+int Fail(const std::string &message)
+{
+	std::cerr << "FAILED: " << message << '\n';
+	return 1;
+}
+}
+
+int wmain()
+{
+	remote::RDSTlsCertificateSha256 fingerprint = {};
+	const std::wstring compact =
+		L"000102030405060708090A0B0C0D0E0F"
+		L"101112131415161718191A1B1C1D1E1F";
+	if (!remote::ParseTlsCertificateSha256(compact, &fingerprint))
+		return Fail("a valid compact fingerprint was rejected");
+	for (std::size_t index = 0; index < fingerprint.size(); ++index)
+	{
+		if (fingerprint[index] != static_cast<std::uint8_t>(index))
+			return Fail("a compact fingerprint was decoded incorrectly");
+	}
+
+	const std::wstring separated =
+		L"00:01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:"
+		L"10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f";
+	if (!remote::ParseTlsCertificateSha256(separated, &fingerprint))
+		return Fail("a valid separated fingerprint was rejected");
+	if (remote::ParseTlsCertificateSha256(L"0011", &fingerprint))
+		return Fail("a short fingerprint was accepted");
+	if (remote::ParseTlsCertificateSha256(
+		L"GG0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F",
+		&fingerprint))
+	{
+		return Fail("a non-hexadecimal fingerprint was accepted");
+	}
+	if (remote::ParseTlsCertificateSha256(compact, nullptr))
+		return Fail("a null output pointer was accepted");
+
+	std::cout << "TLS client stream tests passed.\n";
+	return 0;
+}

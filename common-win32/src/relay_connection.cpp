@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "remote/relay_protocol.h"
+#include "remote/tls_client_stream.h"
 
 namespace
 {
@@ -126,9 +127,49 @@ bool IsValidKey(const std::wstring &key)
 	return true;
 }
 
-std::wstring NetworkErrorMessage(const wchar_t *operation, int errorCode)
+std::wstring OperationErrorMessage(const wchar_t *operation, int errorCode)
 {
-	return std::wstring(operation) + L" failed with Winsock error " + std::to_wstring(errorCode) + L".";
+	return std::wstring(operation) + L" failed with error code " + std::to_wstring(errorCode) + L".";
+}
+
+int LoadTlsClientOptions(
+	const std::wstring &host,
+	remote::RDSTlsClientOptions *options)
+{
+	if (host.empty() || options == nullptr)
+		return ERROR_INVALID_PARAMETER;
+
+	*options = remote::RDSTlsClientOptions();
+	options->serverName = host;
+	SetLastError(ERROR_SUCCESS);
+	const DWORD requiredSize = GetEnvironmentVariableW(
+		L"RDS_RELAY_CERT_SHA256",
+		nullptr,
+		0);
+	if (requiredSize == 0)
+	{
+		return GetLastError() == ERROR_ENVVAR_NOT_FOUND
+			? ERROR_SUCCESS
+			: ERROR_INVALID_DATA;
+	}
+
+	std::vector<wchar_t> value(requiredSize);
+	const DWORD copiedSize = GetEnvironmentVariableW(
+		L"RDS_RELAY_CERT_SHA256",
+		value.data(),
+		static_cast<DWORD>(value.size()));
+	if (copiedSize == 0 || copiedSize >= value.size())
+		return ERROR_INVALID_DATA;
+
+	const std::wstring fingerprint(value.data(), copiedSize);
+	if (!remote::ParseTlsCertificateSha256(
+		fingerprint,
+		&options->pinnedCertificateSha256))
+	{
+		return ERROR_INVALID_DATA;
+	}
+	options->trustMode = remote::RDSTlsTrustMode::PinnedCertificateTlsTrustMode;
+	return ERROR_SUCCESS;
 }
 }
 
@@ -245,6 +286,8 @@ private:
 	std::wstring m_host;
 	std::uint16_t m_port;
 	std::wstring m_key;
+	RDSTlsClientOptions m_tlsOptions;
+	RDSTlsClientStream m_tlsStream;
 	std::atomic<std::uint64_t> m_nextRequestId;
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
@@ -269,6 +312,8 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_host()
 	, m_port(0)
 	, m_key()
+	, m_tlsOptions()
+	, m_tlsStream()
 	, m_nextRequestId(1)
 	, m_paired(false)
 	, m_sessionId()
@@ -297,11 +342,18 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 		return ERROR_BUSY;
 	if (m_worker.joinable())
 		m_worker.join();
+	m_tlsStream.reset();
+
+	RDSTlsClientOptions tlsOptions;
+	const int tlsOptionsResult = LoadTlsClientOptions(host, &tlsOptions);
+	if (tlsOptionsResult != ERROR_SUCCESS)
+		return tlsOptionsResult;
 
 	m_role = role;
 	m_host = host;
 	m_port = port;
 	m_key = key;
+	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
 	m_paired.store(false);
 	m_sessionId.fill(0);
@@ -325,6 +377,8 @@ void RDSRelayConnection::RDSRelayConnectionData::stop()
 	closeSocket();
 	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
 		m_worker.join();
+	if (!m_running.load())
+		m_tlsStream.reset();
 	m_running.store(false);
 }
 
@@ -507,7 +561,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 	{
 		notify(
 			RDSRelayEventType::ErrorRelayEventType,
-			NetworkErrorMessage(L"WSAStartup", result));
+			OperationErrorMessage(L"WSAStartup", result));
 		m_running.store(false);
 		return;
 	}
@@ -515,8 +569,14 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 	result = connectSocket();
 	if (result == ERROR_SUCCESS && !m_stopRequested.load())
 	{
-		notify(RDSRelayEventType::ConnectedRelayEventType, L"TCP connection established.");
-		result = sendHandshake();
+		result = m_tlsStream.start(socketValue(), m_tlsOptions);
+		if (result == ERROR_SUCCESS)
+		{
+			notify(
+				RDSRelayEventType::ConnectedRelayEventType,
+				L"Authenticated TLS connection established.");
+			result = sendHandshake();
+		}
 	}
 	if (result == ERROR_SUCCESS && !m_stopRequested.load())
 		result = eventLoop();
@@ -525,9 +585,13 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 	{
 		notify(
 			RDSRelayEventType::ErrorRelayEventType,
-			NetworkErrorMessage(L"Relay connection", result));
+			OperationErrorMessage(L"Relay connection", result));
 	}
 
+	{
+		std::lock_guard<std::mutex> lock(m_sendMutex);
+		m_tlsStream.reset();
+	}
 	closeSocket();
 	m_paired.store(false);
 	WSACleanup();
@@ -664,13 +728,18 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 
 		fd_set readSet;
 		FD_ZERO(&readSet);
-		FD_SET(currentSocket, &readSet);
-		timeval timeout = {SELECT_INTERVAL_SECONDS, 0};
-		const int selection = select(0, &readSet, nullptr, nullptr, &timeout);
-		if (selection == SOCKET_ERROR)
-			return WSAGetLastError();
+		int selection = 0;
+		if (!m_tlsStream.hasBufferedData())
+		{
+			FD_SET(currentSocket, &readSet);
+			timeval timeout = {SELECT_INTERVAL_SECONDS, 0};
+			selection = select(0, &readSet, nullptr, nullptr, &timeout);
+			if (selection == SOCKET_ERROR)
+				return WSAGetLastError();
+		}
 
-		if (selection > 0 && FD_ISSET(currentSocket, &readSet))
+		if (m_tlsStream.hasBufferedData()
+			|| (selection > 0 && FD_ISSET(currentSocket, &readSet)))
 		{
 			RDSRelayFrame frame;
 			int result = receiveFrame(&frame);
@@ -872,29 +941,9 @@ int RDSRelayConnection::RDSRelayConnectionData::receiveFrame(RDSRelayFrame *fram
 int RDSRelayConnection::RDSRelayConnectionData::sendAll(
 	const std::vector<std::uint8_t> &data)
 {
-	std::size_t totalSent = 0;
-	while (totalSent < data.size() && !m_stopRequested.load())
-	{
-		const SOCKET currentSocket = socketValue();
-		if (currentSocket == INVALID_SOCKET)
-			return WSAENOTSOCK;
-
-		const std::size_t remaining = data.size() - totalSent;
-		const int chunkSize = static_cast<int>((std::min<std::size_t>)(
-			remaining,
-			static_cast<std::size_t>((std::numeric_limits<int>::max)())));
-		const int sent = send(
-			currentSocket,
-			reinterpret_cast<const char *>(data.data() + totalSent),
-			chunkSize,
-			0);
-		if (sent == SOCKET_ERROR)
-			return WSAGetLastError();
-		if (sent == 0)
-			return WSAECONNRESET;
-		totalSent += static_cast<std::size_t>(sent);
-	}
-	return m_stopRequested.load() ? WSA_OPERATION_ABORTED : ERROR_SUCCESS;
+	if (m_stopRequested.load())
+		return WSA_OPERATION_ABORTED;
+	return m_tlsStream.sendAll(data.data(), data.size());
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::receiveAll(
@@ -904,29 +953,9 @@ int RDSRelayConnection::RDSRelayConnectionData::receiveAll(
 	if (data == nullptr && size > 0)
 		return WSAEINVAL;
 
-	std::size_t totalReceived = 0;
-	while (totalReceived < size && !m_stopRequested.load())
-	{
-		const SOCKET currentSocket = socketValue();
-		if (currentSocket == INVALID_SOCKET)
-			return WSAENOTSOCK;
-
-		const std::size_t remaining = size - totalReceived;
-		const int chunkSize = static_cast<int>((std::min<std::size_t>)(
-			remaining,
-			static_cast<std::size_t>((std::numeric_limits<int>::max)())));
-		const int received = recv(
-			currentSocket,
-			reinterpret_cast<char *>(data + totalReceived),
-			chunkSize,
-			0);
-		if (received == SOCKET_ERROR)
-			return WSAGetLastError();
-		if (received == 0)
-			return WSAECONNRESET;
-		totalReceived += static_cast<std::size_t>(received);
-	}
-	return m_stopRequested.load() ? WSA_OPERATION_ABORTED : ERROR_SUCCESS;
+	if (m_stopRequested.load())
+		return WSA_OPERATION_ABORTED;
+	return m_tlsStream.receiveAll(data, size);
 }
 
 SOCKET RDSRelayConnection::RDSRelayConnectionData::socketValue() const

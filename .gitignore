@@ -15,3 +15,5 @@ obj/
 *.part
 relay-go/relay
 relay-go/relay.exe
+relay-go/kturn
+relay-go/kturn.exe

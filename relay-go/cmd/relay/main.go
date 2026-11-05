@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/1746685015/gogogoflower/relay-go/internal/relay"
+	"github.com/1746685015/gogogoflower/relay-go/internal/securetransport"
 )
 
 const (
@@ -39,15 +40,40 @@ func main() {
 		envDuration("RELAY_PAIR_TIMEOUT", defaultPairTimeout),
 		"maximum time a registered server waits for pairing",
 	)
+	tlsCertificate := flag.String(
+		"tls-cert",
+		envString("RELAY_TLS_CERT", ""),
+		"PEM server certificate for the TLS control listener",
+	)
+	tlsPrivateKey := flag.String(
+		"tls-key",
+		envString("RELAY_TLS_KEY", ""),
+		"PEM private key for the TLS control listener",
+	)
+	allowInsecurePlaintext := flag.Bool(
+		"allow-insecure-plaintext",
+		envBool("RELAY_ALLOW_INSECURE_PLAINTEXT", false),
+		"allow plaintext only on an explicit loopback listener for tests",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "relay ", log.Ldate|log.Ltime|log.LUTC)
+	tlsConfig, err := securetransport.LoadServerConfig(
+		*tlsCertificate,
+		*tlsPrivateKey,
+		*allowInsecurePlaintext,
+		*address,
+	)
+	if err != nil {
+		logger.Fatalf("TLS configuration error: %v", err)
+	}
 	relayServer, err := relay.NewServer(relay.Config{
 		Address:        *address,
 		MaximumPayload: uint32(*maximumPayload),
 		PairTimeout:    *pairTimeout,
 		IdleTimeout:    *idleTimeout,
 		WriteTimeout:   defaultWriteTimeout,
+		TLSConfig:      tlsConfig,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("configuration error: %v", err)
@@ -60,6 +86,19 @@ func main() {
 		logger.Fatalf("relay stopped with error: %v", err)
 	}
 	logger.Print("relay stopped")
+}
+
+func envBool(name string, fallback bool) bool {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback
+	}
+	parsedValue, err := strconv.ParseBool(value)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid %s value, using default\n", name)
+		return fallback
+	}
+	return parsedValue
 }
 
 func envString(name string, fallback string) string {

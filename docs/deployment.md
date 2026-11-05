@@ -9,15 +9,25 @@ cd relay-go
 go test ./...
 go vet ./...
 go build -o relay.exe ./cmd/relay
+go run ./cmd/testcert -output-directory ../out/dev-tls
 ```
 
 2. 仅监听回环地址：
 
 ```powershell
+$env:RELAY_TLS_CERT = "../out/dev-tls/relay-test-cert.pem"
+$env:RELAY_TLS_KEY = "../out/dev-tls/relay-test-key.pem"
+$env:RDS_RELAY_CERT_SHA256 = (Get-Content ../out/dev-tls/relay-test-cert.sha256 -Raw).Trim()
 ./relay.exe -address 127.0.0.1:39090
 ```
 
-可使用 `-pair-timeout` 和 `-idle-timeout` 调整配对等待及连接空闲截止时间。生产参数必须结合真实弱网测试，不应通过无限放大超时掩盖失效连接。
+`cmd/testcert` 只生成 24 小时本机测试材料，私钥不得提交、复制到公网主机或用于生产。生产 Relay 使用
+受信任 CA 签发且 SAN 匹配用户输入域名的证书，不设置 `RDS_RELAY_CERT_SHA256`。可使用 `-tls-cert`、
+`-tls-key`、`-pair-timeout` 和 `-idle-timeout` 调整配置；生产参数必须结合真实弱网测试。
+
+Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext` 仅供显式回环测试且 Win32 客户端
+不会降级连接，生产部署不得设置该选项。kturn 对应环境变量为 `KTURN_CONTROL_TLS_CERT` 和
+`KTURN_CONTROL_TLS_KEY`。
 
 3. 用 Ctrl+C 停止；服务通过 Context 关闭 listener 和活动连接。
 
@@ -64,7 +74,7 @@ M5 授权任务通道的使用规则：
 
 当前版本禁止直接公网部署。必须先完成：
 
-- TLS 和服务端身份校验。
+- 已完成 TLS 和 Relay 服务端身份校验；仍需真实公网证书续期、告警和双机验收。
 - Client/Server 身份认证、凭据轮换和撤销。
 - 速率/连接数限制与审计。
 - 被控端授权 UI 和立即断开。

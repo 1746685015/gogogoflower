@@ -41,6 +41,14 @@ target_compile_options(relay_protocol_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(relay_protocol_tests PRIVATE remote_relay)
 add_test(NAME relay_protocol_tests COMMAND relay_protocol_tests)
 
+add_executable(tls_client_stream_tests
+	tests/protocol/tls_client_stream_tests.cpp
+)
+target_compile_definitions(tls_client_stream_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(tls_client_stream_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(tls_client_stream_tests PRIVATE remote_relay)
+add_test(NAME tls_client_stream_tests COMMAND tls_client_stream_tests)
+
 add_executable(udp_envelope_tests
 	tests/protocol/udp_envelope_tests.cpp
 )

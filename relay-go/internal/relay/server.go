@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ type Config struct {
 	DataAddress    string
 	DataRouteTTL   time.Duration
 	DataRegistry   *dataplane.Registry
+	TLSConfig      *tls.Config
 }
 
 type KeyRequest struct {
@@ -85,6 +87,12 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	if config.WriteTimeout <= 0 {
 		return nil, errors.New("write timeout must be greater than zero")
 	}
+	if config.TLSConfig != nil {
+		if config.TLSConfig.MinVersion < tls.VersionTLS12 {
+			return nil, errors.New("TLS 1.2 or newer is required")
+		}
+		config.TLSConfig = config.TLSConfig.Clone()
+	}
 	dataConfigured := config.DataRegistry != nil || config.DataAddress != "" || config.DataRouteTTL != 0
 	if dataConfigured {
 		if config.DataRegistry == nil {
@@ -113,6 +121,9 @@ func (server *Server) ListenAndServe(ctx context.Context) error {
 	listener, err := net.Listen("tcp", server.config.Address)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", server.config.Address, err)
+	}
+	if server.config.TLSConfig != nil {
+		listener = tls.NewListener(listener, server.config.TLSConfig.Clone())
 	}
 	return server.Serve(ctx, listener)
 }

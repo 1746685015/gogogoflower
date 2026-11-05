@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $relayDirectory = Join-Path $repositoryRoot "relay-go"
@@ -24,6 +25,10 @@ if (-not (Test-Path -LiteralPath $probeExecutable))
 }
 $goCommand = Get-Command go -ErrorAction Stop
 New-Item -ItemType Directory -Path $resultDirectory -Force | Out-Null
+$tlsMaterial = New-RDSRelayTestTlsMaterial `
+	-GoExecutable $goCommand.Source `
+	-RelayDirectory $relayDirectory `
+	-OutputDirectory (Join-Path $resultDirectory "tls")
 Push-Location $relayDirectory
 try
 {
@@ -39,8 +44,14 @@ finally
 }
 
 $relayProcess = $null
+$previousRelayCertificate = $env:RELAY_TLS_CERT
+$previousRelayPrivateKey = $env:RELAY_TLS_KEY
+$previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
 try
 {
+	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
+	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
+	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 	$relayProcess = Start-Process `
 		-FilePath $relayExecutable `
 		-ArgumentList "-address", "127.0.0.1:$Port", "-pair-timeout", "30s" `
@@ -66,4 +77,7 @@ finally
 	{
 		Stop-Process -Id $relayProcess.Id -Force
 	}
+	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_CERT" -Value $previousRelayCertificate
+	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
+	Restore-RDSEnvironmentVariable -Name "RDS_RELAY_CERT_SHA256" -Value $previousRelayFingerprint
 }

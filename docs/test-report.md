@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-11-05（Asia/Shanghai）
+测试日期：2026-11-06（Asia/Shanghai）
 
 ## 环境
 
@@ -14,7 +14,7 @@
 
 | 测试 | 结果 | 说明 |
 | --- | --- | --- |
-| `go test ./...` | PASS | protocol、session、relay |
+| `go test ./...` | PASS | protocol、session、relay、securetransport |
 | `go test -count=3 ./...` | PASS | 新增生命周期测试连续执行三轮 |
 | Protocol fuzz 10s | PASS | 约 155 万次执行，无崩溃 |
 | `go vet ./...` | PASS | 无报告 |
@@ -25,10 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
-| x64 Debug CTest | PASS | 17/17；包含 HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
-| x86 Debug CTest | PASS | 17/17；与 x64 使用相同协议与加密向量 |
-| x64 Release CTest | PASS | 17/17 |
-| x86 Release CTest | PASS | 17/17 |
+| x64 Debug CTest | PASS | 18/18；新增 Schannel 指纹解析，包含 HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
+| x86 Debug CTest | PASS | 18/18；与 x64 使用相同协议、TLS 指纹和加密向量 |
+| x64 Release CTest | PASS | 18/18 |
+| x86 Release CTest | PASS | 18/18 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -40,7 +40,8 @@
 | Relay TCP half-close | PASS | 对端收到 CLOSE |
 | Relay repeated lifecycle | PASS | 连续 20 轮 |
 | C++ Relay protocol unit tests | PASS | 正常帧、错误 magic/version/type/length、截断帧 |
-| C++ ↔ Go Relay integration | PASS | x64/x86 双端真实 TCP 注册与配对 |
+| C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
+| C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |
 | RDP transport unit | PASS | buffer、待定/缓冲读取、异步完成和关闭契约 |
 | Relay invitation authorization | PASS | Server 转发；Client 伪造返回 `NOT_AUTHORIZED` |
@@ -83,7 +84,7 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - 三个以上 Viewer 和长时间多人压力。
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
-- 控制面 TLS、长期设备身份、密码协议独立审计和跨实现互操作。
+- 生产 CA 公网证书/续期、长期设备身份、密码协议独立审计和跨实现互操作。
 - 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
 - 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
 - Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。

@@ -16,6 +16,7 @@
 | Viewer COM 创建与本机 invitation 接受 | Verified on this machine | x64/x86 回环探针 |
 | Client/Server 原生图形 UI | Verified on this machine | x64/x86 启停烟测、后台 Relay 联调 |
 | C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
+| TLS 控制面与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Win32 Schannel、系统信任/测试证书固定、错误指纹拒绝 |
 | kturn UDP/KCP 数据面 | Verified core | 认证 Route、官方 KCP、AES-256-GCM、重放窗口、丢包下 128 KiB 双向流 |
 | E2E 临时密钥认证 | Verified core / UI acceptance pending | P-256 commit/reveal、人工六位码、HKDF 方向密钥、确认 MAC；独立安全评审待完成 |
 | Relay 承载真实 RDP 字节流 | Verified on this machine | 自定义 transport 单元测试、双进程探针、三轮 UI 闭环 |
@@ -56,11 +57,18 @@ cd relay-go
 go test ./...
 go vet ./...
 go build ./cmd/relay
-./relay.exe -address 127.0.0.1:39090
+go run ./cmd/testcert -output-directory ../out/dev-tls
+./relay.exe -address 127.0.0.1:39090 `
+  -tls-cert ../out/dev-tls/relay-test-cert.pem `
+  -tls-key ../out/dev-tls/relay-test-key.pem
 ```
 
-默认仅监听回环地址。公网使用前必须增加服务端身份认证和传输加密，不能把配对 KEY 当作唯一安全边界。
-即使 kturn 数据面已经端到端加密，当前控制连接仍不是 TLS，不能据此直接暴露到公网。
+Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝启动。Win32 端默认使用 Schannel
+系统信任、主机名、有效期、服务器用途和撤销检查；上面的自签名证书只能用于本机测试，自动化脚本会通过
+`RDS_RELAY_CERT_SHA256` 固定其精确 SHA-256 指纹。生产环境禁止使用测试证书或测试指纹模式。
+
+TLS 已消除控制面明文，但配对 KEY 仍只是查找凭证。长期设备身份、一次性令牌、限速/配额和公网双机
+验收未完成前，仍不能直接把当前版本作为公网产品部署。
 
 ## 构建 Windows 原型
 
@@ -98,6 +106,7 @@ cmake --build --preset windows-x86-release
 ```powershell
 ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
 ./tools/test-relay-integration.ps1
+./tools/test-kturn-control-integration.ps1
 ./tools/test-ui-smoke.ps1
 ./tools/test-rdp-transport-integration.ps1
 ./tools/test-ui-rdp-integration.ps1 -Iterations 3
@@ -108,7 +117,10 @@ ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
 ./tools/check-vs-remote-debug.ps1 -SkipDebuggerCheck
 ```
 
-Relay 联调脚本会构建并启动本机 Go Relay，以独立 Server/Client 完成真实 TCP 配对。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、已认证参与者、控制授权/撤回和优雅退出，并连续运行三轮。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
+Relay 联调脚本会生成短期测试证书并启动本机 Go Relay，以独立 Server/Client 完成真实 TLS 配对；
+同时验证无证书启动和错误证书指纹均 fail closed。kturn 脚本验证 TLS 控制 listener 与 UDP 数据 listener
+可同时启动。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、
+已认证参与者、控制授权/撤回和优雅退出。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
 
 ## M3 可视证据
 

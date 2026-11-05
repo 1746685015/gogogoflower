@@ -131,6 +131,6 @@
 | HKDF 方向密钥与 AES-256-GCM | Verified on this machine | RFC 5869/独立 AEAD 向量、篡改测试 |
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
-| 控制面 TLS 与 Relay 身份 | Not Started | 公网部署阻塞项 |
+| 控制面 TLS 与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Schannel、缺证书/错误指纹 fail closed；公网 CA 双机验收待完成 |
 | 长期端点身份/PAKE 与独立密码审计 | Not Started | 人工 SAS 不能替代该项 |
 | 真实双机 RDP/KCP 与弱网长稳 | Not Started | 需要外部环境验收 |

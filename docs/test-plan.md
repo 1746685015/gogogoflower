@@ -76,6 +76,15 @@
 - commitment/confirmation 篡改和任一端人工拒绝时，不启动 KCP、不释放数据密钥。
 - Go Relay 对四种密钥交换消息只做方向/会话/长度检查并原样转发。
 - 本机真实 UDP Relay 上执行 128 KiB 双向 KCP 字节流，并周期性丢弃 DATA 包验证恢复。
+
+### TLS control plane
+
+- Relay/kturn 缺少证书、只提供证书或只提供私钥时必须拒绝启动。
+- `-allow-insecure-plaintext` 只允许显式回环地址，非回环地址必须拒绝。
+- Win32 Schannel 使用正确的短期测试证书指纹完成注册、配对和双向帧。
+- 错误 SHA-256 指纹必须在发送 REGISTER/CONNECT 前失败，不能回退明文。
+- kturn 的 TLS 控制 listener 与 UDP 数据 listener 必须能同时启动和完成配对。
+- 后续故障注入补充错误主机名、过期证书、未知 CA、截断握手和极端 TLS record 分片。
 - x64/x86、Debug/Release 使用同一测试集合，避免仅在开发架构通过。
 
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
@@ -90,7 +99,7 @@ Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执�
 - 100 MiB/1 GiB 文件、断网后跨连接 resume、磁盘配额/磁盘满故障注入。
 - 人工核对画面持续刷新和真实鼠标/键盘输入。
 - 两端人工比对 SAS 后的真实 RDP 画面、拒绝路径和恶意 Relay/错误码注入。
-- 控制面 TLS、证书主机名验证与密钥轮换故障注入。
+- 生产 CA 的证书主机名/续期验收、TLS 截断/过期/未知 CA 故障注入与密钥轮换。
 - W0-W5 弱网档位、资源增长和干净环境复现。
 
 每次正式测试记录日期、commit、系统、架构、命令、退出码和未通过项，不只保存成功截图。

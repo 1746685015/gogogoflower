@@ -2,7 +2,10 @@
 
 ## 传输与字节序
 
-- TCP 字节流。
+- TLS 1.2 或更高版本承载的 TCP 字节流；应用层不允许在 TLS 握手成功前发送任何帧。
+- Go Relay/kturn 缺少证书或私钥时默认拒绝启动。仅测试可显式允许回环明文，Win32 正式连接不提供明文回退。
+- Win32 默认由 Schannel 使用实际 Relay 主机名完成 SNI、系统证书链、有效期、服务器用途、撤销和
+  SAN/hostname 校验。本机自动化可通过 `RDS_RELAY_CERT_SHA256` 精确固定短期测试证书；该模式不用于生产。
 - 所有多字节整数使用网络字节序（big endian）。
 - 每条消息由 36 字节固定头和 payload 组成。
 - 当前最大 payload 默认 65,536 字节，启动参数可降低或调整。
@@ -154,4 +157,5 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 - kturn 只解析外层 Route，不终止 KCP、不解析 RDP 字节流。
 - kturn KCP payload 已使用经临时 P-256 ECDH、commit/reveal、人工 SAS 和确认 MAC 建立的
   E2E AES-256-GCM；绑定 HMAC 仍只用于 UDP Route 绑定，未复用为数据密钥。
-- 控制协议尚未提供 TLS；当前 kturn 仅限本机/可信实验网络，禁止直接公网部署。
+- 控制协议已由 TLS 1.2+ 保护，并在证书错误时 fail closed；长期设备身份、一次性配对令牌、限速/配额和
+  公网双机验收仍未完成，因此当前版本仍不能直接作为公网产品部署。

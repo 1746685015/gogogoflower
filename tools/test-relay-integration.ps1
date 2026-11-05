@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $relayDirectory = Join-Path $repositoryRoot "relay-go"
@@ -34,6 +35,10 @@ if ($invalidKeyExitCode -ne 4)
 
 $goCommand = Get-Command go -ErrorAction Stop
 New-Item -ItemType Directory -Path $resultDirectory -Force | Out-Null
+$tlsMaterial = New-RDSRelayTestTlsMaterial `
+	-GoExecutable $goCommand.Source `
+	-RelayDirectory $relayDirectory `
+	-OutputDirectory (Join-Path $resultDirectory "tls")
 
 Push-Location $relayDirectory
 try
@@ -51,8 +56,24 @@ finally
 
 $relayProcess = $null
 $serverProcess = $null
+$previousRelayCertificate = $env:RELAY_TLS_CERT
+$previousRelayPrivateKey = $env:RELAY_TLS_KEY
+$previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
+$previousPlaintextOption = $env:RELAY_ALLOW_INSECURE_PLAINTEXT
 try
 {
+	Remove-Item Env:RELAY_TLS_CERT -ErrorAction SilentlyContinue
+	Remove-Item Env:RELAY_TLS_KEY -ErrorAction SilentlyContinue
+	Remove-Item Env:RELAY_ALLOW_INSECURE_PLAINTEXT -ErrorAction SilentlyContinue
+	& $relayExecutable -address "127.0.0.1:$Port" 2>$null
+	if ($LASTEXITCODE -eq 0)
+	{
+		throw "Go Relay accepted a public control listener without TLS material."
+	}
+
+	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
+	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
+	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 	$relayProcess = Start-Process `
 		-FilePath $relayExecutable `
 		-ArgumentList "-address", "127.0.0.1:$Port", "-pair-timeout", "15s" `
@@ -65,6 +86,14 @@ try
 	{
 		throw "Go Relay exited before the integration test started."
 	}
+
+	$env:RDS_RELAY_CERT_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+	& $probeExecutable client 127.0.0.1 $Port $testKey
+	if ($LASTEXITCODE -ne 5)
+	{
+		throw "Relay client did not reject an incorrect TLS certificate pin; exit code was $LASTEXITCODE."
+	}
+	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 
 	$serverProcess = Start-Process `
 		-FilePath $probeExecutable `
@@ -104,4 +133,8 @@ finally
 	{
 		Stop-Process -Id $relayProcess.Id -Force
 	}
+	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_CERT" -Value $previousRelayCertificate
+	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
+	Restore-RDSEnvironmentVariable -Name "RDS_RELAY_CERT_SHA256" -Value $previousRelayFingerprint
+	Restore-RDSEnvironmentVariable -Name "RELAY_ALLOW_INSECURE_PLAINTEXT" -Value $previousPlaintextOption
 }

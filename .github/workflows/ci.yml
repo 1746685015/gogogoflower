@@ -34,6 +34,7 @@ jobs:
       - run: cmake --build --preset windows-x64-release
       - run: ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
       - run: ./tools/test-relay-integration.ps1
+      - run: ./tools/test-kturn-control-integration.ps1
       - run: ./tools/test-task-channel-integration.ps1
       - run: ./tools/test-ui-smoke.ps1
       - run: cmake --preset windows-x86
@@ -41,5 +42,6 @@ jobs:
       - run: cmake --build --preset windows-x86-release
       - run: ctest --test-dir out/build/windows-x86 -C Debug --output-on-failure
       - run: ./tools/test-relay-integration.ps1 -Architecture x86 -Port 39191
+      - run: ./tools/test-kturn-control-integration.ps1 -Architecture x86 -ControlPort 39241 -DataPort 39242
       - run: ./tools/test-task-channel-integration.ps1 -Architecture x86 -Port 39231
       - run: ./tools/test-ui-smoke.ps1 -Architecture x86
