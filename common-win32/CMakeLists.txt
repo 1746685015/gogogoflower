@@ -21,6 +21,7 @@ add_library(remote_relay STATIC
 	src/device_identity.cpp
 	src/diagnostics.cpp
 	src/file_transfer.cpp
+	src/hello_negotiation.cpp
 	src/hkdf_sha256.cpp
 	src/key_exchange.cpp
 	src/kcp_adapter.cpp

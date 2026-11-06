@@ -169,13 +169,15 @@ bool TestTaskPayloadRejection()
 		== remote::RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
 }
 
-bool TestKeyExchangeMessageTypes()
+bool TestExtendedMessageTypes()
 {
 	const std::vector<remote::RDSRelayMessageType> messageTypes = {
 		remote::RDSRelayMessageType::KeyCommitRelayMessageType,
 		remote::RDSRelayMessageType::KeyRevealRelayMessageType,
 		remote::RDSRelayMessageType::KeyConfirmationRelayMessageType,
-		remote::RDSRelayMessageType::KeyRejectRelayMessageType
+		remote::RDSRelayMessageType::KeyRejectRelayMessageType,
+		remote::RDSRelayMessageType::HelloRelayMessageType,
+		remote::RDSRelayMessageType::HelloOkRelayMessageType
 	};
 	for (remote::RDSRelayMessageType messageType : messageTypes)
 	{
@@ -234,9 +236,9 @@ int main()
 		std::cerr << "Task payload rejection test failed.\n";
 		return 6;
 	}
-	if (!TestKeyExchangeMessageTypes())
+	if (!TestExtendedMessageTypes())
 	{
-		std::cerr << "Key exchange message-type test failed.\n";
+		std::cerr << "Extended message-type test failed.\n";
 		return 7;
 	}
 

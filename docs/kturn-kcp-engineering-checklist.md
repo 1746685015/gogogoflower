@@ -107,11 +107,12 @@ SharingSession / Viewer-independent state         Viewer / UI
 
 - [ ] TCP 默认端口为 50031，但允许配置，不在业务代码硬编码。
 - [ ] 公网控制面使用 TLS 1.3，并校验服务端证书和主机名。
-- [ ] 首帧增加 `HELLO`：协议版本、角色、能力位、构建版本和随机 nonce。
+- [x] 首帧增加 `HELLO`：协议版本、角色、能力位、构建版本、随机 nonce 和最大帧。
 - [ ] 控制帧继续携带 128-bit session ID；`generation` 不能替代 session 路由标识。
-- [ ] 能力位至少包含 `KCP_DATA`、`TCP_FALLBACK`、`DIRECT_STREAM`、
-      `LOOPBACK_BRIDGE`、`E2E_ENCRYPTION` 和 `MULTI_VIEWER`。
-- [ ] 不兼容版本返回结构化错误，不直接静默断开。
+- [x] 已协商 `KCP_DATA`、`TCP_FALLBACK`、`DIRECT_STREAM`、`E2E_ENCRYPTION`、
+      `DEVICE_IDENTITY_V2`、`MULTI_VIEWER` 和 `TASK_CHANNELS`。
+- [ ] `LOOPBACK_BRIDGE` 与 key rotation 能力待对应实现完成后加入。
+- [x] 不兼容版本返回结构化错误，不直接静默断开。
 - [x] REGISTER/CONNECT 使用限速和失败退避，不在日志中记录配对 token；细粒度审计仍待补充。
 
 ### 5.2 session 与数据通道协商
@@ -308,7 +309,7 @@ SharingSession / Viewer-independent state         Viewer / UI
 
 ### 16.1 单元和协议测试
 
-- [ ] 控制协议 v2 编解码、未知版本、未知能力和超长 payload。
+- [x] 控制协议 application v2 HELLO 编解码、未知版本/字段、缺少必要能力、nonce 和最大帧拒绝。
 - [ ] UDP hello、MAC、过期 token、错误角色、错误 session 和重放窗口。
 - [ ] route 创建、双端绑定、NAT 重绑定、超时、撤销和并发隔离。
 - [ ] KCP adapter 短写、重复包、乱序、丢包、取消和队列上限。

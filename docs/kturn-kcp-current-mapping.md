@@ -6,7 +6,7 @@
 
 | V2 能力 | 当前实现 | 升级动作 | 初始状态 |
 | --- | --- | --- | --- |
-| 长期控制连接 | `RDSRelayConnection` + Go Relay | TLS 已完成，能力协商留待 v2 | Verified Local |
+| 长期控制连接 | `RDSRelayConnection` + Go Relay | TLS + application v2 HELLO/能力协商；恢复状态机仍待完成 | Verified Local |
 | 128-bit session | C++/Go v1 固定头 | v2 保留 session 并增加 generation | Verified Local |
 | TCP fallback | `TUNNEL_DATA` | 保持现有协议语义 | Verified Local |
 | UDP Envelope | Go/C++ `RDU2` codec + golden vector | 保持 1200-byte datagram 上限 | Verified Local |
@@ -30,6 +30,7 @@
 6. 完成 x64/x86 Debug 全量测试和 Release 编译。
 7. 完成带人工验证码核验的临时 ECDH、方向密钥、AES-GCM、nonce 唯一性和防重放；只有双方确认后才启动 KCP。
 8. 完成 Relay/kturn TLS listener、Schannel 客户端、缺证书拒绝启动和错误证书指纹拒绝。
+9. 完成 TLS 后首帧 HELLO：版本、角色、能力、nonce、构建版本和最大帧协商；不兼容连接结构化拒绝。
 
 当前真实 UDP/KCP 测试会主动丢弃约 1/9 的数据报，并校验 128 KiB 双向字节流一致性。
 该结果是本机工程证据，不替代公网、真实 RDP 画面和长稳实验。

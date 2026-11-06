@@ -8,6 +8,8 @@
 - Magic、版本、未知类型和超长 payload 拒绝。
 - 截断 payload 拒绝。
 - 大 payload 写入限制。
+- HELLO 请求编码以及任意字段顺序的 HELLO_OK 解析。
+- application version、必要能力、nonce 回显、最大帧、未知/重复字段和尾随 JSON 拒绝。
 
 ### Session unit
 
@@ -18,6 +20,8 @@
 
 ### Relay integration
 
+- HELLO 必须是首帧，角色必须与 REGISTER/CONNECT 一致。
+- Relay 可降低最大帧；普通 Relay 与 kturn 分别要求 TCP fallback 与 KCP data capability。
 - REGISTER / CONNECT / PAIR_OK。
 - Client → Server 与 Server → Client 数据帧。
 - session ID 不匹配时不转发。

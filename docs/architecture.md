@@ -19,13 +19,13 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 
 | 组件 | 当前职责 | 不负责 |
 | --- | --- | --- |
-| Protocol | 固定头编解码、版本/类型/长度校验 | 业务授权、RDP 解析 |
+| Protocol | 固定头编解码、application v2 HELLO/能力协商、版本/类型/长度校验 | 业务授权、RDP 解析 |
 | Session Manager | 短期 token 原子消费/轮换、一对多路由、随机 session ID、并发保护 | socket I/O、日志 |
 | Relay Server | 连接生命周期、消息白名单、超时、双向路由 | 解析桌面内容 |
 | Sharing Adapter | SharingSession、invitation、自定义 transport、参与者控制级别 | Relay 路由、长期凭证存储 |
 | Viewer Adapter | `AtlAxWin` ActiveX 宿主、invitation 与自定义 transport | 权限仲裁、Relay 会话表 |
 | RDP Transport | COM buffer、异步读写完成、Relay 字节适配、关闭与指标 | 解析或修改 RDP 内容 |
-| Relay Connection | 后台 DNS/TCP、握手、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
+| Relay Connection | 后台 DNS/TCP、TLS 后 HELLO、动态帧上限、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
 | Win32 UI | 配置输入、状态/错误/活动日志、窗口生命周期 | 网络线程内直接操作控件 |
 | Permission | 控制请求、唯一控制者、拒绝/释放/撤销和断开回收 | 隐蔽授权、跨 session 授权 |
 | Command Task | 逐次确认、Job Object、输出/退出码、超时/取消和审计 | 继承键鼠授权、隐蔽执行 |

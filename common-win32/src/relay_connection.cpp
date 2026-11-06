@@ -28,8 +28,9 @@
 #include <thread>
 #include <vector>
 
-#include "remote/relay_protocol.h"
+#include "remote/hello_negotiation.h"
 #include "remote/pairing_token.h"
+#include "remote/relay_protocol.h"
 #include "remote/tls_client_stream.h"
 
 namespace
@@ -182,6 +183,15 @@ void ClearSensitiveString(std::wstring *value)
 	value->clear();
 }
 
+void ClearSensitiveUtf8String(std::string *value)
+{
+	if (value == nullptr)
+		return;
+	if (!value->empty())
+		SecureZeroMemory(value->data(), value->size());
+	value->clear();
+}
+
 std::wstring OperationErrorMessage(const wchar_t *operation, int errorCode)
 {
 	return std::wstring(operation) + L" failed with error code " + std::to_wstring(errorCode) + L".";
@@ -315,6 +325,7 @@ private:
 	void run();
 	int connectSocket();
 	int sendHandshake();
+	int sendHello();
 	int sendPairingCredential(
 		RDSRelayMessageType messageType,
 		const std::wstring &token);
@@ -345,6 +356,9 @@ private:
 	std::wstring m_host;
 	std::uint16_t m_port;
 	std::wstring m_token;
+	std::string m_helloNonce;
+	std::uint64_t m_helloRequestId;
+	std::atomic<std::uint32_t> m_maximumPayload;
 	RDSTlsClientOptions m_tlsOptions;
 	RDSTlsClientStream m_tlsStream;
 	std::atomic<std::uint64_t> m_nextRequestId;
@@ -371,6 +385,9 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_host()
 	, m_port(0)
 	, m_token()
+	, m_helloNonce()
+	, m_helloRequestId(0)
+	, m_maximumPayload(RELAY_DEFAULT_MAXIMUM_PAYLOAD)
 	, m_tlsOptions()
 	, m_tlsStream()
 	, m_nextRequestId(1)
@@ -413,6 +430,9 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_port = port;
 	ClearSensitiveString(&m_token);
 	m_token = token;
+	ClearSensitiveUtf8String(&m_helloNonce);
+	m_helloRequestId = 0;
+	m_maximumPayload.store(RELAY_DEFAULT_MAXIMUM_PAYLOAD);
 	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
 	m_paired.store(false);
@@ -511,7 +531,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
 	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &data)
 {
-	if (data.empty() || data.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+	if (data.empty() || data.size() > m_maximumPayload.load())
 		return WSAEMSGSIZE;
 	if (!m_paired.load())
 		return WSAENOTCONN;
@@ -528,7 +548,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendInvitation(
 	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &invitation)
 {
-	if (invitation.empty() || invitation.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+	if (invitation.empty() || invitation.size() > m_maximumPayload.load())
 		return WSAEMSGSIZE;
 	if (m_role != RDSRelayRole::ServerRelayRole)
 		return WSAEACCES;
@@ -609,7 +629,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 		|| (clientOnly && m_role != RDSRelayRole::ClientRelayRole)
 		|| (serverOnly && m_role != RDSRelayRole::ServerRelayRole))
 		return WSAEACCES;
-	if (payload.size() > RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+	if (payload.size() > m_maximumPayload.load())
 		return WSAEMSGSIZE;
 	if (!m_paired.load())
 		return WSAENOTCONN;
@@ -633,6 +653,8 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 		notify(
 			RDSRelayEventType::ErrorRelayEventType,
 			OperationErrorMessage(L"WSAStartup", result));
+		ClearSensitiveString(&m_token);
+		ClearSensitiveUtf8String(&m_helloNonce);
 		m_running.store(false);
 		return;
 	}
@@ -660,6 +682,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 			OperationErrorMessage(L"Relay connection", result));
 	}
 	ClearSensitiveString(&m_token);
+	ClearSensitiveUtf8String(&m_helloNonce);
 
 	{
 		std::lock_guard<std::mutex> lock(m_sendMutex);
@@ -774,10 +797,49 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 
 int RDSRelayConnection::RDSRelayConnectionData::sendHandshake()
 {
+	const int helloResult = sendHello();
+	if (helloResult != ERROR_SUCCESS)
+		return helloResult;
 	const RDSRelayMessageType messageType = m_role == RDSRelayRole::ServerRelayRole
 		? RDSRelayMessageType::RegisterRelayMessageType
 		: RDSRelayMessageType::ConnectRelayMessageType;
 	return sendPairingCredential(messageType, m_token);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendHello()
+{
+	std::wstring nonce;
+	if (GeneratePairingToken(&nonce) != ERROR_SUCCESS)
+		return ERROR_GEN_FAILURE;
+	std::string utf8Nonce;
+	if (!WideToUtf8(nonce, &utf8Nonce))
+	{
+		ClearSensitiveString(&nonce);
+		return WSAEINVAL;
+	}
+	ClearSensitiveString(&nonce);
+	RDSRelayFrame frame;
+	frame.type = RDSRelayMessageType::HelloRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	if (EncodeHelloRequest(
+		m_role == RDSRelayRole::ServerRelayRole,
+		utf8Nonce,
+		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		&frame.payload) != RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
+	{
+		ClearSensitiveUtf8String(&utf8Nonce);
+		return WSAEINVAL;
+	}
+	m_helloNonce = utf8Nonce;
+	m_helloRequestId = frame.requestId;
+	const int result = sendFrame(frame);
+	ClearSensitiveUtf8String(&utf8Nonce);
+	if (result != ERROR_SUCCESS)
+	{
+		ClearSensitiveUtf8String(&m_helloNonce);
+		m_helloRequestId = 0;
+	}
+	return result;
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
@@ -885,9 +947,39 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	if (shouldClose == nullptr)
 		return WSAEINVAL;
 	*shouldClose = false;
+	if (!m_helloNonce.empty()
+		&& frame.type != RDSRelayMessageType::HelloOkRelayMessageType
+		&& frame.type != RDSRelayMessageType::ErrorRelayMessageType)
+	{
+		return WSAEPROTONOSUPPORT;
+	}
 
 	switch (frame.type)
 	{
+	case RDSRelayMessageType::HelloOkRelayMessageType:
+	{
+		std::uint32_t negotiatedMaximumPayload = 0;
+		if (frame.requestId != m_helloRequestId
+			|| frame.sessionId != RDSRelaySessionId()
+			|| ValidateHelloResponse(
+			frame.payload,
+			m_helloNonce,
+			RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+			&negotiatedMaximumPayload)
+			!= RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
+		{
+			ClearSensitiveUtf8String(&m_helloNonce);
+			m_helloRequestId = 0;
+			return WSAEPROTONOSUPPORT;
+		}
+		m_maximumPayload.store(negotiatedMaximumPayload);
+		ClearSensitiveUtf8String(&m_helloNonce);
+		m_helloRequestId = 0;
+		notify(
+			RDSRelayEventType::StatusRelayEventType,
+			L"Relay protocol v2 capabilities negotiated.");
+		break;
+	}
 	case RDSRelayMessageType::RegisterOkRelayMessageType:
 		notify(RDSRelayEventType::RegisteredRelayEventType, L"Server registered; waiting for a client.");
 		break;
@@ -1015,7 +1107,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendFrame(const RDSRelayFrame &f
 	std::vector<std::uint8_t> encodedFrame;
 	const RDSRelayProtocolResult result = EncodeRelayFrame(
 		frame,
-		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		m_maximumPayload.load(),
 		&encodedFrame);
 	if (result != RDSRelayProtocolResult::SuccessRelayProtocolResult)
 		return WSAEMSGSIZE;
@@ -1041,7 +1133,7 @@ int RDSRelayConnection::RDSRelayConnectionData::receiveFrame(RDSRelayFrame *fram
 	RDSRelayHeader header;
 	if (DecodeRelayHeader(
 		encodedHeader,
-		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		m_maximumPayload.load(),
 		&header) != RDSRelayProtocolResult::SuccessRelayProtocolResult)
 		return WSAEPROTONOSUPPORT;
 

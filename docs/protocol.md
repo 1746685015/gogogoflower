@@ -1,4 +1,7 @@
-# Relay 控制协议 v1
+# Relay 控制协议：frame v1 / application v2
+
+固定二进制帧格式保持 version 1；TLS 建立后的首条应用消息必须是 `HELLO`，并协商 application
+protocol version 2。这样新增能力不会改变 36 字节固定头，同时旧端点不能静默降级或直接进入配对。
 
 ## 传输与字节序
 
@@ -62,8 +65,32 @@
 | 45 | KEY_REVEAL | Endpoint → Relay → Peer | v2：角色、epoch、256-bit nonce、P-256 临时公钥、长期设备公钥与签名 |
 | 46 | KEY_CONFIRMATION | Endpoint → Relay → Peer | 用户核验后发送的 transcript confirmation HMAC |
 | 47 | KEY_REJECT | Endpoint → Relay → Peer | 空；拒绝端到端验证码或终止握手 |
+| 48 | HELLO | Endpoint → Relay | 严格 JSON；application version、build、role、capabilities、256-bit nonce、最大帧 |
+| 49 | HELLO_OK | Relay → Endpoint | 严格 JSON；协商版本、Relay build、能力交集、nonce 回显、协商最大帧 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
+
+### HELLO application v2
+
+`HELLO` 必须是 TLS 后的第一帧，request ID 非零且 session ID 全零。Relay 严格拒绝未知字段、重复字段、
+尾随 JSON、错误角色、错误 nonce、缺少必要能力或不支持的 application version。`HELLO_OK` 必须回显
+相同 request ID 和 nonce；端点验证 Relay build 格式、必要能力和不高于本端报价的最大帧，并在后续收发中
+执行该限制。协商失败返回 `HELLO_REQUIRED`、`INCOMPATIBLE_HELLO`、`ROLE_MISMATCH` 或
+`INCOMPATIBLE_CAPABILITY`，随后关闭未认证连接。
+
+| Bit | 能力 | 当前语义 |
+| ---: | --- | --- |
+| 0 | `KCP_DATA` | 支持认证 UDP/KCP data plane |
+| 1 | `TLS_TCP_FALLBACK` | 支持 TLS 控制连接上的 `TUNNEL_DATA` fallback |
+| 2 | `DIRECT_STREAM` | 支持直接 COM transport stream |
+| 3 | `E2E_AEAD` | 支持端到端 AES-256-GCM data plane |
+| 4 | `DEVICE_IDENTITY_V2` | 支持带长期设备签名的 `KEY_REVEAL` v2 |
+| 5 | `MULTI_VIEWER` | 支持一个 Server 的多 session |
+| 6 | `TASK_CHANNELS` | 支持命令、文件、终端和诊断消息族 |
+
+端点必须至少提供 bits 2、3、4。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
+registry 的 kturn 配对要求双方提供 `KCP_DATA`。未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
+未知字段，新增字段必须提升 application version 或先定义兼容规则。
 
 ### DATA_OFFER v1 payload
 
@@ -120,13 +147,13 @@ KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoc
 Server：
 
 ```text
-Connected -> REGISTER(token N) -> Waiting -> PAIR_OK -> REGISTER(token N+1) -> ... -> CLOSE/EOF
+Connected -> HELLO -> HELLO_OK -> REGISTER(token N) -> Waiting -> PAIR_OK -> REGISTER(token N+1) -> ...
 ```
 
 Client：
 
 ```text
-Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
+Connected -> HELLO -> HELLO_OK -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 ```
 
 配对后所有 tunnel、invitation 和控制帧的 session ID 必须属于发送端，否则返回 `SESSION_MISMATCH`，且消息不会转发。`INVITATION` 与控制决定仅允许 Server 发送；控制请求/释放仅允许 Client 发送。Client 断开只删除自己的 route 并通知 Server；Server 断开会关闭全部关联 Client。

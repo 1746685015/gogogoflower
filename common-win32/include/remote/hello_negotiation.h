@@ -1,0 +1,58 @@
+/*
+ * File: hello_negotiation.h
+ * Created by: Codex
+ * Created on: 2026-11-06
+ * Purpose: Encode and validate Relay application capability negotiation.
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef REMOTE_HELLO_NEGOTIATION_H_
+#define REMOTE_HELLO_NEGOTIATION_H_
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace remote
+{
+constexpr std::uint16_t HELLO_APPLICATION_PROTOCOL_VERSION = 2;
+constexpr std::uint64_t HELLO_CAPABILITY_KCP_DATA = 1ULL << 0U;
+constexpr std::uint64_t HELLO_CAPABILITY_TLS_TCP_FALLBACK = 1ULL << 1U;
+constexpr std::uint64_t HELLO_CAPABILITY_DIRECT_STREAM = 1ULL << 2U;
+constexpr std::uint64_t HELLO_CAPABILITY_E2E_AEAD = 1ULL << 3U;
+constexpr std::uint64_t HELLO_CAPABILITY_DEVICE_IDENTITY_V2 = 1ULL << 4U;
+constexpr std::uint64_t HELLO_CAPABILITY_MULTI_VIEWER = 1ULL << 5U;
+constexpr std::uint64_t HELLO_CAPABILITY_TASK_CHANNELS = 1ULL << 6U;
+constexpr std::uint64_t HELLO_ENDPOINT_CAPABILITIES =
+	HELLO_CAPABILITY_KCP_DATA | HELLO_CAPABILITY_TLS_TCP_FALLBACK
+	| HELLO_CAPABILITY_DIRECT_STREAM | HELLO_CAPABILITY_E2E_AEAD
+	| HELLO_CAPABILITY_DEVICE_IDENTITY_V2 | HELLO_CAPABILITY_MULTI_VIEWER
+	| HELLO_CAPABILITY_TASK_CHANNELS;
+constexpr std::uint64_t HELLO_REQUIRED_CAPABILITIES =
+	HELLO_CAPABILITY_DIRECT_STREAM | HELLO_CAPABILITY_E2E_AEAD
+	| HELLO_CAPABILITY_DEVICE_IDENTITY_V2;
+
+enum class RDSHelloNegotiationResult
+{
+	SuccessHelloNegotiationResult = 0,
+	InvalidArgumentHelloNegotiationResult,
+	InvalidJsonHelloNegotiationResult,
+	IncompatibleVersionHelloNegotiationResult,
+	MissingCapabilityHelloNegotiationResult,
+	NonceMismatchHelloNegotiationResult,
+	PayloadLimitHelloNegotiationResult
+};
+
+RDSHelloNegotiationResult EncodeHelloRequest(
+	bool serverRole,
+	const std::string &nonce,
+	std::uint32_t maximumPayload,
+	std::vector<std::uint8_t> *payload);
+RDSHelloNegotiationResult ValidateHelloResponse(
+	const std::vector<std::uint8_t> &payload,
+	const std::string &expectedNonce,
+	std::uint32_t offeredMaximumPayload,
+	std::uint32_t *negotiatedMaximumPayload);
+}
+
+#endif // REMOTE_HELLO_NEGOTIATION_H_

@@ -199,10 +199,11 @@ session。
 
 #### 4.7 协议 v2 能力协商
 
-- [ ] 首帧 `HELLO` 包含协议版本、构建版本、角色、能力位、随机 nonce 和最大帧。
-- [ ] 能力位至少包含 `KCP_DATA`、`TLS_TCP_FALLBACK`、`DIRECT_STREAM`、
-      `LOOPBACK_BRIDGE`、`E2E_AEAD`、`KEY_ROTATION` 和 `MULTI_VIEWER`。
-- [ ] 版本或必要能力不兼容时返回结构化错误，不靠断开猜测原因。
+- [x] 首帧 `HELLO` 包含协议版本、构建版本、角色、能力位、随机 nonce 和最大帧。
+- [x] 已协商 `KCP_DATA`、`TLS_TCP_FALLBACK`、`DIRECT_STREAM`、`E2E_AEAD`、
+      `DEVICE_IDENTITY_V2`、`MULTI_VIEWER` 和 `TASK_CHANNELS`。
+- [ ] 为尚未实现的 `LOOPBACK_BRIDGE` 与 `KEY_ROTATION` 定义能力位和兼容状态机。
+- [x] 版本或必要能力不兼容时返回结构化错误，不靠断开猜测原因。
 - [ ] DATA_OFFER 明确列出可选 transport，双方 DATA_ACCEPT 后才签发 UDP route。
 - [ ] 旧 v1 客户端只能在可信测试模式使用，公网 Relay 默认拒绝明文 v1。
 - [ ] 协议字段保留长度和未知扩展跳过规则，避免每次加字段都破坏兼容。

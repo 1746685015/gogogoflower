@@ -73,6 +73,14 @@ target_compile_options(trusted_device_store_tests PRIVATE /W4 /permissive- /utf-
 target_link_libraries(trusted_device_store_tests PRIVATE remote_ui)
 add_test(NAME trusted_device_store_tests COMMAND trusted_device_store_tests)
 
+add_executable(hello_negotiation_tests
+	tests/protocol/hello_negotiation_tests.cpp
+)
+target_compile_definitions(hello_negotiation_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(hello_negotiation_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(hello_negotiation_tests PRIVATE remote_relay)
+add_test(NAME hello_negotiation_tests COMMAND hello_negotiation_tests)
+
 add_executable(udp_envelope_tests
 	tests/protocol/udp_envelope_tests.cpp
 )

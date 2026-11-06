@@ -8,6 +8,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 )
 
 const testMaximumPayload = 64 * 1024
+
+var testHelloConnections sync.Map
 
 func TestRegisterPairAndBidirectionalTunnel(t *testing.T) {
 	address, stopServer := startTestServer(t)
@@ -534,6 +538,7 @@ func TestPingBeforeRegistrationIsRejected(t *testing.T) {
 
 	connection := dialTestEndpoint(t, address)
 	defer connection.Close()
+	sendTestHello(t, connection, "client")
 
 	writeTestMessage(t, connection, protocol.Message{
 		Type:      protocol.TypePing,
@@ -541,6 +546,132 @@ func TestPingBeforeRegistrationIsRejected(t *testing.T) {
 	})
 	if result := readTestMessage(t, connection); result.Type != protocol.TypeError {
 		t.Fatalf("response type = %d, want TypeError", result.Type)
+	}
+}
+
+func TestRegisterBeforeHelloIsRejected(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+	payload, err := json.Marshal(KeyRequest{Key: "missing-hello-key"})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	writeTestMessage(t, connection, protocol.Message{
+		Type:      protocol.TypeRegister,
+		RequestID: 1,
+		Payload:   payload,
+	})
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypeError || decodeErrorResponse(t, result).Code != "HELLO_REQUIRED" {
+		t.Fatalf("missing HELLO response = %d %s", result.Type, result.Payload)
+	}
+}
+
+func TestHelloRoleMustMatchPairingOperation(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+	sendTestHello(t, connection, "client")
+	sendKeyMessage(t, connection, protocol.TypeRegister, 2, "role-mismatch-key")
+	result := readTestMessage(t, connection)
+	if result.Type != protocol.TypeError || decodeErrorResponse(t, result).Code != "ROLE_MISMATCH" {
+		t.Fatalf("role mismatch response = %d %s", result.Type, result.Payload)
+	}
+}
+
+func TestHelloLowersMaximumPayloadToRelayPolicy(t *testing.T) {
+	address, stopServer := startTestServerWithConfig(t, Config{
+		MaximumPayload: 1024,
+		PairTimeout:    5 * time.Second,
+		IdleTimeout:    5 * time.Second,
+		WriteTimeout:   2 * time.Second,
+	})
+	defer stopServer()
+
+	connection := dialTestEndpoint(t, address)
+	defer connection.Close()
+	payload, err := json.Marshal(helloRequest{
+		ProtocolVersion: applicationProtocolVersion,
+		BuildVersion:    "test-0.1.0",
+		Role:            "client",
+		Capabilities:    relayCapabilities,
+		Nonce:           strings.Repeat("03", 32),
+		MaximumPayload:  testMaximumPayload,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(HELLO) error = %v", err)
+	}
+	writeTestMessage(t, connection, protocol.Message{
+		Type:      protocol.TypeHello,
+		RequestID: 3,
+		Payload:   payload,
+	})
+	result := readTestMessage(t, connection)
+	var response helloResponse
+	if result.Type != protocol.TypeHelloOK || json.Unmarshal(result.Payload, &response) != nil {
+		t.Fatalf("HELLO response = %d %s", result.Type, result.Payload)
+	}
+	if response.MaximumPayload != 1024 {
+		t.Fatalf("negotiated maximum payload = %d, want 1024", response.MaximumPayload)
+	}
+}
+
+func TestPairRejectsMissingTransportCapability(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	clientConnection := dialTestEndpoint(t, address)
+	defer clientConnection.Close()
+	token := strings.Repeat("ab", 32)
+	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, token, 60, 1)
+	_ = readTestMessage(t, serverConnection)
+
+	helloPayload, err := json.Marshal(helloRequest{
+		ProtocolVersion: applicationProtocolVersion,
+		BuildVersion:    "test-0.1.0",
+		Role:            "client",
+		Capabilities:    requiredEndpointCapabilities,
+		Nonce:           strings.Repeat("04", 32),
+		MaximumPayload:  testMaximumPayload,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(HELLO) error = %v", err)
+	}
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeHello,
+		RequestID: 2,
+		Payload:   helloPayload,
+	})
+	if result := readTestMessage(t, clientConnection); result.Type != protocol.TypeHelloOK {
+		t.Fatalf("HELLO response type = %d, want TypeHelloOK", result.Type)
+	}
+	connectPayload, err := json.Marshal(pairingRequest{Token: token})
+	if err != nil {
+		t.Fatalf("json.Marshal(CONNECT) error = %v", err)
+	}
+	writeTestMessage(t, clientConnection, protocol.Message{
+		Type:      protocol.TypeConnect,
+		RequestID: 3,
+		Payload:   connectPayload,
+	})
+	result := readTestMessage(t, clientConnection)
+	if result.Type != protocol.TypePairFailed ||
+		decodeErrorResponse(t, result).Code != "INCOMPATIBLE_CAPABILITY" {
+		t.Fatalf("capability response = %d %s", result.Type, result.Payload)
+	}
+
+	compatibleClient := dialTestEndpoint(t, address)
+	defer compatibleClient.Close()
+	sendTokenMessage(t, compatibleClient, protocol.TypeConnect, 4, token, 0, 0)
+	if result := readTestMessage(t, compatibleClient); result.Type != protocol.TypePairOK {
+		t.Fatalf("compatible client response = %d %s", result.Type, result.Payload)
 	}
 }
 
@@ -828,6 +959,11 @@ func dialTestEndpoint(t *testing.T, address string) net.Conn {
 
 func sendKeyMessage(t *testing.T, connection net.Conn, messageType protocol.MessageType, requestID uint64, key string) {
 	t.Helper()
+	role := "client"
+	if messageType == protocol.TypeRegister {
+		role = "server"
+	}
+	sendTestHello(t, connection, role)
 
 	payload, err := json.Marshal(KeyRequest{Key: key})
 	if err != nil {
@@ -850,6 +986,11 @@ func sendTokenMessage(
 	maximumUses int,
 ) {
 	t.Helper()
+	role := "client"
+	if messageType == protocol.TypeRegister {
+		role = "server"
+	}
+	sendTestHello(t, connection, role)
 	payload, err := json.Marshal(pairingRequest{
 		Token:            token,
 		ExpiresInSeconds: expiresInSeconds,
@@ -863,6 +1004,43 @@ func sendTokenMessage(
 		RequestID: requestID,
 		Payload:   payload,
 	})
+}
+
+func sendTestHello(t *testing.T, connection net.Conn, role string) {
+	t.Helper()
+	if _, loaded := testHelloConnections.LoadOrStore(connection, struct{}{}); loaded {
+		return
+	}
+	payload, err := json.Marshal(helloRequest{
+		ProtocolVersion: applicationProtocolVersion,
+		BuildVersion:    "test-0.1.0",
+		Role:            role,
+		Capabilities:    relayCapabilities,
+		Nonce:           strings.Repeat("01", 32),
+		MaximumPayload:  testMaximumPayload,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(HELLO) error = %v", err)
+	}
+	writeTestMessage(t, connection, protocol.Message{
+		Type:      protocol.TypeHello,
+		RequestID: 0x48454c4c4f,
+		Payload:   payload,
+	})
+	response := readTestMessage(t, connection)
+	if response.Type != protocol.TypeHelloOK {
+		t.Fatalf("HELLO response type = %d, want TypeHelloOK", response.Type)
+	}
+	var negotiation helloResponse
+	if err := json.Unmarshal(response.Payload, &negotiation); err != nil {
+		t.Fatalf("json.Unmarshal(HELLO_OK) error = %v", err)
+	}
+	if negotiation.ProtocolVersion != applicationProtocolVersion ||
+		negotiation.Capabilities&requiredEndpointCapabilities != requiredEndpointCapabilities ||
+		negotiation.Nonce != strings.Repeat("01", 32) ||
+		negotiation.MaximumPayload != testMaximumPayload {
+		t.Fatalf("HELLO negotiation = %+v", negotiation)
+	}
 }
 
 func writeTestMessage(t *testing.T, connection net.Conn, message protocol.Message) {

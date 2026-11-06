@@ -93,6 +93,10 @@ type endpoint struct {
 	serverRole      bool
 	addressKey      string
 	sessionAdmitted bool
+	helloComplete   bool
+	helloRole       string
+	capabilities    uint64
+	maximumPayload  uint32
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -279,7 +283,11 @@ func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
 			return
 		}
 
-		message, err := protocol.Read(currentEndpoint.connection, server.config.MaximumPayload)
+		maximumPayload := server.config.MaximumPayload
+		if currentEndpoint.maximumPayload != 0 {
+			maximumPayload = currentEndpoint.maximumPayload
+		}
+		message, err := protocol.Read(currentEndpoint.connection, maximumPayload)
 		if err != nil {
 			if isNetworkTimeout(err) {
 				code := "IDLE_TIMEOUT"
@@ -308,6 +316,13 @@ func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
 }
 
 func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.Message) error {
+	if message.Type == protocol.TypeHello {
+		return server.handleHello(currentEndpoint, message)
+	}
+	if !currentEndpoint.helloComplete {
+		server.sendError(currentEndpoint, message.RequestID, "HELLO_REQUIRED", "HELLO must be the first message")
+		return errCloseRequested
+	}
 	switch message.Type {
 	case protocol.TypeRegister:
 		return server.handleRegister(currentEndpoint, message)
@@ -373,7 +388,62 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 	}
 }
 
+func (server *Server) handleHello(currentEndpoint *endpoint, message protocol.Message) error {
+	if currentEndpoint.helloComplete {
+		server.sendError(currentEndpoint, message.RequestID, "HELLO_ALREADY_COMPLETED", "HELLO cannot be repeated")
+		return errCloseRequested
+	}
+	if message.SessionID != [16]byte{} || message.RequestID == 0 {
+		server.sendError(currentEndpoint, message.RequestID, "INVALID_HELLO", "HELLO requires a request ID and an empty session ID")
+		return errCloseRequested
+	}
+	request, err := decodeHelloRequest(message.Payload, server.config.MaximumPayload)
+	if err != nil {
+		server.sendError(currentEndpoint, message.RequestID, "INCOMPATIBLE_HELLO", err.Error())
+		return errCloseRequested
+	}
+	negotiatedMaximumPayload := request.MaximumPayload
+	if negotiatedMaximumPayload > server.config.MaximumPayload {
+		negotiatedMaximumPayload = server.config.MaximumPayload
+	}
+	responsePayload, err := json.Marshal(helloResponse{
+		ProtocolVersion: applicationProtocolVersion,
+		BuildVersion:    relayBuildVersion,
+		Capabilities:    request.Capabilities & relayCapabilities,
+		Nonce:           request.Nonce,
+		MaximumPayload:  negotiatedMaximumPayload,
+	})
+	if err != nil {
+		return fmt.Errorf("encode HELLO response: %w", err)
+	}
+	if err := currentEndpoint.send(server.config, protocol.Message{
+		Type:      protocol.TypeHelloOK,
+		RequestID: message.RequestID,
+		Payload:   responsePayload,
+	}); err != nil {
+		return err
+	}
+	currentEndpoint.helloComplete = true
+	currentEndpoint.helloRole = request.Role
+	currentEndpoint.capabilities = request.Capabilities & relayCapabilities
+	currentEndpoint.maximumPayload = negotiatedMaximumPayload
+	return nil
+}
+
 func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol.Message) error {
+	if currentEndpoint.helloRole != "server" {
+		server.sendError(currentEndpoint, message.RequestID, "ROLE_MISMATCH", "only a server HELLO role can register")
+		return errCloseRequested
+	}
+	if currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
+		server.sendError(
+			currentEndpoint,
+			message.RequestID,
+			"INCOMPATIBLE_CAPABILITY",
+			"server endpoint does not support the configured data transport",
+		)
+		return errCloseRequested
+	}
 	if currentEndpoint.known && !currentEndpoint.serverRole {
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
@@ -421,6 +491,19 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 }
 
 func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.Message) error {
+	if currentEndpoint.helloRole != "client" {
+		server.sendPairFailed(currentEndpoint, message.RequestID, "ROLE_MISMATCH", "only a client HELLO role can connect")
+		return errCloseRequested
+	}
+	if currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
+		server.sendPairFailed(
+			currentEndpoint,
+			message.RequestID,
+			"INCOMPATIBLE_CAPABILITY",
+			"client endpoint does not support the configured data transport",
+		)
+		return errCloseRequested
+	}
 	if currentEndpoint.known {
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
@@ -457,6 +540,19 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server disconnected")
 		return nil
 	}
+	serverEndpoint := serverValue.(*endpoint)
+	requiredTransportCapability := server.requiredTransportCapability()
+	if currentEndpoint.capabilities&requiredTransportCapability == 0 ||
+		serverEndpoint.capabilities&requiredTransportCapability == 0 {
+		server.sessions.Remove(currentEndpoint.id)
+		server.sendPairFailed(
+			currentEndpoint,
+			message.RequestID,
+			"INCOMPATIBLE_CAPABILITY",
+			"paired endpoints do not share the required transport capability",
+		)
+		return nil
+	}
 	if !server.admission.acquireSession(currentEndpoint.addressKey) {
 		server.sessions.Remove(currentEndpoint.id)
 		server.sendPairFailed(currentEndpoint, message.RequestID, "CAPACITY_LIMIT", "source IP session capacity is currently full")
@@ -466,7 +562,6 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 
 	currentEndpoint.known = true
 	currentEndpoint.sessionAdmitted = true
-	serverEndpoint := serverValue.(*endpoint)
 	currentEndpoint.paired.Store(true)
 	serverEndpoint.paired.Store(true)
 	if err := serverEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
@@ -491,6 +586,13 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 	}
 	server.logger.Printf("paired endpoints %d and %d", serverEndpoint.id, currentEndpoint.id)
 	return nil
+}
+
+func (server *Server) requiredTransportCapability() uint64 {
+	if server.config.DataRegistry != nil {
+		return capabilityKCPData
+	}
+	return capabilityTLSTCPFallback
 }
 
 func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protocol.Message) error {
@@ -650,7 +752,11 @@ func (currentEndpoint *endpoint) send(config Config, message protocol.Message) e
 	if err := currentEndpoint.connection.SetWriteDeadline(time.Now().Add(config.WriteTimeout)); err != nil {
 		return err
 	}
-	return protocol.Write(currentEndpoint.connection, message, config.MaximumPayload)
+	maximumPayload := config.MaximumPayload
+	if currentEndpoint.maximumPayload != 0 {
+		maximumPayload = currentEndpoint.maximumPayload
+	}
+	return protocol.Write(currentEndpoint.connection, message, maximumPayload)
 }
 
 func (currentEndpoint *endpoint) close() {
