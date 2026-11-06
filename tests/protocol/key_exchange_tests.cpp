@@ -6,6 +6,11 @@
 
 #include "remote/key_exchange.h"
 
+#include "remote/crypto_hash.h"
+#include "remote/udp_envelope.h"
+
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -39,6 +44,64 @@ remote::RDSRelaySessionId TestSessionId()
 	for (std::size_t index = 0; index < sessionId.size(); ++index)
 		sessionId[index] = static_cast<std::uint8_t>(index + 1U);
 	return sessionId;
+}
+
+void AppendUint16(std::uint16_t value, std::vector<std::uint8_t> *output)
+{
+	output->push_back(static_cast<std::uint8_t>((value >> 8U) & 0xFFU));
+	output->push_back(static_cast<std::uint8_t>(value & 0xFFU));
+}
+
+void AppendUint32(std::uint32_t value, std::vector<std::uint8_t> *output)
+{
+	for (std::size_t index = 0; index < sizeof(value); ++index)
+	{
+		const std::size_t shift = (sizeof(value) - index - 1U) * 8U;
+		output->push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFU));
+	}
+}
+
+void AppendUint64(std::uint64_t value, std::vector<std::uint8_t> *output)
+{
+	for (std::size_t index = 0; index < sizeof(value); ++index)
+	{
+		const std::size_t shift = (sizeof(value) - index - 1U) * 8U;
+		output->push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFU));
+	}
+}
+
+bool ReplaceCommitment(
+	const remote::RDSRelaySessionId &sessionId,
+	const remote::RDSDataOffer &offer,
+	std::uint16_t keyEpoch,
+	const std::vector<std::uint8_t> &reveal,
+	std::vector<std::uint8_t> *commit)
+{
+	constexpr std::array<std::uint8_t, 26> label = {
+		'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
+		'k', 'e', 'y', '-', 'c', 'o', 'm', 'm', 'i', 't', '-', 'v', '2'
+	};
+	if (commit == nullptr || commit->size() != 40U)
+		return false;
+	std::vector<std::uint8_t> input(label.begin(), label.end());
+	input.push_back(remote::DATA_OFFER_VERSION);
+	input.push_back(remote::UDP_ENVELOPE_VERSION);
+	AppendUint16(remote::RELAY_PROTOCOL_VERSION, &input);
+	AppendUint16(offer.maximumDatagram, &input);
+	input.insert(input.end(), sessionId.begin(), sessionId.end());
+	input.insert(input.end(), offer.routeId.begin(), offer.routeId.end());
+	AppendUint64(offer.generation, &input);
+	AppendUint32(offer.conversationId, &input);
+	AppendUint16(keyEpoch, &input);
+	input.insert(input.end(), reveal.begin(), reveal.end());
+	remote::RDSSha256Digest digest{};
+	if (remote::ComputeSha256(input.data(), input.size(), &digest)
+		!= remote::RDSCryptoHashResult::SuccessCryptoHashResult)
+	{
+		return false;
+	}
+	std::copy(digest.begin(), digest.end(), commit->begin() + 8);
+	return true;
 }
 
 struct RDSExchangeMessages
@@ -97,6 +160,17 @@ bool TestSuccessfulExchange()
 		&clientCode)
 		|| serverCode.size() != 6U || serverCode != clientCode)
 		return false;
+	std::wstring serverPeerFingerprint;
+	std::wstring clientPeerFingerprint;
+	if (server.peerIdentityFingerprint(&serverPeerFingerprint)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		|| client.peerIdentityFingerprint(&clientPeerFingerprint)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		|| serverPeerFingerprint.size() != 64U
+		|| clientPeerFingerprint.size() != 64U)
+	{
+		return false;
+	}
 
 	std::vector<std::uint8_t> serverConfirmation;
 	std::vector<std::uint8_t> clientConfirmation;
@@ -184,6 +258,41 @@ bool TestRejectsForgedConfirmation()
 		&& server.state() == remote::RDSKeyExchangeState::FailedKeyExchangeState;
 }
 
+bool TestRejectsRecommittedIdentitySubstitution()
+{
+	remote::RDSKeyExchange server;
+	remote::RDSKeyExchange client;
+	const remote::RDSRelaySessionId sessionId = TestSessionId();
+	const remote::RDSDataOffer serverOffer = TestOffer(
+		remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	const remote::RDSDataOffer clientOffer = TestOffer(
+		remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	std::vector<std::uint8_t> serverCommit;
+	std::vector<std::uint8_t> clientCommit;
+	std::vector<std::uint8_t> serverReveal;
+	std::vector<std::uint8_t> clientReveal;
+	if (server.initialize(sessionId, serverOffer, 1, &serverCommit)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		|| client.initialize(sessionId, clientOffer, 1, &clientCommit)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		|| client.receiveCommit(serverCommit, &clientReveal)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		|| clientReveal.size() <= 105U)
+	{
+		return false;
+	}
+	clientReveal[105] ^= 1U;
+	if (!ReplaceCommitment(sessionId, clientOffer, 1, clientReveal, &clientCommit)
+		|| server.receiveCommit(clientCommit, &serverReveal)
+			!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult)
+	{
+		return false;
+	}
+	std::wstring authenticationCode;
+	return server.receiveReveal(clientReveal, &authenticationCode)
+		== remote::RDSKeyExchangeResult::IdentityAuthenticationFailedKeyExchangeResult;
+}
+
 bool TestUserRejection()
 {
 	remote::RDSKeyExchange server;
@@ -228,6 +337,11 @@ int main()
 	{
 		std::cerr << "Key exchange user-rejection test failed.\n";
 		return 4;
+	}
+	if (!TestRejectsRecommittedIdentitySubstitution())
+	{
+		std::cerr << "Recommitted device identity substitution test failed.\n";
+		return 5;
 	}
 	std::cout << "Key exchange tests passed.\n";
 	return 0;

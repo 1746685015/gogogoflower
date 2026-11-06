@@ -27,6 +27,7 @@
 #include "remote/com_apartment.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
+#include "remote/trusted_device_store.h"
 
 namespace
 {
@@ -60,6 +61,8 @@ constexpr int BROWSE_REMOTE_FILES_MENU_ID = 2015;
 constexpr int DOWNLOAD_REMOTE_FILE_MENU_ID = 2016;
 constexpr int GENERATE_PAIRING_TOKEN_MENU_ID = 2017;
 constexpr int COPY_PAIRING_TOKEN_MENU_ID = 2018;
+constexpr int VIEW_TRUSTED_DEVICES_MENU_ID = 2019;
+constexpr int REVOKE_TRUSTED_DEVICES_MENU_ID = 2020;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
 
 struct RDSRelayInvitationEvent
@@ -410,6 +413,10 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			generatePairingToken();
 		else if (command == COPY_PAIRING_TOKEN_MENU_ID)
 			copyPairingToken();
+		else if (command == VIEW_TRUSTED_DEVICES_MENU_ID)
+			viewTrustedDevices();
+		else if (command == REVOKE_TRUSTED_DEVICES_MENU_ID)
+			revokeTrustedDevices();
 		else if (command == FORGET_PAIRING_MENU_ID)
 			forgetPersistentConnection();
 		else if (command == ENABLE_STARTUP_MENU_ID)
@@ -740,6 +747,10 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		COPY_PAIRING_TOKEN_MENU_ID,
 		L"&Copy one-time token");
 	AppendMenuW(pairingMenu, MF_STRING, SAVE_PAIRING_MENU_ID, L"&Save Relay endpoint securely...");
+	AppendMenuW(pairingMenu, MF_SEPARATOR, 0, nullptr);
+	AppendMenuW(pairingMenu, MF_STRING, VIEW_TRUSTED_DEVICES_MENU_ID, L"&View trusted devices...");
+	AppendMenuW(pairingMenu, MF_STRING, REVOKE_TRUSTED_DEVICES_MENU_ID, L"&Revoke all trusted devices...");
+	AppendMenuW(pairingMenu, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(pairingMenu, MF_STRING, FORGET_PAIRING_MENU_ID, L"&Forget and revoke pairing");
 	AppendMenuW(
 		pairingMenu,
@@ -1340,6 +1351,76 @@ void RDSRelayAppWindow::copyPairingToken()
 		appendLog(L"The one-time token could not be copied to the clipboard.");
 		setStatus(L"Clipboard copy failed.");
 	}
+}
+
+void RDSRelayAppWindow::viewTrustedDevices()
+{
+	std::vector<RDSTrustedDeviceRecord> records;
+	const HRESULT result = ListTrustedDevices(
+		m_role == RDSRelayRole::ServerRelayRole,
+		&records);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Trusted device list", result));
+		return;
+	}
+	if (records.empty())
+	{
+		MessageBoxW(
+			m_window,
+			L"No peer device identities are currently trusted.",
+			L"Trusted devices",
+			MB_OK | MB_ICONINFORMATION);
+		return;
+	}
+
+	std::wstring message;
+	const std::size_t displayedCount = (std::min)(
+		records.size(),
+		static_cast<std::size_t>(20));
+	for (std::size_t index = 0; index < displayedCount; ++index)
+	{
+		const RDSTrustedDeviceRecord &record = records[index];
+		message += record.displayName + L"\n  "
+			+ FormatTrustedDeviceFingerprint(record.fingerprint)
+			+ L"\n  Last connected: "
+			+ FormatTrustedDeviceLastSeen(record.lastSeenFileTime)
+			+ L"\n  Scope: " + record.permissionScope + L"\n\n";
+	}
+	if (records.size() > displayedCount)
+		message += L"Additional devices are omitted from this view.\n";
+	MessageBoxW(
+		m_window,
+		message.c_str(),
+		L"Trusted devices",
+		MB_OK | MB_ICONINFORMATION);
+}
+
+void RDSRelayAppWindow::revokeTrustedDevices()
+{
+	if (MessageBoxW(
+		m_window,
+		L"Revoke every trusted peer identity for this application role? "
+			L"Future connections will require a fresh session-code comparison.",
+		L"Revoke trusted devices",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+	{
+		return;
+	}
+	const HRESULT result = RevokeAllTrustedDevices(
+		m_role == RDSRelayRole::ServerRelayRole);
+	if (FAILED(result))
+	{
+		appendLog(HresultMessage(L"Trusted device revocation", result));
+		setStatus(L"Trusted device revocation failed.");
+		return;
+	}
+	if (m_connection.isRunning())
+		disconnectFromRelay();
+	if (m_role == RDSRelayRole::ServerRelayRole)
+		generatePairingToken();
+	appendLog(L"All trusted peer identities for this role were revoked.");
+	setStatus(L"Trusted devices revoked and active sessions closed.");
 }
 
 void RDSRelayAppWindow::savePersistentConnection()

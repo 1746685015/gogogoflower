@@ -16,16 +16,23 @@
 #include <utility>
 
 #include "remote/crypto_hash.h"
+#include "remote/device_identity.h"
 #include "remote/hkdf_sha256.h"
 
 namespace
 {
 
-constexpr std::uint8_t KEY_EXCHANGE_VERSION = 1;
+constexpr std::uint8_t KEY_EXCHANGE_VERSION = 2;
 constexpr std::size_t KEY_EXCHANGE_NONCE_SIZE = 32;
 constexpr std::size_t KEY_EXCHANGE_PUBLIC_KEY_SIZE = 65;
 constexpr std::size_t KEY_EXCHANGE_COMMIT_SIZE = 40;
-constexpr std::size_t KEY_EXCHANGE_REVEAL_SIZE = 105;
+constexpr std::size_t KEY_EXCHANGE_EPHEMERAL_REVEAL_SIZE = 105;
+constexpr std::size_t KEY_EXCHANGE_IDENTITY_KEY_OFFSET =
+	KEY_EXCHANGE_EPHEMERAL_REVEAL_SIZE;
+constexpr std::size_t KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET =
+	KEY_EXCHANGE_IDENTITY_KEY_OFFSET + remote::DEVICE_IDENTITY_PUBLIC_KEY_SIZE;
+constexpr std::size_t KEY_EXCHANGE_REVEAL_SIZE =
+	KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET + remote::DEVICE_IDENTITY_SIGNATURE_SIZE;
 constexpr std::size_t KEY_EXCHANGE_CONFIRMATION_SIZE = 40;
 constexpr std::size_t KEY_EXCHANGE_DERIVED_SIZE = 36;
 constexpr std::array<std::uint8_t, 4> KEY_COMMIT_MAGIC = {'R', 'K', 'C', '2'};
@@ -33,19 +40,23 @@ constexpr std::array<std::uint8_t, 4> KEY_REVEAL_MAGIC = {'R', 'K', 'R', '2'};
 constexpr std::array<std::uint8_t, 4> KEY_CONFIRMATION_MAGIC = {'R', 'K', 'A', '2'};
 constexpr std::array<std::uint8_t, 26> KEY_COMMIT_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
-	'k', 'e', 'y', '-', 'c', 'o', 'm', 'm', 'i', 't', '-', 'v', '1'
+	'k', 'e', 'y', '-', 'c', 'o', 'm', 'm', 'i', 't', '-', 'v', '2'
 };
 constexpr std::array<std::uint8_t, 30> KEY_TRANSCRIPT_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
-	'k', 'e', 'y', '-', 't', 'r', 'a', 'n', 's', 'c', 'r', 'i', 'p', 't', '-', 'v', '1'
+	'k', 'e', 'y', '-', 't', 'r', 'a', 'n', 's', 'c', 'r', 'i', 'p', 't', '-', 'v', '2'
 };
 constexpr std::array<std::uint8_t, 29> KEY_HANDSHAKE_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
-	'k', 'e', 'y', '-', 'h', 'a', 'n', 'd', 's', 'h', 'a', 'k', 'e', '-', 'v', '1'
+	'k', 'e', 'y', '-', 'h', 'a', 'n', 'd', 's', 'h', 'a', 'k', 'e', '-', 'v', '2'
 };
 constexpr std::array<std::uint8_t, 27> KEY_CONFIRM_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
-	'k', 'e', 'y', '-', 'c', 'o', 'n', 'f', 'i', 'r', 'm', '-', 'v', '1'
+	'k', 'e', 'y', '-', 'c', 'o', 'n', 'f', 'i', 'r', 'm', '-', 'v', '2'
+};
+constexpr std::array<std::uint8_t, 28> KEY_IDENTITY_LABEL = {
+	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
+	'k', 'e', 'y', '-', 'i', 'd', 'e', 'n', 't', 'i', 't', 'y', '-', 'v', '2'
 };
 
 void WriteUint16(std::uint16_t value, std::uint8_t *destination)
@@ -243,6 +254,7 @@ public:
 		std::vector<std::uint8_t> *confirmationMessage);
 	RDSKeyExchangeResult receiveConfirmation(
 		const std::vector<std::uint8_t> &confirmationMessage);
+	RDSKeyExchangeResult peerIdentityFingerprint(std::wstring *fingerprint) const;
 	RDSKeyExchangeResult takeKeyMaterial(RDSAeadKeyMaterial *keyMaterial);
 
 private:
@@ -275,6 +287,7 @@ private:
 	RDSSha256Digest m_transcriptHash;
 	RDSSha256Digest m_confirmationKey;
 	RDSAeadKeyMaterial m_keyMaterial;
+	std::wstring m_peerIdentityFingerprint;
 	bool m_localConfirmed;
 	bool m_peerConfirmed;
 };
@@ -292,6 +305,7 @@ RDSKeyExchange::RDSKeyExchangeData::RDSKeyExchangeData()
 	, m_transcriptHash()
 	, m_confirmationKey()
 	, m_keyMaterial()
+	, m_peerIdentityFingerprint()
 	, m_localConfirmed(false)
 	, m_peerConfirmed(false)
 {
@@ -408,6 +422,38 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::generateLocalReveal()
 		publicBlob.begin() + sizeof(BCRYPT_ECCKEY_BLOB),
 		publicBlob.end(),
 		m_localReveal.begin() + 41);
+	RDSDeviceIdentityPublicKey identityPublicKey{};
+	if (LoadDeviceIdentityPublicKey(&identityPublicKey)
+		!= RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+	{
+		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+	}
+	std::copy(
+		identityPublicKey.begin(),
+		identityPublicKey.end(),
+		m_localReveal.begin() + KEY_EXCHANGE_IDENTITY_KEY_OFFSET);
+	std::vector<std::uint8_t> identityBinding = BuildProtocolContext(
+		KEY_IDENTITY_LABEL.data(),
+		KEY_IDENTITY_LABEL.size(),
+		m_sessionId,
+		m_offer,
+		m_keyEpoch);
+	identityBinding.insert(
+		identityBinding.end(),
+		m_localReveal.begin(),
+		m_localReveal.begin() + KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET);
+	RDSDeviceIdentitySignature identitySignature{};
+	if (SignDeviceIdentity(
+		identityBinding.data(),
+		identityBinding.size(),
+		&identitySignature) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+	{
+		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+	}
+	std::copy(
+		identitySignature.begin(),
+		identitySignature.end(),
+		m_localReveal.begin() + KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET);
 	return RDSKeyExchangeResult::SuccessKeyExchangeResult;
 }
 
@@ -491,6 +537,39 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::receiveReveal(
 		fail();
 		return RDSKeyExchangeResult::CommitmentMismatchKeyExchangeResult;
 	}
+	RDSDeviceIdentityPublicKey peerIdentityPublicKey{};
+	std::copy_n(
+		revealMessage.begin() + KEY_EXCHANGE_IDENTITY_KEY_OFFSET,
+		peerIdentityPublicKey.size(),
+		peerIdentityPublicKey.begin());
+	RDSDeviceIdentitySignature peerIdentitySignature{};
+	std::copy_n(
+		revealMessage.begin() + KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET,
+		peerIdentitySignature.size(),
+		peerIdentitySignature.begin());
+	std::vector<std::uint8_t> identityBinding = BuildProtocolContext(
+		KEY_IDENTITY_LABEL.data(),
+		KEY_IDENTITY_LABEL.size(),
+		m_sessionId,
+		m_offer,
+		m_keyEpoch);
+	identityBinding.insert(
+		identityBinding.end(),
+		revealMessage.begin(),
+		revealMessage.begin() + KEY_EXCHANGE_IDENTITY_SIGNATURE_OFFSET);
+	if (VerifyDeviceIdentity(
+		peerIdentityPublicKey,
+		identityBinding.data(),
+		identityBinding.size(),
+		peerIdentitySignature) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+		|| FormatDeviceIdentityFingerprint(
+			peerIdentityPublicKey,
+			&m_peerIdentityFingerprint)
+			!= RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+	{
+		fail();
+		return RDSKeyExchangeResult::IdentityAuthenticationFailedKeyExchangeResult;
+	}
 	const RDSKeyExchangeResult result = deriveSecrets(
 		revealMessage,
 		authenticationCode);
@@ -514,7 +593,7 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::deriveSecrets(
 	std::memcpy(publicBlob.data(), &blobHeader, sizeof(blobHeader));
 	std::copy(
 		peerReveal.begin() + 41,
-		peerReveal.end(),
+		peerReveal.begin() + KEY_EXCHANGE_EPHEMERAL_REVEAL_SIZE,
 		publicBlob.begin() + sizeof(blobHeader));
 	RDSKeyHandle peerKey;
 	if (!BCRYPT_SUCCESS(BCryptImportKeyPair(
@@ -735,6 +814,17 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::receiveConfirmation(
 	return RDSKeyExchangeResult::SuccessKeyExchangeResult;
 }
 
+RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::peerIdentityFingerprint(
+	std::wstring *fingerprint) const
+{
+	if (fingerprint == nullptr)
+		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
+	if (m_peerIdentityFingerprint.empty())
+		return RDSKeyExchangeResult::InvalidStateKeyExchangeResult;
+	*fingerprint = m_peerIdentityFingerprint;
+	return RDSKeyExchangeResult::SuccessKeyExchangeResult;
+}
+
 RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::takeKeyMaterial(
 	RDSAeadKeyMaterial *keyMaterial)
 {
@@ -752,6 +842,7 @@ void RDSKeyExchange::RDSKeyExchangeData::fail()
 {
 	m_localKey.reset();
 	m_keyMaterial.clear();
+	m_peerIdentityFingerprint.clear();
 	ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
 	m_state = RDSKeyExchangeState::FailedKeyExchangeState;
 }
@@ -802,6 +893,12 @@ RDSKeyExchangeResult RDSKeyExchange::receiveConfirmation(
 	const std::vector<std::uint8_t> &confirmationMessage)
 {
 	return m_data->receiveConfirmation(confirmationMessage);
+}
+
+RDSKeyExchangeResult RDSKeyExchange::peerIdentityFingerprint(
+	std::wstring *fingerprint) const
+{
+	return m_data->peerIdentityFingerprint(fingerprint);
 }
 
 RDSKeyExchangeResult RDSKeyExchange::takeKeyMaterial(

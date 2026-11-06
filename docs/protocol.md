@@ -59,7 +59,7 @@
 | 42 | FILE_PULL_REQUEST | Client → Relay → Server | 授权根目录内的 UTF-8 相对文件路径 |
 | 43 | DATA_OFFER | Relay → Endpoint | 可选 kturn 模式的版本化二进制 UDP/KCP Route 参数；在 `PAIR_OK` 前发送 |
 | 44 | KEY_COMMIT | Endpoint → Relay → Peer | 临时 ECDH reveal 的 session-bound SHA-256 commitment |
-| 45 | KEY_REVEAL | Endpoint → Relay → Peer | 角色、epoch、256-bit nonce 和 P-256 临时公钥 |
+| 45 | KEY_REVEAL | Endpoint → Relay → Peer | v2：角色、epoch、256-bit nonce、P-256 临时公钥、长期设备公钥与签名 |
 | 46 | KEY_CONFIRMATION | Endpoint → Relay → Peer | 用户核验后发送的 transcript confirmation HMAC |
 | 47 | KEY_REJECT | Endpoint → Relay → Peer | 空；拒绝端到端验证码或终止握手 |
 
@@ -89,6 +89,21 @@ kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RD
 `DATA_HELLO` 和 `DATA_READY` 使用 Relay 绑定 HMAC；只有双方确认端到端验证码后才启动 KCP。
 KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoch，nonce 为每方向
 32-bit 前缀加严格递增的 64-bit sequence。每次 KCP output（包括重传）分配新的外层 sequence。
+
+### KEY_REVEAL v2 与长期设备身份
+
+- 每个 Windows 用户首次使用时由 Microsoft Software Key Storage Provider 创建 ECDSA P-256 设备密钥；
+  私钥策略禁止导出且只允许签名，握手只发送 72 字节 CNG 公钥 blob。
+- `KEY_REVEAL` 的设备签名覆盖 session、route、generation、conversation、epoch、角色、随机 nonce、
+  临时 ECDH 公钥和设备公钥；Relay 只能转发，不能替换临时密钥而不触发验证失败。
+- 完整已签名 reveal 进入 commitment 和 ECDH transcript，因此设备身份、SAS、确认 HMAC 与方向数据密钥
+  绑定到同一会话。
+- 首次 SAS 被双方用户批准且 KCP 会话启动后，Credential Manager 保存公开指纹、显示名、最后连接时间和
+  权限范围；不保存 ECDH 私钥、会话密钥或一次性 token。
+- 后续连接必须验证同一设备签名并显示已知指纹。未知或变化的指纹回到首次 SAS 流程；用户可在 Pairing
+  菜单查看或撤销信任。撤销会关闭当前角色的活动连接，Server 同时轮换 token；设备信任只允许建立加密
+  transport，不继承键鼠、命令、文件或终端授权。
+- v2 端点拒绝未携带设备签名的旧 `KEY_REVEAL` v1；升级时 Client 与 Server 必须同步更新，不静默降级。
 
 ## 一次性配对令牌
 
@@ -159,5 +174,6 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 - kturn 只解析外层 Route，不终止 KCP、不解析 RDP 字节流。
 - kturn KCP payload 已使用经临时 P-256 ECDH、commit/reveal、人工 SAS 和确认 MAC 建立的
   E2E AES-256-GCM；绑定 HMAC 仍只用于 UDP Route 绑定，未复用为数据密钥。
-- 控制协议已由 TLS 1.2+ 保护，并在证书错误时 fail closed；长期设备身份、一次性配对令牌、限速/配额和
-  公网双机验收仍未完成，因此当前版本仍不能直接作为公网产品部署。
+- 控制协议已由 TLS 1.2+ 保护，并在证书错误时 fail closed；一次性 token、长期设备签名和本地撤销已完成。
+  独立密码审计、跨实例限速/配额、生产证书运维与公网双机验收仍未完成，因此当前版本仍不能直接作为
+  公网产品部署。

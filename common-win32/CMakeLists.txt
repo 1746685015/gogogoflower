@@ -18,6 +18,7 @@ add_library(remote_relay STATIC
 	src/crypto_hash.cpp
 	src/data_offer.cpp
 	src/data_plane_auth.cpp
+	src/device_identity.cpp
 	src/diagnostics.cpp
 	src/file_transfer.cpp
 	src/hkdf_sha256.cpp
@@ -43,13 +44,14 @@ target_include_directories(remote_relay
 
 target_compile_definitions(remote_relay PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Secur32 Ws2_32 PRIVATE kcp_vendor)
+target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Ncrypt Secur32 Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
 	src/file_task_controller.cpp
 	src/persistent_config.cpp
 	src/relay_app_controller.cpp
 	src/relay_app_window.cpp
+	src/trusted_device_store.cpp
 )
 
 target_include_directories(remote_ui

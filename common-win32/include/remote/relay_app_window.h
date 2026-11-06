@@ -94,6 +94,8 @@ private:
 	void offerBackup();
 	void generatePairingToken();
 	void copyPairingToken();
+	void viewTrustedDevices();
+	void revokeTrustedDevices();
 	void savePersistentConnection();
 	void forgetPersistentConnection();
 	void setStartupEnabled(bool enabled);

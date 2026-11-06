@@ -25,10 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
-| x64 Debug CTest | PASS | 19/19；包含 CNG token、Schannel、HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
-| x86 Debug CTest | PASS | 19/19；与 x64 使用相同 token、协议、TLS 指纹和加密向量 |
-| x64 Release CTest | PASS | 19/19；包含 CNG token 与完整核心测试集合 |
-| x86 Release CTest | PASS | 19/19；包含 CNG token 与完整核心测试集合 |
+| x64 Debug CTest | PASS | 21/21；包含 CNG token/设备身份、信任撤销、Schannel、HKDF、AEAD、KCP 和真实 UDP session |
+| x86 Debug CTest | PASS | 21/21；与 x64 使用相同身份、协议、TLS 指纹和加密向量 |
+| x64 Release CTest | PASS | 21/21；包含 CNG token、设备身份与完整核心测试集合 |
+| x86 Release CTest | PASS | 21/21；包含 CNG token、设备身份与完整核心测试集合 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -70,6 +70,9 @@
 | AES-256-GCM codec | PASS | 独立字节向量、方向密钥、AAD/payload 篡改、错误 epoch、nonce 复用拒绝 |
 | KCP replay protection | PASS | 重复包拒绝、窗口内乱序接受、窗口外旧包拒绝 |
 | ECDH + manual SAS | PASS | 双端同码/同密钥、commitment/confirmation 篡改、用户拒绝 |
+| Persistent device identity | PASS | 不可导出/仅签名 CNG ECDSA P-256、稳定公钥/指纹、签名篡改及重算 commitment 后身份替换拒绝 |
+| Trusted device lifecycle | PASS | 首次固定、查找/列表、最后连接与权限范围、撤销后不再命中 |
+| Device identity UI integration | PASS | x64 双 Viewer 与 x86 单 Viewer 均完成签名验证、信任更新和真实 RDP/KCP 闭环 |
 | Encrypted KCP UDP integration | PASS | 本机真实 UDP Relay；每 9 个 DATA 包丢 1 个，128 KiB 双向流一致 |
 | Go key-exchange forwarding | PASS | `KEY_COMMIT/REVEAL/CONFIRMATION/REJECT` 双向不透明转发 |
 | One-time pairing token | PASS | CNG 256-bit 生成、策略边界、原子单次消费、过期/重用拒绝、同连接轮换和旧 KEY 回环限制 |
@@ -88,7 +91,7 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - 三个以上 Viewer 和长时间多人压力。
 - Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
-- 生产 CA 公网证书/续期、长期设备身份、密码协议独立审计和跨实现互操作。
+- 生产 CA 公网证书/续期、密码协议独立审计、第二实现互操作和集中设备恢复/撤销。
 - 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
 - 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
 - Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。

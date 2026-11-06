@@ -39,6 +39,7 @@ enum class RDSKeyExchangeResult
 	InvalidStateKeyExchangeResult,
 	InvalidMessageKeyExchangeResult,
 	CommitmentMismatchKeyExchangeResult,
+	IdentityAuthenticationFailedKeyExchangeResult,
 	AuthenticationFailedKeyExchangeResult,
 	CryptoProviderErrorKeyExchangeResult
 };
@@ -66,6 +67,7 @@ public:
 		std::vector<std::uint8_t> *confirmationMessage);
 	RDSKeyExchangeResult receiveConfirmation(
 		const std::vector<std::uint8_t> &confirmationMessage);
+	RDSKeyExchangeResult peerIdentityFingerprint(std::wstring *fingerprint) const;
 	RDSKeyExchangeResult takeKeyMaterial(RDSAeadKeyMaterial *keyMaterial);
 
 private:

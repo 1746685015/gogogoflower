@@ -18,6 +18,7 @@
 | C++ Client/Server 与 Go Relay 配对 | Verified on this machine | 双端真实 TCP 配对探针 |
 | TLS 控制面与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Win32 Schannel、系统信任/测试证书固定、错误指纹拒绝 |
 | 一次性配对令牌 | Verified on this machine | CNG 256-bit 随机数、默认 300 秒/1 次、Relay 原子消费、在线轮换、重用/过期拒绝 |
+| 长期设备身份与撤销 | Verified core | CNG 持久化 ECDSA P-256、临时 ECDH 签名、首次 SAS 固定指纹、已知设备提示、信任列表/撤销 |
 | Relay/kturn 资源治理 | Verified core | 全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证退避、单 Route UDP 包/字节令牌桶 |
 | kturn UDP/KCP 数据面 | Verified core | 认证 Route、官方 KCP、AES-256-GCM、重放窗口、丢包下 128 KiB 双向流 |
 | E2E 临时密钥认证 | Verified core / UI acceptance pending | P-256 commit/reveal、人工六位码、HKDF 方向密钥、确认 MAC；独立安全评审待完成 |
@@ -69,9 +70,10 @@ Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝�
 系统信任、主机名、有效期、服务器用途和撤销检查；上面的自签名证书只能用于本机测试，自动化脚本会通过
 `RDS_RELAY_CERT_SHA256` 固定其精确 SHA-256 指纹。生产环境禁止使用测试证书或测试指纹模式。
 
-控制面使用 TLS，配对使用 256-bit 短期限次令牌，且 KCP payload 有独立的 E2E 临时密钥。长期设备身份、
-设备撤销、跨实例限速/配额和公网双机验收未完成前，仍不能直接把当前版本作为公网产品部署。当前版本已有
-单进程连接、会话与 UDP Route 配额，但还没有跨实例共享限流、设备维度限流和生产容量数据。
+控制面使用 TLS，配对使用 256-bit 短期限次令牌；KCP payload 使用临时 ECDH 密钥，并由不可导出的长期
+设备密钥签名。跨实例限速/配额、独立密码协议审计、生产证书运维和公网双机验收未完成前，仍不能直接把
+当前版本作为公网产品部署。当前版本已有单进程连接、会话与 UDP Route 配额，但还没有跨实例共享限流、
+设备维度限流和生产容量数据。
 
 ## 构建 Windows 原型
 

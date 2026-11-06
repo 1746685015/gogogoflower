@@ -35,6 +35,7 @@ M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路�
 | Display / Recorder | 共享矩形切换、可见 AVI 录制和磁盘检查 | 隐蔽录制、音频、压缩编码 |
 | Remote Browser / Backup | 授权根目录、路径限制、流式归档、复用校验传输 | 驱动级盘符、整机默认采集 |
 | Persistent Config | Credential Manager 仅保存 Relay 地址/端口、可见 HKCU 登录启动 | 持久化一次性 token、Windows 服务、规避安全软件 |
+| Device Identity | CNG 持久化不可导出 ECDSA P-256、签名临时 ECDH、信任指纹/最后连接/权限范围/撤销 | 把配对 token 当长期身份、自动授予键鼠权限 |
 
 ## Relay 并发模型
 

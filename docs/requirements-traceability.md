@@ -120,6 +120,7 @@
 | 文件映射等价能力 | Implemented / boundary confirmation required | `remote_file_browser_tests` 路径穿越拒绝、ADR-005 |
 | 备份上传 | Implemented / core verified | `backup_archive_tests` 与 M5 校验/续传文件通道 |
 | 一次性 token / 可见启动 | Implemented / sign-in test pending | CNG token 不落盘、Credential Manager 只保存端点、HKCU Run 启停 |
+| 长期设备身份与撤销 | Verified core | CNG ECDSA P-256 签名临时 ECDH、首次 SAS 固定指纹、信任列表/最后连接/权限范围/撤销 |
 
 ## kturn/KCP 工程化升级追踪
 
@@ -132,5 +133,6 @@
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
 | 控制面 TLS 与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Schannel、缺证书/错误指纹 fail closed；公网 CA 双机验收待完成 |
-| 长期端点身份/PAKE 与独立密码审计 | Not Started | 人工 SAS 不能替代该项 |
+| 长期端点身份与本地撤销 | Verified core | `device_identity_tests`、`trusted_device_store_tests`、ADR-011 |
+| PAKE 评估与独立密码审计 | Not Started | 当前设备签名 + SAS 组合仍需外部评审和第二实现互操作 |
 | 真实双机 RDP/KCP 与弱网长稳 | Not Started | 需要外部环境验收 |

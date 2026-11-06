@@ -205,7 +205,7 @@ SharingSession / Viewer-independent state         Viewer / UI
 - [x] 外层包包含 key epoch 和单调 packet sequence，接收端维护 128 包重放窗口。
 - [ ] 每次重新配对或超过密钥寿命后轮换密钥；旧 epoch 只保留短暂过渡窗口。
 - [x] kturn 能路由但不能读取 KCP/RDP 明文；Relay 日志不包含密钥、payload 或 invitation。
-- [x] 一次性配对 token 不落盘；Credential Manager 只保存 Relay 地址/端口，长期设备身份仍待实现。
+- [x] 一次性配对 token 不落盘；Credential Manager 保存 Relay 端点与公开信任记录，CNG 私钥不可导出。
 - [ ] 敏感缓冲区在生命周期结束时清零；崩溃转储策略明确。
 - [ ] 密码协议实现必须经过独立代码审查和互操作测试，不能仅靠单元测试宣称安全。
 

@@ -73,6 +73,9 @@
 - AES-256-GCM 独立字节向量；完整外层头 AAD、ciphertext、tag 和 key epoch 篡改拒绝。
 - 每方向 nonce 单调性、重复 sequence 拒绝、重放窗口内乱序接受和窗口外旧包拒绝。
 - P-256 commitment/reveal transcript、双方相同 SAS、confirmation HMAC 和方向密钥对应关系。
+- 持久化 CNG ECDSA P-256 设备公钥稳定性、签名成功/篡改拒绝、重算 commitment 后替换设备公钥仍拒绝、
+  64 位十六进制指纹。
+- 首次设备信任写入、查找、按最后连接排序、显示时间和撤销后拒绝命中。
 - commitment/confirmation 篡改和任一端人工拒绝时，不启动 KCP、不释放数据密钥。
 - Go Relay 对四种密钥交换消息只做方向/会话/长度检查并原样转发。
 - 本机真实 UDP Relay 上执行 128 KiB 双向 KCP 字节流，并周期性丢弃 DATA 包验证恢复。

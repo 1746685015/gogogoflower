@@ -57,6 +57,22 @@ target_compile_options(pairing_token_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(pairing_token_tests PRIVATE remote_relay)
 add_test(NAME pairing_token_tests COMMAND pairing_token_tests)
 
+add_executable(device_identity_tests
+	tests/protocol/device_identity_tests.cpp
+)
+target_compile_definitions(device_identity_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(device_identity_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(device_identity_tests PRIVATE remote_relay)
+add_test(NAME device_identity_tests COMMAND device_identity_tests)
+
+add_executable(trusted_device_store_tests
+	tests/protocol/trusted_device_store_tests.cpp
+)
+target_compile_definitions(trusted_device_store_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(trusted_device_store_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(trusted_device_store_tests PRIVATE remote_ui)
+add_test(NAME trusted_device_store_tests COMMAND trusted_device_store_tests)
+
 add_executable(udp_envelope_tests
 	tests/protocol/udp_envelope_tests.cpp
 )

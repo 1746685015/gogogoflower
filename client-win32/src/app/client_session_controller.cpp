@@ -22,6 +22,7 @@
 #include "remote/backup_archive.h"
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
+#include "remote/trusted_device_store.h"
 
 namespace
 {
@@ -246,10 +247,30 @@ HRESULT RDSClientSessionController::handleKeyExchangeMessage(
 		if (m_keyExchange->receiveReveal(payload, &authenticationCode)
 			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		const std::wstring prompt =
-			L"Compare this code with the Server through a trusted channel:\n\n"
-			+ authenticationCode
-			+ L"\n\nContinue only when both screens show exactly the same code.";
+		std::wstring fingerprint;
+		if (m_keyExchange->peerIdentityFingerprint(&fingerprint)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
+		RDSTrustedDeviceRecord trustedDevice;
+		const bool knownDevice = SUCCEEDED(FindTrustedDevice(
+			false,
+			fingerprint,
+			&trustedDevice));
+		const std::wstring prompt = knownDevice
+			? L"The Server signature matches a trusted device.\n\nDevice: "
+				+ trustedDevice.displayName + L"\nFingerprint: "
+				+ FormatTrustedDeviceFingerprint(fingerprint)
+				+ L"\nLast connected: "
+				+ FormatTrustedDeviceLastSeen(trustedDevice.lastSeenFileTime)
+				+ L"\nSession code: " + authenticationCode
+				+ L"\n\nContinue with this known device?"
+			: L"A new Server device identity is requesting trust.\n\nFingerprint: "
+				+ FormatTrustedDeviceFingerprint(fingerprint)
+				+ L"\nSession code: " + authenticationCode
+				+ L"\n\nCompare the code through a trusted channel. Approving pins this "
+					L"device identity for future change detection.";
 		const bool accepted = MessageBoxW(
 			GetParent(m_sessionHost),
 			prompt.c_str(),
@@ -297,6 +318,12 @@ HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
 {
 	if (status == nullptr || !m_keyExchange || !m_hasPendingDataOffer)
 		return E_INVALIDARG;
+	std::wstring peerFingerprint;
+	if (m_keyExchange->peerIdentityFingerprint(&peerFingerprint)
+		!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+	{
+		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	}
 	RDSAeadKeyMaterial keyMaterial;
 	if (m_keyExchange->takeKeyMaterial(&keyMaterial)
 		!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
@@ -321,7 +348,11 @@ HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
 	m_keyExchange.reset();
 	m_pendingDataOfferSessionId = RDSRelaySessionId();
 	m_hasPendingDataOffer = false;
-	*status = L"End-to-end key verification succeeded; encrypted KCP transport started.";
+	const HRESULT trustResult = RememberTrustedDevice(false, peerFingerprint);
+	*status = SUCCEEDED(trustResult)
+		? L"Device identity verified and remembered; encrypted KCP transport started."
+		: L"Device identity verified, but its trust record could not be saved; "
+			L"encrypted KCP transport started.";
 	return S_OK;
 }
 
