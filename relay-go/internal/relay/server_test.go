@@ -66,6 +66,67 @@ func TestRegisterPairAndBidirectionalTunnel(t *testing.T) {
 	}
 }
 
+func TestOneTimePairingTokenCanRotateWithoutDroppingSessions(t *testing.T) {
+	address, stopServer := startTestServerWithConfig(t, Config{
+		MaximumPayload: testMaximumPayload,
+		PairTimeout:    5 * time.Second,
+		IdleTimeout:    5 * time.Second,
+		WriteTimeout:   2 * time.Second,
+	})
+	defer stopServer()
+
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	firstClient := dialTestEndpoint(t, address)
+	defer firstClient.Close()
+	secondClient := dialTestEndpoint(t, address)
+	defer secondClient.Close()
+	firstToken := "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	secondToken := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+
+	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, firstToken, 60, 1)
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
+		t.Fatalf("register response type = %d, want TypeRegisterOK", result.Type)
+	}
+	sendTokenMessage(t, firstClient, protocol.TypeConnect, 2, firstToken, 0, 0)
+	firstServerPair := readTestMessage(t, serverConnection)
+	firstClientPair := readTestMessage(t, firstClient)
+	if firstServerPair.Type != protocol.TypePairOK || firstClientPair.Type != protocol.TypePairOK {
+		t.Fatal("first one-time token did not pair")
+	}
+
+	sendTokenMessage(t, secondClient, protocol.TypeConnect, 3, firstToken, 0, 0)
+	if response := decodeErrorResponse(t, readTestMessage(t, secondClient)); response.Code != "SERVER_UNAVAILABLE" {
+		t.Fatalf("reused token error code = %q, want SERVER_UNAVAILABLE", response.Code)
+	}
+	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 4, secondToken, 60, 1)
+	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
+		t.Fatalf("rotation response type = %d, want TypeRegisterOK", result.Type)
+	}
+	sendTokenMessage(t, secondClient, protocol.TypeConnect, 5, secondToken, 0, 0)
+	secondServerPair := readTestMessage(t, serverConnection)
+	secondClientPair := readTestMessage(t, secondClient)
+	if secondServerPair.Type != protocol.TypePairOK || secondClientPair.Type != protocol.TypePairOK {
+		t.Fatal("rotated one-time token did not pair")
+	}
+	if firstServerPair.SessionID == secondServerPair.SessionID {
+		t.Fatal("token rotation reused an existing session ID")
+	}
+
+	firstSessionPayload := []byte("first-session-remains-active")
+	writeTestMessage(t, firstClient, protocol.Message{
+		Type:      protocol.TypeTunnelData,
+		RequestID: 6,
+		SessionID: firstClientPair.SessionID,
+		Payload:   firstSessionPayload,
+	})
+	forwarded := readTestMessage(t, serverConnection)
+	if forwarded.Type != protocol.TypeTunnelData || forwarded.SessionID != firstClientPair.SessionID ||
+		!bytes.Equal(forwarded.Payload, firstSessionPayload) {
+		t.Fatalf("first session was not preserved after token rotation: %#v", forwarded)
+	}
+}
+
 func TestKeyExchangeMessagesAreOpaqueAndBidirectional(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()
@@ -696,6 +757,7 @@ func startTestServerWithConfig(t *testing.T, config Config) (string, func()) {
 		t.Fatalf("net.Listen() error = %v", err)
 	}
 	config.Address = listener.Addr().String()
+	config.AllowLegacyPairing = true
 	relayServer, err := NewServer(config, log.New(io.Discard, "", 0))
 	if err != nil {
 		listener.Close()
@@ -768,6 +830,31 @@ func sendKeyMessage(t *testing.T, connection net.Conn, messageType protocol.Mess
 	t.Helper()
 
 	payload, err := json.Marshal(KeyRequest{Key: key})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	writeTestMessage(t, connection, protocol.Message{
+		Type:      messageType,
+		RequestID: requestID,
+		Payload:   payload,
+	})
+}
+
+func sendTokenMessage(
+	t *testing.T,
+	connection net.Conn,
+	messageType protocol.MessageType,
+	requestID uint64,
+	token string,
+	expiresInSeconds int,
+	maximumUses int,
+) {
+	t.Helper()
+	payload, err := json.Marshal(pairingRequest{
+		Token:            token,
+		ExpiresInSeconds: expiresInSeconds,
+		MaximumUses:      maximumUses,
+	})
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}

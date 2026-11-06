@@ -92,6 +92,8 @@ private:
 	void offerFile();
 	void toggleRecording();
 	void offerBackup();
+	void generatePairingToken();
+	void copyPairingToken();
 	void savePersistentConnection();
 	void forgetPersistentConnection();
 	void setStartupEnabled(bool enabled);

@@ -26,7 +26,8 @@ std::wstring TestPath()
 		directory.data());
 	if (length == 0 || length >= directory.size())
 		return std::wstring();
-	return std::wstring(directory.data()) + L"\\screen_recorder_test.avi";
+	return std::wstring(directory.data()) + L"\\screen_recorder_test_"
+		+ std::to_wstring(GetCurrentProcessId()) + L".avi";
 }
 }
 

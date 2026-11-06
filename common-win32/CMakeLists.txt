@@ -25,6 +25,7 @@ add_library(remote_relay STATIC
 	src/kcp_adapter.cpp
 	src/kcp_channel.cpp
 	src/kcp_udp_session.cpp
+	src/pairing_token.cpp
 	src/rdp_transport_stream.cpp
 	src/remote_file_browser.cpp
 	src/relay_connection.cpp

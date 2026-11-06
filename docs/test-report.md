@@ -25,10 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
-| x64 Debug CTest | PASS | 18/18；新增 Schannel 指纹解析，包含 HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
-| x86 Debug CTest | PASS | 18/18；与 x64 使用相同协议、TLS 指纹和加密向量 |
-| x64 Release CTest | PASS | 18/18 |
-| x86 Release CTest | PASS | 18/18 |
+| x64 Debug CTest | PASS | 19/19；包含 CNG token、Schannel、HKDF、AEAD、ECDH/SAS、KCP 和真实 UDP session |
+| x86 Debug CTest | PASS | 19/19；与 x64 使用相同 token、协议、TLS 指纹和加密向量 |
+| x64 Release CTest | PASS | 19/19；包含 CNG token 与完整核心测试集合 |
+| x86 Release CTest | PASS | 19/19；包含 CNG token 与完整核心测试集合 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -47,14 +47,14 @@
 | Relay invitation authorization | PASS | Server 转发；Client 伪造返回 `NOT_AUTHORIZED` |
 | RDP transport integration | PASS | 独立进程双向交换真实 RDP 会话字节并优雅关闭 |
 | Client/Server RDP UI integration | PASS | Viewer ActiveX、参与者、授权/暂停、连续三轮重连 |
-| UI visual screenshot | PASS | UI 集成脚本生成 Server 权限与 Client Viewer 截图；KEY 已遮蔽 |
+| UI visual screenshot | PASS | UI 集成脚本生成 Server 权限与 Client Viewer 截图；配对凭证已遮蔽 |
 | Relay one-to-many session unit/integration | PASS | 同一 Server 两个 session、双向定向、单 Client 清理隔离 |
 | Two-Viewer RDP UI integration | PASS | 两个 Viewer 同时认证并保持独立 transport |
 | Single-controller arbitration | PASS | A 获权、B 拒绝、A 释放、B 获权、Server 撤销 |
 | Participant disconnect isolation | PASS | 当前控制者退出后另一 Viewer 保持 RDP/Relay 连接，并成功重新取得控制 |
 | Control lease timeout | PASS | 测试配置 2 秒，超时自动撤销并通知 Client；默认 300 秒 |
 | M4 repeated lifecycle | PASS | 双 Client 完整仲裁与退出流程连续三轮 |
-| M4 visual screenshot | PASS | Server 双参与者日志与 Client 权限状态；KEY 已遮蔽 |
+| M4 visual screenshot | PASS | Server 双参与者日志与 Client 权限状态；配对凭证已遮蔽 |
 | M5 task payload codec | PASS | 命令、文件 offer/chunk/offset/verify 正常与超限/畸形拒绝 |
 | Command task runner | PASS | 输出、退出码、1 秒超时、取消；Job Object 终止子进程树 |
 | Authorized command UI | PASS | Client 提交、Server 显式测试批准、输出与 exit 0 回传 |
@@ -64,7 +64,7 @@
 | Interactive terminal core | PASS | 持续 shell 输入、分块输出、exit 0、超时/中断基础设施 |
 | Backup archive | PASS | 两文件/嵌套目录流式归档，文件数与字节结构复核 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
-| Visible AVI recorder core | PASS | 64×64、5 FPS 录制，停止后 AVI 大小与清理检查 |
+| Visible AVI recorder core | PASS | 64×64、5 FPS 录制；进程唯一临时文件使四构型并行执行不冲突 |
 | VS debug target self-test | PASS | 可附加最小目标计算与 `--self-test`；不等于双机调试通过 |
 | RFC 5869 HKDF vectors | PASS | SHA-256 case 1/case 3 与最大输出长度边界 |
 | AES-256-GCM codec | PASS | 独立字节向量、方向密钥、AAD/payload 篡改、错误 epoch、nonce 复用拒绝 |
@@ -72,6 +72,7 @@
 | ECDH + manual SAS | PASS | 双端同码/同密钥、commitment/confirmation 篡改、用户拒绝 |
 | Encrypted KCP UDP integration | PASS | 本机真实 UDP Relay；每 9 个 DATA 包丢 1 个，128 KiB 双向流一致 |
 | Go key-exchange forwarding | PASS | `KEY_COMMIT/REVEAL/CONFIRMATION/REJECT` 双向不透明转发 |
+| One-time pairing token | PASS | CNG 256-bit 生成、策略边界、原子单次消费、过期/重用拒绝、同连接轮换和旧 KEY 回环限制 |
 | Control admission limits | PASS | 全局/单 IP 同时连接、新连接令牌桶、失败窗口、指数退避、跟踪表硬上限 |
 | Session capacity limits | PASS | 全局/单 Server/单 Client IP session 上限、`CAPACITY_LIMIT`、断开后恢复 |
 | UDP per-route rate limits | PASS | 包/字节双令牌桶、Route 隔离、状态上限、超额丢弃统计 |

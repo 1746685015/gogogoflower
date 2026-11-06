@@ -25,7 +25,7 @@
 | B2 | 录屏 | Implemented / core verified | `RDSScreenRecorder` | 显式确认、可见状态、AVI 生成/终止/磁盘检查；人工回放待验收 |
 | B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |
 | B2 | 双屏 | Implemented / multi-monitor test pending | Sharing `SetDesktopSharedRect` | 枚举、单屏/虚拟桌面切换与显示变化刷新；当前机器缺双屏证据 |
-| B2 | 固定 KEY/常驻 | Implemented / sign-in test pending | Credential Manager / HKCU Run | 显式保存、可见启动、禁用和撤销；尚未执行重新登录验收 |
+| B2 | 一次性 token/常驻 | Implemented / sign-in test pending | CNG / Credential Manager / HKCU Run | token 不落盘，端点显式保存、可见启动；尚未执行重新登录验收 |
 | C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
@@ -67,7 +67,7 @@
 | 后台 Winsock 生命周期 | Verified on this machine | 双端 Relay 集成探针与窗口关闭烟测 |
 | C++/Go 协议兼容 | Verified on this machine | `relay_protocol_tests` 和真实 TCP 配对 |
 | x64/x86 Debug/Release | Verified on this machine | 2026-10-28 本机构建矩阵 |
-| 可视截图 | Verified on this machine | `docs/evidence/`；KEY 已遮蔽，ActiveX 像素表面受 `PrintWindow` 限制 |
+| 可视截图 | Verified on this machine | `docs/evidence/`；token 已遮蔽，ActiveX 像素表面受 `PrintWindow` 限制 |
 
 ## M3 追踪
 
@@ -119,7 +119,7 @@
 | 可见录屏 | Implemented / core verified | `screen_recorder_tests` 生成并完成 AVI；授权/停止 UI 已实现 |
 | 文件映射等价能力 | Implemented / boundary confirmation required | `remote_file_browser_tests` 路径穿越拒绝、ADR-005 |
 | 备份上传 | Implemented / core verified | `backup_archive_tests` 与 M5 校验/续传文件通道 |
-| 固定 KEY / 可见启动 | Implemented / sign-in test pending | Credential Manager 保存/撤销、HKCU Run 启停、`--startup` 可见注册 |
+| 一次性 token / 可见启动 | Implemented / sign-in test pending | CNG token 不落盘、Credential Manager 只保存端点、HKCU Run 启停 |
 
 ## kturn/KCP 工程化升级追踪
 

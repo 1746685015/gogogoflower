@@ -1,7 +1,6 @@
 package relay
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -14,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/1746685015/gogogoflower/relay-go/internal/dataplane"
 	"github.com/1746685015/gogogoflower/relay-go/internal/protocol"
@@ -34,6 +32,9 @@ const (
 	defaultAuthenticationFailureLimit     = 8
 	defaultAuthenticationFailureWindow    = time.Minute
 	defaultAuthenticationBackoff          = 5 * time.Second
+	defaultMinimumPairingTokenLifetime    = 30 * time.Second
+	defaultMaximumPairingTokenLifetime    = 15 * time.Minute
+	defaultMaximumPairingTokenUses        = 8
 )
 
 var errCloseRequested = errors.New("endpoint requested session close")
@@ -58,10 +59,10 @@ type Config struct {
 	AuthenticationFailureLimit     int
 	AuthenticationFailureWindow    time.Duration
 	AuthenticationBackoff          time.Duration
-}
-
-type KeyRequest struct {
-	Key string
+	MinimumPairingTokenLifetime    time.Duration
+	MaximumPairingTokenLifetime    time.Duration
+	MaximumPairingTokenUses        int
+	AllowLegacyPairing             bool
 }
 
 type ErrorResponse struct {
@@ -100,6 +101,9 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	}
 	if config.Address == "" {
 		return nil, errors.New("relay address is required")
+	}
+	if config.AllowLegacyPairing && !isLoopbackListenAddress(config.Address) {
+		return nil, errors.New("legacy pairing keys are restricted to an explicit loopback address")
 	}
 	if config.MaximumPayload == 0 {
 		return nil, errors.New("maximum payload must be greater than zero")
@@ -153,7 +157,9 @@ func applyResourceDefaults(config *Config) error {
 		config.MaximumSessions < 0 || config.MaximumSessionsPerServer < 0 ||
 		config.MaximumSessionsPerIP < 0 ||
 		config.AuthenticationFailureLimit < 0 ||
-		config.AuthenticationFailureWindow < 0 || config.AuthenticationBackoff < 0 {
+		config.AuthenticationFailureWindow < 0 || config.AuthenticationBackoff < 0 ||
+		config.MinimumPairingTokenLifetime < 0 || config.MaximumPairingTokenLifetime < 0 ||
+		config.MaximumPairingTokenUses < 0 {
 		return errors.New("resource limits must not be negative")
 	}
 	if config.MaximumConnections == 0 {
@@ -192,6 +198,15 @@ func applyResourceDefaults(config *Config) error {
 	if config.AuthenticationBackoff == 0 {
 		config.AuthenticationBackoff = defaultAuthenticationBackoff
 	}
+	if config.MinimumPairingTokenLifetime == 0 {
+		config.MinimumPairingTokenLifetime = defaultMinimumPairingTokenLifetime
+	}
+	if config.MaximumPairingTokenLifetime == 0 {
+		config.MaximumPairingTokenLifetime = defaultMaximumPairingTokenLifetime
+	}
+	if config.MaximumPairingTokenUses == 0 {
+		config.MaximumPairingTokenUses = defaultMaximumPairingTokenUses
+	}
 	if config.MaximumConnectionsPerIP > config.MaximumConnections {
 		return errors.New("per-IP connection limit must not exceed the global connection limit")
 	}
@@ -200,6 +215,9 @@ func applyResourceDefaults(config *Config) error {
 	}
 	if config.MaximumSessionsPerIP > config.MaximumSessions {
 		return errors.New("per-IP session limit must not exceed the global session limit")
+	}
+	if config.MinimumPairingTokenLifetime > config.MaximumPairingTokenLifetime {
+		return errors.New("minimum pairing token lifetime must not exceed the maximum lifetime")
 	}
 	return nil
 }
@@ -356,7 +374,7 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 }
 
 func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol.Message) error {
-	if currentEndpoint.known {
+	if currentEndpoint.known && !currentEndpoint.serverRole {
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
 	}
@@ -366,16 +384,27 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 		return errCloseRequested
 	}
 
-	key, err := decodeKey(message.Payload)
+	credential, err := decodeRegisterCredential(message.Payload, server.config, time.Now())
 	if err != nil {
 		server.admission.recordAuthenticationFailure(authenticationKey)
-		server.sendError(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
+		server.sendError(currentEndpoint, message.RequestID, "INVALID_TOKEN", err.Error())
 		return nil
 	}
-	if err := server.sessions.Register(key, currentEndpoint.id); err != nil {
+	register := server.sessions.RegisterToken
+	if currentEndpoint.known {
+		register = func(token string, endpointID uint64, expiresAt time.Time, maximumUses int) error {
+			return server.sessions.RotateToken(endpointID, token, expiresAt, maximumUses)
+		}
+	}
+	if err := register(
+		credential.value,
+		currentEndpoint.id,
+		credential.expiresAt,
+		credential.maximumUses,
+	); err != nil {
 		if errors.Is(err, session.ErrDuplicateKey) {
 			server.admission.recordAuthenticationFailure(authenticationKey)
-			server.sendError(currentEndpoint, message.RequestID, "DUPLICATE_KEY", "server key is already registered")
+			server.sendError(currentEndpoint, message.RequestID, "DUPLICATE_TOKEN", "pairing token is already registered")
 			return nil
 		}
 		return fmt.Errorf("register endpoint: %w", err)
@@ -402,14 +431,14 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		return errCloseRequested
 	}
 
-	key, err := decodeKey(message.Payload)
+	credential, err := decodeConnectCredential(message.Payload, server.config)
 	if err != nil {
 		server.admission.recordAuthenticationFailure(authenticationKey)
-		server.sendPairFailed(currentEndpoint, message.RequestID, "INVALID_KEY", err.Error())
+		server.sendPairFailed(currentEndpoint, message.RequestID, "INVALID_TOKEN", err.Error())
 		return nil
 	}
 
-	sessionID, serverID, err := server.sessions.Pair(key, currentEndpoint.id)
+	sessionID, serverID, err := server.sessions.Pair(credential.value, currentEndpoint.id)
 	if err != nil {
 		if errors.Is(err, session.ErrNotFound) {
 			server.admission.recordAuthenticationFailure(authenticationKey)
@@ -650,39 +679,25 @@ func (currentEndpoint *endpoint) pairExpired(config Config) bool {
 		!time.Now().Before(currentEndpoint.registeredAt.Add(config.PairTimeout))
 }
 
-func decodeKey(payload []byte) (string, error) {
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-
-	var request KeyRequest
-	if err := decoder.Decode(&request); err != nil {
-		return "", errors.New("key request must be valid JSON")
-	}
-	if decoder.Decode(&struct{}{}) != io.EOF {
-		return "", errors.New("key request must contain one JSON value")
-	}
-
-	key := request.Key
-	if len(key) < minimumKeyLength || len(key) > maximumKeyLength {
-		return "", fmt.Errorf("key length must be between %d and %d bytes", minimumKeyLength, maximumKeyLength)
-	}
-	if strings.TrimSpace(key) != key {
-		return "", errors.New("key must not have leading or trailing whitespace")
-	}
-	for _, character := range key {
-		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && character != '-' && character != '_' {
-			return "", errors.New("key contains an unsupported character")
-		}
-	}
-	return key, nil
-}
-
 func isExpectedNetworkClose(err error) bool {
 	if errors.Is(err, net.ErrClosed) {
 		return true
 	}
 	var networkError net.Error
 	return errors.As(err, &networkError) && networkError.Timeout()
+}
+
+func isLoopbackListenAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ipAddress := net.ParseIP(host)
+	return ipAddress != nil && ipAddress.IsLoopback()
 }
 
 func isNetworkTimeout(err error) bool {

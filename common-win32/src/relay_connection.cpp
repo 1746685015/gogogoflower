@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cwctype>
 #include <limits>
 #include <map>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "remote/relay_protocol.h"
+#include "remote/pairing_token.h"
 #include "remote/tls_client_stream.h"
 
 namespace
@@ -35,6 +37,11 @@ namespace
 constexpr long CONNECT_TIMEOUT_SECONDS = 5;
 constexpr long SELECT_INTERVAL_SECONDS = 1;
 constexpr long HEARTBEAT_INTERVAL_SECONDS = 30;
+constexpr unsigned long DEFAULT_PAIRING_TOKEN_LIFETIME_SECONDS = 300;
+constexpr unsigned long MINIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 30;
+constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
+constexpr unsigned long DEFAULT_PAIRING_TOKEN_MAXIMUM_USES = 1;
+constexpr unsigned long MAXIMUM_PAIRING_TOKEN_USES = 8;
 
 struct RDSAddressInfoDeleter
 {
@@ -110,21 +117,69 @@ std::wstring Utf8ToWide(const std::vector<std::uint8_t> &value)
 	return wideValue;
 }
 
-bool IsValidKey(const std::wstring &key)
+int ReadEnvironmentUnsigned(
+	const wchar_t *name,
+	unsigned long fallback,
+	unsigned long minimum,
+	unsigned long maximum,
+	unsigned long *value)
 {
-	if (key.size() < 8U || key.size() > 128U)
-		return false;
-
-	for (wchar_t character : key)
+	if (name == nullptr || value == nullptr || minimum > maximum)
+		return ERROR_INVALID_PARAMETER;
+	SetLastError(ERROR_SUCCESS);
+	const DWORD requiredSize = GetEnvironmentVariableW(name, nullptr, 0);
+	if (requiredSize == 0)
 	{
-		const bool isAsciiLetter =
-			(character >= L'A' && character <= L'Z')
-			|| (character >= L'a' && character <= L'z');
-		const bool isAsciiDigit = character >= L'0' && character <= L'9';
-		if (!isAsciiLetter && !isAsciiDigit && character != L'-' && character != L'_')
-			return false;
+		if (GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+			return ERROR_INVALID_DATA;
+		*value = fallback;
+		return ERROR_SUCCESS;
 	}
-	return true;
+
+	std::vector<wchar_t> buffer(requiredSize);
+	const DWORD copiedSize = GetEnvironmentVariableW(
+		name,
+		buffer.data(),
+		static_cast<DWORD>(buffer.size()));
+	if (copiedSize == 0 || copiedSize >= buffer.size())
+		return ERROR_INVALID_DATA;
+
+	wchar_t *end = nullptr;
+	const unsigned long parsedValue = std::wcstoul(buffer.data(), &end, 10);
+	if (end == buffer.data() || end == nullptr || *end != L'\0'
+		|| parsedValue < minimum || parsedValue > maximum)
+	{
+		return ERROR_INVALID_DATA;
+	}
+	*value = parsedValue;
+	return ERROR_SUCCESS;
+}
+
+int LoadPairingTokenPolicy(unsigned long *lifetimeSeconds, unsigned long *maximumUses)
+{
+	int result = ReadEnvironmentUnsigned(
+		L"RDS_PAIRING_TOKEN_TTL_SECONDS",
+		DEFAULT_PAIRING_TOKEN_LIFETIME_SECONDS,
+		MINIMUM_PAIRING_TOKEN_LIFETIME_SECONDS,
+		MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS,
+		lifetimeSeconds);
+	if (result != ERROR_SUCCESS)
+		return result;
+	return ReadEnvironmentUnsigned(
+		L"RDS_PAIRING_TOKEN_MAXIMUM_USES",
+		DEFAULT_PAIRING_TOKEN_MAXIMUM_USES,
+		1,
+		MAXIMUM_PAIRING_TOKEN_USES,
+		maximumUses);
+}
+
+void ClearSensitiveString(std::wstring *value)
+{
+	if (value == nullptr)
+		return;
+	if (!value->empty())
+		SecureZeroMemory(value->data(), value->size() * sizeof(wchar_t));
+	value->clear();
 }
 
 std::wstring OperationErrorMessage(const wchar_t *operation, int errorCode)
@@ -224,7 +279,7 @@ public:
 		RDSRelayRole role,
 		const std::wstring &host,
 		std::uint16_t port,
-		const std::wstring &key);
+		const std::wstring &token);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(
@@ -237,6 +292,7 @@ public:
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
+	int rotatePairingToken(const std::wstring &token);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
@@ -259,6 +315,9 @@ private:
 	void run();
 	int connectSocket();
 	int sendHandshake();
+	int sendPairingCredential(
+		RDSRelayMessageType messageType,
+		const std::wstring &token);
 	int eventLoop();
 	int handleFrame(const RDSRelayFrame &frame, bool *shouldClose);
 	int sendFrame(const RDSRelayFrame &frame);
@@ -285,7 +344,7 @@ private:
 	RDSRelayRole m_role;
 	std::wstring m_host;
 	std::uint16_t m_port;
-	std::wstring m_key;
+	std::wstring m_token;
 	RDSTlsClientOptions m_tlsOptions;
 	RDSTlsClientStream m_tlsStream;
 	std::atomic<std::uint64_t> m_nextRequestId;
@@ -311,7 +370,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_role(RDSRelayRole::ClientRelayRole)
 	, m_host()
 	, m_port(0)
-	, m_key()
+	, m_token()
 	, m_tlsOptions()
 	, m_tlsStream()
 	, m_nextRequestId(1)
@@ -334,9 +393,9 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	RDSRelayRole role,
 	const std::wstring &host,
 	std::uint16_t port,
-	const std::wstring &key)
+	const std::wstring &token)
 {
-	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidKey(key))
+	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidPairingToken(token))
 		return ERROR_INVALID_PARAMETER;
 	if (m_running.load())
 		return ERROR_BUSY;
@@ -352,7 +411,8 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_role = role;
 	m_host = host;
 	m_port = port;
-	m_key = key;
+	ClearSensitiveString(&m_token);
+	m_token = token;
 	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
 	m_paired.store(false);
@@ -365,6 +425,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	}
 	catch (const std::system_error &)
 	{
+		ClearSensitiveString(&m_token);
 		m_running.store(false);
 		return ERROR_NOT_ENOUGH_MEMORY;
 	}
@@ -434,6 +495,16 @@ void RDSRelayConnection::RDSRelayConnectionData::setTaskObserver(
 {
 	std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 	m_taskObserver = observer;
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::rotatePairingToken(
+	const std::wstring &token)
+{
+	if (!m_running.load() || m_role != RDSRelayRole::ServerRelayRole)
+		return WSAENOTCONN;
+	if (!IsValidPairingToken(token))
+		return WSAEINVAL;
+	return sendPairingCredential(RDSRelayMessageType::RegisterRelayMessageType, token);
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
@@ -576,6 +647,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 				RDSRelayEventType::ConnectedRelayEventType,
 				L"Authenticated TLS connection established.");
 			result = sendHandshake();
+			ClearSensitiveString(&m_token);
 		}
 	}
 	if (result == ERROR_SUCCESS && !m_stopRequested.load())
@@ -587,6 +659,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 			RDSRelayEventType::ErrorRelayEventType,
 			OperationErrorMessage(L"Relay connection", result));
 	}
+	ClearSensitiveString(&m_token);
 
 	{
 		std::lock_guard<std::mutex> lock(m_sendMutex);
@@ -701,18 +774,55 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 
 int RDSRelayConnection::RDSRelayConnectionData::sendHandshake()
 {
-	std::string utf8Key;
-	if (!WideToUtf8(m_key, &utf8Key))
-		return WSAEINVAL;
-
-	const std::string payloadText = std::string("{\"Key\":\"") + utf8Key + "\"}";
-	RDSRelayFrame frame;
-	frame.type = m_role == RDSRelayRole::ServerRelayRole
+	const RDSRelayMessageType messageType = m_role == RDSRelayRole::ServerRelayRole
 		? RDSRelayMessageType::RegisterRelayMessageType
 		: RDSRelayMessageType::ConnectRelayMessageType;
+	return sendPairingCredential(messageType, m_token);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
+	RDSRelayMessageType messageType,
+	const std::wstring &token)
+{
+	std::string utf8Token;
+	if (!IsValidPairingToken(token) || !WideToUtf8(token, &utf8Token))
+		return WSAEINVAL;
+
+	std::string payloadText;
+	if (messageType == RDSRelayMessageType::RegisterRelayMessageType)
+	{
+		unsigned long lifetimeSeconds = 0;
+		unsigned long maximumUses = 0;
+		const int policyResult = LoadPairingTokenPolicy(&lifetimeSeconds, &maximumUses);
+		if (policyResult != ERROR_SUCCESS)
+		{
+			SecureZeroMemory(utf8Token.data(), utf8Token.size());
+			return policyResult;
+		}
+		payloadText = std::string("{\"Token\":\"") + utf8Token
+			+ "\",\"ExpiresInSeconds\":" + std::to_string(lifetimeSeconds)
+			+ ",\"MaximumUses\":" + std::to_string(maximumUses) + "}";
+	}
+	else if (messageType == RDSRelayMessageType::ConnectRelayMessageType)
+		payloadText = std::string("{\"Token\":\"") + utf8Token + "\"}";
+	else
+	{
+		SecureZeroMemory(utf8Token.data(), utf8Token.size());
+		return WSAEINVAL;
+	}
+
+	RDSRelayFrame frame;
+	frame.type = messageType;
 	frame.requestId = m_nextRequestId++;
 	frame.payload.assign(payloadText.begin(), payloadText.end());
-	return sendFrame(frame);
+	const int result = sendFrame(frame);
+	if (!frame.payload.empty())
+		SecureZeroMemory(frame.payload.data(), frame.payload.size());
+	if (!payloadText.empty())
+		SecureZeroMemory(payloadText.data(), payloadText.size());
+	if (!utf8Token.empty())
+		SecureZeroMemory(utf8Token.data(), utf8Token.size());
+	return result;
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
@@ -909,7 +1019,13 @@ int RDSRelayConnection::RDSRelayConnectionData::sendFrame(const RDSRelayFrame &f
 		&encodedFrame);
 	if (result != RDSRelayProtocolResult::SuccessRelayProtocolResult)
 		return WSAEMSGSIZE;
-	return sendAll(encodedFrame);
+	const int sendResult = sendAll(encodedFrame);
+	if (frame.type == RDSRelayMessageType::RegisterRelayMessageType
+		|| frame.type == RDSRelayMessageType::ConnectRelayMessageType)
+	{
+		SecureZeroMemory(encodedFrame.data(), encodedFrame.size());
+	}
+	return sendResult;
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::receiveFrame(RDSRelayFrame *frame)
@@ -1009,9 +1125,9 @@ int RDSRelayConnection::start(
 	RDSRelayRole role,
 	const std::wstring &host,
 	std::uint16_t port,
-	const std::wstring &key)
+	const std::wstring &token)
 {
-	return m_data->start(role, host, port, key);
+	return m_data->start(role, host, port, token);
 }
 
 void RDSRelayConnection::stop()
@@ -1057,6 +1173,11 @@ void RDSRelayConnection::setControlObserver(IRDSRelayControlObserver *observer)
 void RDSRelayConnection::setTaskObserver(IRDSRelayTaskObserver *observer)
 {
 	m_data->setTaskObserver(observer);
+}
+
+int RDSRelayConnection::rotatePairingToken(const std::wstring &token)
+{
+	return m_data->rotatePairingToken(token);
 }
 
 int RDSRelayConnection::sendTunnelData(

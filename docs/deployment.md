@@ -29,6 +29,9 @@ Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext`
 不会降级连接，生产部署不得设置该选项。kturn 对应环境变量为 `KTURN_CONTROL_TLS_CERT` 和
 `KTURN_CONTROL_TLS_KEY`。
 
+默认未配对等待时间与 Win32 token 默认寿命均为 5 分钟；若调整 `*_PAIR_TIMEOUT` 或
+`RDS_PAIRING_TOKEN_TTL_SECONDS`，未配对等待时间不应短于 token 寿命，否则连接会先于 token 到期关闭。
+
 公网预备配置还必须按机器容量调整以下有界参数，不能直接删除上限：
 
 - `RELAY_MAX_CONNECTIONS` / `KTURN_MAX_CONNECTIONS`：全局控制连接上限，默认 1024。
@@ -39,6 +42,9 @@ Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext`
   单 Client IP 活跃会话（也即已签发 Route）上限，默认 4096/8/16。
 - `*_AUTH_FAILURE_LIMIT`、`*_AUTH_FAILURE_WINDOW`、`*_AUTH_BACKOFF`：失败窗口和指数退避，
   默认 8 次/1 分钟/5 秒。
+- `*_MIN_PAIRING_TOKEN_LIFETIME`、`*_MAX_PAIRING_TOKEN_LIFETIME`、`*_MAX_PAIRING_TOKEN_USES`：
+  Relay 接受的 token 策略边界，默认 30 秒/15 分钟/8 次；Win32 正常模式仍默认申请 300 秒/1 次。
+- `*_ALLOW_LEGACY_PAIRING`：默认 `false`；只允许在显式回环 listener 上为旧测试客户端开启，公网禁止。
 - `KTURN_DATA_MAX_PACKETS_PER_SECOND`、`KTURN_DATA_MAX_BYTES_PER_SECOND` 及两个 burst 参数：
   单 UDP Route 令牌桶，默认 5000 包/s、10 MiB/s、1000 包和 2 MiB 突发。
 
@@ -48,7 +54,7 @@ Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext`
 
 3. 用 Ctrl+C 停止；服务通过 Context 关闭 listener 和活动连接。
 
-可使用 `config.example` 中的环境变量。示例不含真实 KEY 或凭据。
+可使用 `config.example` 中的环境变量。示例不含真实 token、证书私钥或设备凭据。
 
 ## Windows 原型
 
@@ -60,7 +66,11 @@ cmake --build --preset windows-x64-debug
 
 探针只用于开发验证，不应作为常驻服务。
 
-启动真实 M3 UI 时，先启动 Relay，再分别启动 `remote_server.exe` 和 `remote_client.exe`。两端填写相同的非敏感测试配对 KEY；Client 默认只有观看权限。只有被控端用户点击 **Grant control** 后，参与者才会升为键鼠交互权限；点击 **Pause control** 或 **Disconnect** 可立即撤回。
+启动真实 M3 UI 时，先启动 Relay，再启动 `remote_server.exe`。Server 自动生成一次性 token；从
+**Pairing > Copy one-time token** 显式复制并通过可信渠道交给 `remote_client.exe`。Client 默认只有观看权限。
+token 成功使用一次即失效；下一位 Viewer 连接前由 Server 选择 **Generate / rotate one-time token**。
+只有被控端用户点击 **Grant control** 后，参与者才会升为键鼠交互权限；点击 **Pause control** 或
+**Disconnect** 可立即撤回。
 
 M5 授权任务通道的使用规则：
 

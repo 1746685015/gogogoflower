@@ -125,14 +125,15 @@ func startDataOfferTestServer(t *testing.T) (string, *net.UDPAddr, *dataplane.Re
 	dataConnection := listenRelayTestUDP(t)
 	dataAddress := dataConnection.LocalAddr().(*net.UDPAddr)
 	relayServer, err := NewServer(Config{
-		Address:        listener.Addr().String(),
-		MaximumPayload: testMaximumPayload,
-		PairTimeout:    5 * time.Second,
-		IdleTimeout:    5 * time.Second,
-		WriteTimeout:   2 * time.Second,
-		DataAddress:    dataAddress.String(),
-		DataRouteTTL:   time.Minute,
-		DataRegistry:   registry,
+		Address:            listener.Addr().String(),
+		MaximumPayload:     testMaximumPayload,
+		PairTimeout:        5 * time.Second,
+		IdleTimeout:        5 * time.Second,
+		WriteTimeout:       2 * time.Second,
+		DataAddress:        dataAddress.String(),
+		DataRouteTTL:       time.Minute,
+		DataRegistry:       registry,
+		AllowLegacyPairing: true,
 	}, log.New(io.Discard, "", 0))
 	if err != nil {
 		listener.Close()

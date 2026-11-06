@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"sync"
+	"time"
 )
 
 var (
@@ -11,6 +12,8 @@ var (
 	ErrNotFound     = errors.New("registered server was not found")
 	ErrAlreadyKnown = errors.New("endpoint is already registered")
 	ErrSessionLimit = errors.New("session capacity limit reached")
+	ErrNotServer    = errors.New("endpoint is not a registered server")
+	ErrInvalidToken = errors.New("pairing token policy is invalid")
 )
 
 type record struct {
@@ -19,6 +22,8 @@ type record struct {
 	sessionID      [16]byte
 	server         bool
 	activeSessions int
+	tokenExpiresAt time.Time
+	remainingUses  int
 }
 
 type route struct {
@@ -38,6 +43,7 @@ type Manager struct {
 	routes                   map[[16]byte]route
 	maximumSessions          int
 	maximumSessionsPerServer int
+	now                      func() time.Time
 }
 
 func NewManager() *Manager {
@@ -51,22 +57,67 @@ func NewManagerWithLimits(maximumSessions int, maximumSessionsPerServer int) *Ma
 		routes:                   make(map[[16]byte]route),
 		maximumSessions:          maximumSessions,
 		maximumSessionsPerServer: maximumSessionsPerServer,
+		now:                      time.Now,
 	}
 }
 
 func (manager *Manager) Register(key string, endpointID uint64) error {
+	return manager.RegisterToken(key, endpointID, time.Time{}, 0)
+}
+
+func (manager *Manager) RegisterToken(
+	token string,
+	endpointID uint64,
+	expiresAt time.Time,
+	maximumUses int,
+) error {
+	if token == "" || maximumUses < 0 {
+		return ErrInvalidToken
+	}
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
 
 	if _, exists := manager.endpoints[endpointID]; exists {
 		return ErrAlreadyKnown
 	}
-	if _, exists := manager.servers[key]; exists {
+	if _, exists := manager.servers[token]; exists {
 		return ErrDuplicateKey
 	}
 
-	manager.servers[key] = endpointID
-	manager.endpoints[endpointID] = &record{key: key, server: true}
+	manager.servers[token] = endpointID
+	manager.endpoints[endpointID] = &record{
+		key:            token,
+		server:         true,
+		tokenExpiresAt: expiresAt,
+		remainingUses:  maximumUses,
+	}
+	return nil
+}
+
+func (manager *Manager) RotateToken(
+	endpointID uint64,
+	token string,
+	expiresAt time.Time,
+	maximumUses int,
+) error {
+	if token == "" || maximumUses < 0 {
+		return ErrInvalidToken
+	}
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	serverRecord := manager.endpoints[endpointID]
+	if serverRecord == nil || !serverRecord.server {
+		return ErrNotServer
+	}
+	if owner, exists := manager.servers[token]; exists && owner != endpointID {
+		return ErrDuplicateKey
+	}
+	manager.removeServerToken(serverRecord, endpointID)
+	manager.servers[token] = endpointID
+	serverRecord.key = token
+	serverRecord.tokenExpiresAt = expiresAt
+	serverRecord.remainingUses = maximumUses
 	return nil
 }
 
@@ -87,6 +138,10 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		delete(manager.servers, key)
 		return [16]byte{}, 0, ErrNotFound
 	}
+	if !serverRecord.tokenExpiresAt.IsZero() && !manager.now().Before(serverRecord.tokenExpiresAt) {
+		manager.removeServerToken(serverRecord, serverID)
+		return [16]byte{}, 0, ErrNotFound
+	}
 	if (manager.maximumSessions > 0 && len(manager.routes) >= manager.maximumSessions) ||
 		(manager.maximumSessionsPerServer > 0 &&
 			serverRecord.activeSessions >= manager.maximumSessionsPerServer) {
@@ -103,6 +158,12 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 	}
 	manager.routes[sessionID] = route{serverID: serverID, clientID: clientID}
 	serverRecord.activeSessions++
+	if serverRecord.remainingUses > 0 {
+		serverRecord.remainingUses--
+		if serverRecord.remainingUses == 0 {
+			manager.removeServerToken(serverRecord, serverID)
+		}
+	}
 	return sessionID, serverID, nil
 }
 
@@ -149,9 +210,7 @@ func (manager *Manager) Remove(endpointID uint64) []Peer {
 		}}
 	}
 
-	if manager.servers[endpointRecord.key] == endpointID {
-		delete(manager.servers, endpointRecord.key)
-	}
+	manager.removeServerToken(endpointRecord, endpointID)
 	peers := make([]Peer, 0)
 	for sessionID, currentRoute := range manager.routes {
 		if currentRoute.serverID != endpointID {
@@ -165,6 +224,15 @@ func (manager *Manager) Remove(endpointID uint64) []Peer {
 		})
 	}
 	return peers
+}
+
+func (manager *Manager) removeServerToken(serverRecord *record, endpointID uint64) {
+	if serverRecord.key != "" && manager.servers[serverRecord.key] == endpointID {
+		delete(manager.servers, serverRecord.key)
+	}
+	serverRecord.key = ""
+	serverRecord.tokenExpiresAt = time.Time{}
+	serverRecord.remainingUses = 0
 }
 
 func (manager *Manager) newSessionID() ([16]byte, error) {

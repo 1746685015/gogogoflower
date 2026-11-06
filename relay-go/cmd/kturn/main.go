@@ -21,7 +21,7 @@ const (
 	defaultControlAddress                 = "127.0.0.1:50031"
 	defaultDataAddress                    = "127.0.0.1:50033"
 	defaultMaximumPayload                 = 64 * 1024
-	defaultPairTimeout                    = 2 * time.Minute
+	defaultPairTimeout                    = 5 * time.Minute
 	defaultIdleTimeout                    = 2 * time.Minute
 	defaultWriteTimeout                   = 10 * time.Second
 	defaultDataRouteTTL                   = 2 * time.Minute
@@ -35,6 +35,9 @@ const (
 	defaultAuthenticationFailureLimit     = 8
 	defaultAuthenticationFailureWindow    = time.Minute
 	defaultAuthenticationBackoff          = 5 * time.Second
+	defaultMinimumPairingTokenLifetime    = 30 * time.Second
+	defaultMaximumPairingTokenLifetime    = 15 * time.Minute
+	defaultMaximumPairingTokenUses        = 8
 	defaultDataMaximumPacketsPerSecond    = 5000
 	defaultDataMaximumBytesPerSecond      = 10 * 1024 * 1024
 	defaultDataPacketBurst                = 1000
@@ -61,6 +64,16 @@ func main() {
 		"data-route-ttl",
 		envDuration("KTURN_DATA_ROUTE_TTL", defaultDataRouteTTL),
 		"UDP data route lifetime",
+	)
+	pairTimeout := flag.Duration(
+		"pair-timeout",
+		envDuration("KTURN_PAIR_TIMEOUT", defaultPairTimeout),
+		"maximum time a registered server waits for initial pairing",
+	)
+	idleTimeout := flag.Duration(
+		"idle-timeout",
+		envDuration("KTURN_IDLE_TIMEOUT", defaultIdleTimeout),
+		"control connection idle timeout",
 	)
 	tlsCertificate := flag.String(
 		"tls-cert",
@@ -127,6 +140,26 @@ func main() {
 		envDuration("KTURN_AUTH_BACKOFF", defaultAuthenticationBackoff),
 		"initial authentication retry backoff",
 	)
+	minimumPairingTokenLifetime := flag.Duration(
+		"min-pairing-token-lifetime",
+		envDuration("KTURN_MIN_PAIRING_TOKEN_LIFETIME", defaultMinimumPairingTokenLifetime),
+		"minimum accepted pairing token lifetime",
+	)
+	maximumPairingTokenLifetime := flag.Duration(
+		"max-pairing-token-lifetime",
+		envDuration("KTURN_MAX_PAIRING_TOKEN_LIFETIME", defaultMaximumPairingTokenLifetime),
+		"maximum accepted pairing token lifetime",
+	)
+	maximumPairingTokenUses := flag.Int(
+		"max-pairing-token-uses",
+		envInt("KTURN_MAX_PAIRING_TOKEN_USES", defaultMaximumPairingTokenUses),
+		"maximum uses accepted for one pairing token",
+	)
+	allowLegacyPairing := flag.Bool(
+		"allow-legacy-pairing",
+		envBool("KTURN_ALLOW_LEGACY_PAIRING", false),
+		"allow reusable legacy pairing keys only on an explicit loopback listener",
+	)
 	dataMaximumPacketsPerSecond := flag.Int(
 		"data-max-packets-per-second",
 		envInt("KTURN_DATA_MAX_PACKETS_PER_SECOND", defaultDataMaximumPacketsPerSecond),
@@ -176,8 +209,8 @@ func main() {
 	controlServer, err := relay.NewServer(relay.Config{
 		Address:                        *controlAddress,
 		MaximumPayload:                 uint32(*maximumPayload),
-		PairTimeout:                    defaultPairTimeout,
-		IdleTimeout:                    defaultIdleTimeout,
+		PairTimeout:                    *pairTimeout,
+		IdleTimeout:                    *idleTimeout,
 		WriteTimeout:                   defaultWriteTimeout,
 		DataAddress:                    *dataAddress,
 		DataRouteTTL:                   *dataRouteTTL,
@@ -193,6 +226,10 @@ func main() {
 		AuthenticationFailureLimit:     *authenticationFailureLimit,
 		AuthenticationFailureWindow:    *authenticationFailureWindow,
 		AuthenticationBackoff:          *authenticationBackoff,
+		MinimumPairingTokenLifetime:    *minimumPairingTokenLifetime,
+		MaximumPairingTokenLifetime:    *maximumPairingTokenLifetime,
+		MaximumPairingTokenUses:        *maximumPairingTokenUses,
+		AllowLegacyPairing:             *allowLegacyPairing,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("control plane configuration error: %v", err)

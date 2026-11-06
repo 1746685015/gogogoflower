@@ -322,7 +322,7 @@ $clientExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\c
 $resultDirectory = Join-Path $repositoryRoot "out\test-results\ui-rdp"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
-$testKey = "m3-ui-rdp-integration"
+$testKey = "405162738495a6b7c8d9eafb0c1d2e3f405162738495a6b7c8d9eafb0c1d2e3f"
 
 if ((-not (Test-Path -LiteralPath $serverExecutable)) -or (-not (Test-Path -LiteralPath $clientExecutable)))
 {
@@ -381,6 +381,7 @@ try
 			$applicationWindowStyle = if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) { "Hidden" } else { "Normal" }
 			$previousControlLease = $env:RDS_CONTROL_LEASE_SECONDS
 			$previousTaskAutoApprove = $env:RDS_TASK_AUTO_APPROVE
+			$previousPairingTokenMaximumUses = $env:RDS_PAIRING_TOKEN_MAXIMUM_USES
 			if ($ControlLeaseSeconds -gt 0)
 			{
 				$env:RDS_CONTROL_LEASE_SECONDS = $ControlLeaseSeconds.ToString()
@@ -389,6 +390,7 @@ try
 			{
 				$env:RDS_TASK_AUTO_APPROVE = "1"
 			}
+			$env:RDS_PAIRING_TOKEN_MAXIMUM_USES = $ClientCount.ToString()
 			try
 			{
 				$serverProcess = Start-Process `
@@ -413,6 +415,14 @@ try
 				else
 				{
 					$env:RDS_TASK_AUTO_APPROVE = $previousTaskAutoApprove
+				}
+				if ($null -eq $previousPairingTokenMaximumUses)
+				{
+					Remove-Item Env:RDS_PAIRING_TOKEN_MAXIMUM_USES -ErrorAction SilentlyContinue
+				}
+				else
+				{
+					$env:RDS_PAIRING_TOKEN_MAXIMUM_USES = $previousPairingTokenMaximumUses
 				}
 			}
 			$serverWindow = Wait-RDSWindow -Process $serverProcess

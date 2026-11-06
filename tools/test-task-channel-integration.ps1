@@ -17,7 +17,7 @@ $probeExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\$C
 $resultDirectory = Join-Path $repositoryRoot "out\test-results\task-channel-$Architecture-$Configuration"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
-$testKey = "m5-task-channel-test"
+$testKey = "30415263748596a7b8c9daebfc0d1e2f30415263748596a7b8c9daebfc0d1e2f"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
 {

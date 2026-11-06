@@ -12,7 +12,7 @@
 ### Session unit
 
 - 注册、配对、随机 session ID 和双向 peer 查找。
-- 重复 KEY 拒绝。
+- 重复 token/旧 KEY 拒绝。
 - 不存在 Server 的配对失败。
 - 任一端移除后双方关系清理。
 
@@ -95,6 +95,14 @@
   session 配额同时约束其 UDP Route 签发。
 - 每 UDP Route 的包/字节令牌桶相互隔离，超额包只计数并丢弃，不影响其他 Route。
 - x64/x86、Debug/Release 使用同一测试集合，避免仅在开发架构通过。
+
+### One-time pairing tokens
+
+- CNG 生成 128 枚 256-bit token，验证长度、字符集和本次运行内无重复。
+- 注册 token 的有效期和最大次数必须在 Relay 配置边界内，未知字段、错误长度和 CONNECT 自报策略拒绝。
+- 默认 token 成功配对一次后立即失效；同一 Server 控制连接轮换 token 后可接受下一 Viewer。
+- token 过期和重用返回统一不可用；轮换不关闭已有 session。
+- 旧 `Key` 默认拒绝，仅在显式回环兼容配置中接受；公网 listener 配置旧模式必须启动失败。
 
 Protocol decoder 已加入 fuzz 入口与种子语料；普通 `go test` 会执行种子，长时间 fuzz 作为后续专项测试。
 

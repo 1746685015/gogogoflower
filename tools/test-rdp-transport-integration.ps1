@@ -19,7 +19,7 @@ $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
-$testKey = "m3-rdp-transport-test"
+$testKey = "2031425364758697a8b9cadbecfd0e1f2031425364758697a8b9cadbecfd0e1f"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
 {

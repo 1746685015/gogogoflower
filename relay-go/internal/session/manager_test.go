@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestRegisterPairMultipleClientsAndRemoveOne(t *testing.T) {
@@ -121,5 +122,36 @@ func TestPairRejectsMissingServer(t *testing.T) {
 	_, _, err := manager.Pair("missing-key", 2)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Pair() error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestOneTimeTokenExpiresAndRotates(t *testing.T) {
+	manager := NewManager()
+	currentTime := time.Unix(1000, 0)
+	manager.now = func() time.Time { return currentTime }
+	if err := manager.RegisterToken("", 9, currentTime.Add(time.Minute), 1); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("empty RegisterToken() error = %v, want ErrInvalidToken", err)
+	}
+	if err := manager.RegisterToken("first-token", 1, currentTime.Add(time.Minute), 1); err != nil {
+		t.Fatalf("RegisterToken() error = %v", err)
+	}
+	if _, _, err := manager.Pair("first-token", 2); err != nil {
+		t.Fatalf("first Pair() error = %v", err)
+	}
+	if _, _, err := manager.Pair("first-token", 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reused token Pair() error = %v, want ErrNotFound", err)
+	}
+	if err := manager.RotateToken(1, "second-token", currentTime.Add(time.Minute), 1); err != nil {
+		t.Fatalf("RotateToken() error = %v", err)
+	}
+	currentTime = currentTime.Add(2 * time.Minute)
+	if _, _, err := manager.Pair("second-token", 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired token Pair() error = %v, want ErrNotFound", err)
+	}
+	if err := manager.RotateToken(1, "third-token", currentTime.Add(time.Minute), 1); err != nil {
+		t.Fatalf("second RotateToken() error = %v", err)
+	}
+	if _, _, err := manager.Pair("third-token", 3); err != nil {
+		t.Fatalf("Pair() after rotation error = %v", err)
 	}
 }

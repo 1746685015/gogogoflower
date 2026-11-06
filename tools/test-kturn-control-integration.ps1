@@ -21,7 +21,7 @@ $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $kturnOutput = Join-Path $resultDirectory "kturn-output.log"
 $kturnError = Join-Path $resultDirectory "kturn-error.log"
-$testKey = "kturn-tls-control-test"
+$testKey = "102132435465768798a9babbdcddfeef102132435465768798a9babbdcddfeef"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
 {

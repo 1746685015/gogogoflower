@@ -19,7 +19,7 @@ $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
-$testKey = "m2-integration-test"
+$testKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
 {

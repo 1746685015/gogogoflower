@@ -27,9 +27,9 @@
 
 | 数值 | 类型 | 方向 | Payload |
 | ---: | --- | --- | --- |
-| 1 | REGISTER | Server → Relay | JSON `{"Key":"..."}` |
+| 1 | REGISTER | Server → Relay | JSON `{"Token":"...","ExpiresInSeconds":300,"MaximumUses":1}`；已注册 Server 可发送新令牌完成原子轮换 |
 | 2 | REGISTER_OK | Relay → Server | 空 |
-| 3 | CONNECT | Client → Relay | JSON `{"Key":"..."}` |
+| 3 | CONNECT | Client → Relay | JSON `{"Token":"..."}`；不得自行声明有效期或使用次数 |
 | 4 | PAIR_OK | Relay → 两端 | 空；session ID 在头中 |
 | 5 | PAIR_FAILED | Relay → Client | 错误 JSON |
 | 6 | PING | Endpoint → Relay | 空 |
@@ -63,7 +63,7 @@
 | 46 | KEY_CONFIRMATION | Endpoint → Relay → Peer | 用户核验后发送的 transcript confirmation HMAC |
 | 47 | KEY_REJECT | Endpoint → Relay → Peer | 空；拒绝端到端验证码或终止握手 |
 
-错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 KEY、invitation 或 tunnel payload。
+错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
 
 ### DATA_OFFER v1 payload
 
@@ -90,20 +90,22 @@ kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RD
 KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoch，nonce 为每方向
 32-bit 前缀加严格递增的 64-bit sequence。每次 KCP output（包括重传）分配新的外层 sequence。
 
-## KEY 约束
+## 一次性配对令牌
 
-- 8 至 128 字节。
-- 只允许 Unicode 字母、数字、连字符和下划线。
-- 不允许首尾空白。
-- 同一时刻不能重复注册。
-- KEY 只用于当前原型的配对查找，不是公网安全认证机制。
+- Win32 Server 使用 CNG 系统随机源生成 32 字节随机数，并编码为 64 个十六进制字符。
+- 默认有效期 300 秒、最多使用 1 次；Relay 允许的策略边界默认为 30-900 秒、最多 8 次。
+- Relay 在 Session Manager 锁内创建 session 并原子扣减次数；最后一次成功配对后立即删除 token 索引。
+- 已有 session 与 Server 控制连接不依赖 token 生命周期；Server 可再次发送 `REGISTER` 轮换下一枚 token。
+- 同一 token 不能同时绑定两个 Server；过期、重用和未知 token 对 Client 统一返回不可用，避免枚举状态。
+- `{"Key":"..."}` 旧协议默认关闭，只能通过显式配置在回环 listener 上用于兼容测试，禁止公网启用。
+- token 只负责引导配对，不作为 AEAD、HMAC 或 HKDF 输入；数据密钥仍来自临时 ECDH + 人工 SAS。
 
 ## 状态
 
 Server：
 
 ```text
-Connected -> REGISTER -> Waiting -> {PAIR_OK(session N)}* -> CLOSE/EOF
+Connected -> REGISTER(token N) -> Waiting -> PAIR_OK -> REGISTER(token N+1) -> ... -> CLOSE/EOF
 ```
 
 Client：
@@ -116,7 +118,7 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 
 ## 多人和控制状态
 
-- 一个 Server 注册 KEY 后保持可配对，可产生多个互不相同的 session ID。
+- 一个 Server 控制连接可轮换多枚一次性 token，并为每个 Client 产生互不相同的 session ID；轮换不影响既有 Viewer。
 - 每个 Client 只能使用自己的 session ID；Server 使用头中的 session ID 选择目标 Client。
 - 默认参与者为 `VIEW`。`CONTROL_REQUEST` 只创建待审批状态，不自动提升权限。
 - 已存在控制者时，其他请求立即收到 `CONTROL_DENIED`。
@@ -136,7 +138,7 @@ Connected -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired -> CLOSE/EOF
 ## M6 高级任务边界
 
 - 交互终端必须由 Server 逐次批准；默认 900 秒，最长 3600 秒，总输出限制为 16 MiB，关闭/超时会终止 Job Object 进程树。
-- 诊断请求用位掩码选择系统容量、显示器几何和应用会话计数；当前不采集屏幕像素、主机名、KEY、命令输出或文件内容。
+- 诊断请求用位掩码选择系统容量、显示器几何和应用会话计数；当前不采集屏幕像素、主机名、token、命令输出或文件内容。
 - 文件列表和拉取只允许 Client 发起。Server 为每个 session 选择独立授权根目录；绝对路径、`.`/`..`、控制字符和重解析点拒绝。
 - 拉取文件仍走新的 `FILE_OFFER` 请求，因此接收端必须选择保存位置并完成 SHA-256 校验。
 

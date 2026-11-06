@@ -18,7 +18,7 @@ import (
 const (
 	defaultAddress                        = "127.0.0.1:39090"
 	defaultMaximumPayload                 = 64 * 1024
-	defaultPairTimeout                    = 2 * time.Minute
+	defaultPairTimeout                    = 5 * time.Minute
 	defaultIdleTimeout                    = 2 * time.Minute
 	defaultWriteTimeout                   = 10 * time.Second
 	defaultMaximumConnections             = 1024
@@ -31,6 +31,9 @@ const (
 	defaultAuthenticationFailureLimit     = 8
 	defaultAuthenticationFailureWindow    = time.Minute
 	defaultAuthenticationBackoff          = 5 * time.Second
+	defaultMinimumPairingTokenLifetime    = 30 * time.Second
+	defaultMaximumPairingTokenLifetime    = 15 * time.Minute
+	defaultMaximumPairingTokenUses        = 8
 )
 
 func main() {
@@ -115,6 +118,26 @@ func main() {
 		envDuration("RELAY_AUTH_BACKOFF", defaultAuthenticationBackoff),
 		"initial authentication retry backoff",
 	)
+	minimumPairingTokenLifetime := flag.Duration(
+		"min-pairing-token-lifetime",
+		envDuration("RELAY_MIN_PAIRING_TOKEN_LIFETIME", defaultMinimumPairingTokenLifetime),
+		"minimum accepted pairing token lifetime",
+	)
+	maximumPairingTokenLifetime := flag.Duration(
+		"max-pairing-token-lifetime",
+		envDuration("RELAY_MAX_PAIRING_TOKEN_LIFETIME", defaultMaximumPairingTokenLifetime),
+		"maximum accepted pairing token lifetime",
+	)
+	maximumPairingTokenUses := flag.Int(
+		"max-pairing-token-uses",
+		envInt("RELAY_MAX_PAIRING_TOKEN_USES", defaultMaximumPairingTokenUses),
+		"maximum uses accepted for one pairing token",
+	)
+	allowLegacyPairing := flag.Bool(
+		"allow-legacy-pairing",
+		envBool("RELAY_ALLOW_LEGACY_PAIRING", false),
+		"allow reusable legacy pairing keys only on an explicit loopback listener",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "relay ", log.Ldate|log.Ltime|log.LUTC)
@@ -144,6 +167,10 @@ func main() {
 		AuthenticationFailureLimit:     *authenticationFailureLimit,
 		AuthenticationFailureWindow:    *authenticationFailureWindow,
 		AuthenticationBackoff:          *authenticationBackoff,
+		MinimumPairingTokenLifetime:    *minimumPairingTokenLifetime,
+		MaximumPairingTokenLifetime:    *maximumPairingTokenLifetime,
+		MaximumPairingTokenUses:        *maximumPairingTokenUses,
+		AllowLegacyPairing:             *allowLegacyPairing,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("configuration error: %v", err)

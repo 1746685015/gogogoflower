@@ -112,7 +112,7 @@ SharingSession / Viewer-independent state         Viewer / UI
 - [ ] 能力位至少包含 `KCP_DATA`、`TCP_FALLBACK`、`DIRECT_STREAM`、
       `LOOPBACK_BRIDGE`、`E2E_ENCRYPTION` 和 `MULTI_VIEWER`。
 - [ ] 不兼容版本返回结构化错误，不直接静默断开。
-- [ ] REGISTER/CONNECT 使用限速、失败退避和审计，不在日志中记录配对密钥。
+- [x] REGISTER/CONNECT 使用限速和失败退避，不在日志中记录配对 token；细粒度审计仍待补充。
 
 ### 5.2 session 与数据通道协商
 
@@ -205,7 +205,7 @@ SharingSession / Viewer-independent state         Viewer / UI
 - [x] 外层包包含 key epoch 和单调 packet sequence，接收端维护 128 包重放窗口。
 - [ ] 每次重新配对或超过密钥寿命后轮换密钥；旧 epoch 只保留短暂过渡窗口。
 - [x] kturn 能路由但不能读取 KCP/RDP 明文；Relay 日志不包含密钥、payload 或 invitation。
-- [ ] 长期配对凭证继续放在 Windows Credential Manager，不写配置明文。
+- [x] 一次性配对 token 不落盘；Credential Manager 只保存 Relay 地址/端口，长期设备身份仍待实现。
 - [ ] 敏感缓冲区在生命周期结束时清零；崩溃转储策略明确。
 - [ ] 密码协议实现必须经过独立代码审查和互操作测试，不能仅靠单元测试宣称安全。
 
@@ -345,10 +345,10 @@ SharingSession / Viewer-independent state         Viewer / UI
 ### 16.4 安全测试
 
 - [ ] 错误证书、过期证书、主机名不匹配和协议降级攻击。
-- [ ] 错误 KEY、暴力连接、重复 REGISTER 和 session 猜测。
+- [x] 错误/过期/重用 token、暴力连接、重复 REGISTER 和 session 猜测核心路径；持续 fuzz/压测仍待补充。
 - [ ] UDP 反射/放大、源地址欺骗、token 重放和 route 劫持。
 - [ ] 跨 session 注入、错误 role 注入和未授权控制消息。
-- [ ] invitation、KEY、数据密钥和 RDP payload 不进入日志、截图或审计。
+- [x] invitation、token、数据密钥和 RDP payload 不进入普通日志或审计；崩溃转储策略仍待补充。
 - [ ] 本地 Listener 被其他进程抢占或抢先连接时安全失败。
 
 ## 17. CI、依赖与发布清单

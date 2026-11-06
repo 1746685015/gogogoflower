@@ -113,7 +113,7 @@ public:
 		RDSRelayRole role,
 		const std::wstring &host,
 		std::uint16_t port,
-		const std::wstring &key);
+		const std::wstring &token);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(
@@ -126,6 +126,7 @@ public:
 	void setInvitationObserver(IRDSRelayInvitationObserver *observer);
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
+	int rotatePairingToken(const std::wstring &token);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
