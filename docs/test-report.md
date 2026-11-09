@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-11-06（Asia/Shanghai）
+测试日期：2026-11-09（Asia/Shanghai）
 
 ## 环境
 
@@ -41,6 +41,7 @@
 | Relay repeated lifecycle | PASS | 连续 20 轮 |
 | C++ Relay protocol unit tests | PASS | 正常帧、错误 magic/version/type/length、截断帧 |
 | HELLO application v2 negotiation | PASS | 首帧/角色、版本、能力、nonce、request/session 关联、动态最大帧和严格 JSON 拒绝 |
+| Connection/KCP observability | PASS | 结构化阶段顺序、耗时/错误码、匿名 session 前缀及 UDP 包/字节/拒绝计数 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |

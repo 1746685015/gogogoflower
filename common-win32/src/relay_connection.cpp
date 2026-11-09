@@ -242,8 +242,12 @@ namespace remote
 {
 RDSRelayEvent::RDSRelayEvent()
 	: type(RDSRelayEventType::StatusRelayEventType)
+	, stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
 	, message()
 	, sessionId()
+	, durationMilliseconds(0)
+	, errorCode(ERROR_SUCCESS)
+	, stageCompleted(false)
 {
 }
 
@@ -251,8 +255,12 @@ RDSRelayEvent::RDSRelayEvent(
 	RDSRelayEventType eventType,
 	const std::wstring &eventMessage)
 	: type(eventType)
+	, stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
 	, message(eventMessage)
 	, sessionId()
+	, durationMilliseconds(0)
+	, errorCode(ERROR_SUCCESS)
+	, stageCompleted(false)
 
 {
 }
@@ -262,8 +270,12 @@ RDSRelayEvent::RDSRelayEvent(
 	const std::wstring &eventMessage,
 	const RDSRelaySessionId &eventSessionId)
 	: type(eventType)
+	, stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
 	, message(eventMessage)
 	, sessionId(eventSessionId)
+	, durationMilliseconds(0)
+	, errorCode(ERROR_SUCCESS)
+	, stageCompleted(false)
 {
 }
 
@@ -343,6 +355,16 @@ private:
 		RDSRelayEventType type,
 		const std::wstring &message,
 		const RDSRelaySessionId &sessionId) const;
+	void beginStage(
+		RDSRelayConnectionStage stage,
+		RDSRelayEventType type,
+		const std::wstring &message);
+	void completeStage(
+		RDSRelayConnectionStage stage,
+		RDSRelayEventType type,
+		const std::wstring &message,
+		int errorCode = ERROR_SUCCESS,
+		const RDSRelaySessionId &sessionId = RDSRelaySessionId());
 
 	IRDSRelayConnectionObserver *m_observer;
 	std::atomic<bool> m_running;
@@ -364,6 +386,8 @@ private:
 	std::atomic<std::uint64_t> m_nextRequestId;
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
+	RDSRelayConnectionStage m_stage;
+	std::chrono::steady_clock::time_point m_stageStarted;
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
 	IRDSRelayDataOfferObserver *m_dataOfferObserver;
 	IRDSRelayInvitationObserver *m_invitationObserver;
@@ -393,6 +417,8 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_nextRequestId(1)
 	, m_paired(false)
 	, m_sessionId()
+	, m_stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
+	, m_stageStarted()
 	, m_dataObservers()
 	, m_dataOfferObserver(nullptr)
 	, m_invitationObserver(nullptr)
@@ -437,6 +463,8 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_nextRequestId = 1;
 	m_paired.store(false);
 	m_sessionId.fill(0);
+	m_stage = RDSRelayConnectionStage::IdleRelayConnectionStage;
+	m_stageStarted = std::chrono::steady_clock::now();
 	m_stopRequested.store(false);
 	m_running.store(true);
 	try
@@ -644,30 +672,52 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 
 void RDSRelayConnection::RDSRelayConnectionData::run()
 {
-	notify(RDSRelayEventType::ConnectingRelayEventType, L"Connecting to Relay...");
+	beginStage(
+		RDSRelayConnectionStage::TcpConnectingRelayConnectionStage,
+		RDSRelayEventType::ConnectingRelayEventType,
+		L"Resolving and connecting to Relay TCP endpoint...");
 
 	WSADATA winsockData = {};
 	int result = WSAStartup(MAKEWORD(2, 2), &winsockData);
 	if (result != ERROR_SUCCESS)
 	{
-		notify(
+		completeStage(
+			m_stage,
 			RDSRelayEventType::ErrorRelayEventType,
-			OperationErrorMessage(L"WSAStartup", result));
+			OperationErrorMessage(L"WSAStartup", result),
+			result);
 		ClearSensitiveString(&m_token);
 		ClearSensitiveUtf8String(&m_helloNonce);
 		m_running.store(false);
+		completeStage(
+			RDSRelayConnectionStage::ClosedRelayConnectionStage,
+			RDSRelayEventType::DisconnectedRelayEventType,
+			L"Relay connection closed.");
 		return;
 	}
 
 	result = connectSocket();
 	if (result == ERROR_SUCCESS && !m_stopRequested.load())
 	{
+		completeStage(
+			RDSRelayConnectionStage::TcpConnectingRelayConnectionStage,
+			RDSRelayEventType::StatusRelayEventType,
+			L"Relay TCP connection established.");
+		beginStage(
+			RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage,
+			RDSRelayEventType::StatusRelayEventType,
+			L"Authenticating Relay TLS endpoint...");
 		result = m_tlsStream.start(socketValue(), m_tlsOptions);
 		if (result == ERROR_SUCCESS)
 		{
-			notify(
+			completeStage(
+				RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage,
 				RDSRelayEventType::ConnectedRelayEventType,
 				L"Authenticated TLS connection established.");
+			beginStage(
+				RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage,
+				RDSRelayEventType::StatusRelayEventType,
+				L"Negotiating Relay application protocol and capabilities...");
 			result = sendHandshake();
 			ClearSensitiveString(&m_token);
 		}
@@ -677,10 +727,16 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 
 	if (result != ERROR_SUCCESS && !m_stopRequested.load())
 	{
-		notify(
+		completeStage(
+			m_stage,
 			RDSRelayEventType::ErrorRelayEventType,
-			OperationErrorMessage(L"Relay connection", result));
+			OperationErrorMessage(L"Relay connection", result),
+			result);
 	}
+	beginStage(
+		RDSRelayConnectionStage::ClosingRelayConnectionStage,
+		RDSRelayEventType::StatusRelayEventType,
+		L"Closing Relay connection and releasing resources...");
 	ClearSensitiveString(&m_token);
 	ClearSensitiveUtf8String(&m_helloNonce);
 
@@ -692,7 +748,10 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 	m_paired.store(false);
 	WSACleanup();
 	m_running.store(false);
-	notify(RDSRelayEventType::DisconnectedRelayEventType, L"Relay connection closed.");
+	completeStage(
+		RDSRelayConnectionStage::ClosedRelayConnectionStage,
+		RDSRelayEventType::DisconnectedRelayEventType,
+		L"Relay connection closed.");
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
@@ -975,20 +1034,45 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		m_maximumPayload.store(negotiatedMaximumPayload);
 		ClearSensitiveUtf8String(&m_helloNonce);
 		m_helloRequestId = 0;
-		notify(
+		completeStage(
+			RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage,
 			RDSRelayEventType::StatusRelayEventType,
 			L"Relay protocol v2 capabilities negotiated.");
+		beginStage(
+			RDSRelayConnectionStage::RegisteringRelayConnectionStage,
+			RDSRelayEventType::StatusRelayEventType,
+			m_role == RDSRelayRole::ServerRelayRole
+				? L"Registering the Server pairing token..."
+				: L"Authenticating the Client pairing token...");
 		break;
 	}
 	case RDSRelayMessageType::RegisterOkRelayMessageType:
-		notify(RDSRelayEventType::RegisteredRelayEventType, L"Server registered; waiting for a client.");
+		if (m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage)
+		{
+			completeStage(
+				RDSRelayConnectionStage::RegisteringRelayConnectionStage,
+				RDSRelayEventType::RegisteredRelayEventType,
+				L"Server pairing token registered.");
+			beginStage(
+				RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage,
+				RDSRelayEventType::StatusRelayEventType,
+				L"Server registered; waiting for a Client.");
+		}
+		else
+		{
+			notify(
+				RDSRelayEventType::StatusRelayEventType,
+				L"Pairing token rotated; existing sessions are unchanged.");
+		}
 		break;
 	case RDSRelayMessageType::PairOkRelayMessageType:
 		m_sessionId = frame.sessionId;
 		m_paired.store(true);
-		notify(
+		completeStage(
+			RDSRelayConnectionStage::PairedRelayConnectionStage,
 			RDSRelayEventType::PairedRelayEventType,
 			L"Relay pairing completed.",
+			ERROR_SUCCESS,
 			frame.sessionId);
 		break;
 	case RDSRelayMessageType::PongRelayMessageType:
@@ -1073,12 +1157,27 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		break;
 	}
 	case RDSRelayMessageType::PairFailedRelayMessageType:
-		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
+		completeStage(
+			m_stage,
+			RDSRelayEventType::ErrorRelayEventType,
+			Utf8ToWide(frame.payload),
+			ERROR_ACCESS_DENIED);
 		*shouldClose = true;
 		break;
 	case RDSRelayMessageType::ErrorRelayMessageType:
-		notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
 		*shouldClose = !m_paired.load();
+		if (*shouldClose)
+		{
+			completeStage(
+				m_stage,
+				RDSRelayEventType::ErrorRelayEventType,
+				Utf8ToWide(frame.payload),
+				ERROR_ACCESS_DENIED);
+		}
+		else
+		{
+			notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
+		}
 		break;
 	case RDSRelayMessageType::CloseRelayMessageType:
 		if (m_role == RDSRelayRole::ServerRelayRole
@@ -1204,6 +1303,44 @@ void RDSRelayConnection::RDSRelayConnectionData::notify(
 {
 	if (m_observer != nullptr)
 		m_observer->onRelayEvent(RDSRelayEvent(type, message, sessionId));
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::beginStage(
+	RDSRelayConnectionStage stage,
+	RDSRelayEventType type,
+	const std::wstring &message)
+{
+	m_stage = stage;
+	m_stageStarted = std::chrono::steady_clock::now();
+	if (m_observer == nullptr)
+		return;
+	RDSRelayEvent event(type, message);
+	event.stage = stage;
+	m_observer->onRelayEvent(event);
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::completeStage(
+	RDSRelayConnectionStage stage,
+	RDSRelayEventType type,
+	const std::wstring &message,
+	int errorCode,
+	const RDSRelaySessionId &sessionId)
+{
+	const auto now = std::chrono::steady_clock::now();
+	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+		now - m_stageStarted).count();
+	m_stage = stage;
+	m_stageStarted = now;
+	if (m_observer == nullptr)
+		return;
+	RDSRelayEvent event(type, message, sessionId);
+	event.stage = stage;
+	event.durationMilliseconds = elapsed < 0
+		? 0
+		: static_cast<std::uint64_t>(elapsed);
+	event.errorCode = errorCode;
+	event.stageCompleted = true;
+	m_observer->onRelayEvent(event);
 }
 
 RDSRelayConnection::RDSRelayConnection(IRDSRelayConnectionObserver *observer)

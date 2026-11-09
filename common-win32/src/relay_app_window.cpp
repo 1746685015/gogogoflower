@@ -120,6 +120,64 @@ std::wstring HresultMessage(const wchar_t *operation, HRESULT result)
 	return message.str();
 }
 
+const wchar_t *RelayStageName(remote::RDSRelayConnectionStage stage)
+{
+	switch (stage)
+	{
+	case remote::RDSRelayConnectionStage::TcpConnectingRelayConnectionStage:
+		return L"tcp_connect";
+	case remote::RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage:
+		return L"tls_auth";
+	case remote::RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage:
+		return L"hello";
+	case remote::RDSRelayConnectionStage::RegisteringRelayConnectionStage:
+		return L"pairing_auth";
+	case remote::RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage:
+		return L"waiting_peer";
+	case remote::RDSRelayConnectionStage::PairedRelayConnectionStage:
+		return L"paired";
+	case remote::RDSRelayConnectionStage::ClosingRelayConnectionStage:
+		return L"closing";
+	case remote::RDSRelayConnectionStage::ClosedRelayConnectionStage:
+		return L"closed";
+	default:
+		return L"idle";
+	}
+}
+
+std::wstring AnonymousSessionPrefix(const remote::RDSRelaySessionId &sessionId)
+{
+	if (sessionId == remote::RDSRelaySessionId())
+		return L"none";
+	std::wostringstream prefix;
+	prefix << std::hex << std::setfill(L'0');
+	for (std::size_t index = 0; index < 4U; ++index)
+		prefix << std::setw(2) << static_cast<unsigned int>(sessionId[index]);
+	return prefix.str();
+}
+
+std::wstring FormatRelayEvent(const remote::RDSRelayEvent &event)
+{
+	if (event.stage == remote::RDSRelayConnectionStage::IdleRelayConnectionStage)
+		return event.message;
+	std::wostringstream formatted;
+	formatted << L"[stage=" << RelayStageName(event.stage)
+		<< L" result=";
+	if (!event.stageCompleted)
+		formatted << L"started";
+	else if (event.errorCode == ERROR_SUCCESS)
+		formatted << L"ok";
+	else
+		formatted << L"error";
+	formatted << L" duration_ms=" << event.durationMilliseconds;
+	if (event.errorCode != ERROR_SUCCESS)
+		formatted << L" error=" << event.errorCode;
+	if (event.sessionId != remote::RDSRelaySessionId())
+		formatted << L" session=" << AnonymousSessionPrefix(event.sessionId);
+	formatted << L"] " << event.message;
+	return formatted.str();
+}
+
 bool ChooseFolder(HWND owner, std::wstring *path)
 {
 	if (path == nullptr)
@@ -947,7 +1005,7 @@ void RDSRelayAppWindow::disconnectFromRelay()
 
 void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 {
-	appendLog(event.message);
+	appendLog(FormatRelayEvent(event));
 	setStatus(event.message);
 	if (event.type == RDSRelayEventType::PairedRelayEventType
 		&& m_controller != nullptr)

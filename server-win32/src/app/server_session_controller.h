@@ -100,6 +100,7 @@ private:
 		std::unique_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
 		bool controlPending;
+		RDSKcpUdpSessionState reportedKcpState;
 	};
 	struct RDSPendingSecureSession
 	{

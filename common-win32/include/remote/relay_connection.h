@@ -37,6 +37,19 @@ enum class RDSRelayEventType
 	DisconnectedRelayEventType
 };
 
+enum class RDSRelayConnectionStage
+{
+	IdleRelayConnectionStage = 0,
+	TcpConnectingRelayConnectionStage,
+	TlsAuthenticatingRelayConnectionStage,
+	HelloNegotiatingRelayConnectionStage,
+	RegisteringRelayConnectionStage,
+	WaitingForPeerRelayConnectionStage,
+	PairedRelayConnectionStage,
+	ClosingRelayConnectionStage,
+	ClosedRelayConnectionStage
+};
+
 struct RDSRelayEvent
 {
 	RDSRelayEvent();
@@ -47,8 +60,12 @@ struct RDSRelayEvent
 		const RDSRelaySessionId &eventSessionId);
 
 	RDSRelayEventType type;
+	RDSRelayConnectionStage stage;
 	std::wstring message;
 	RDSRelaySessionId sessionId;
+	std::uint64_t durationMilliseconds;
+	int errorCode;
+	bool stageCompleted;
 };
 
 class IRDSRelayConnectionObserver

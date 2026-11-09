@@ -386,8 +386,25 @@ bool TestRealUdpKcpStream()
 	const std::vector<std::uint8_t> response = {
 		'r', 'e', 'a', 'l', '-', 'u', 'd', 'p', '-', 'k', 'c', 'p'
 	};
-	return client.write(response.data(), response.size()) == ERROR_SUCCESS
-		&& ReceiveExact(&server, response);
+	if (client.write(response.data(), response.size()) != ERROR_SUCCESS
+		|| !ReceiveExact(&server, response))
+	{
+		return false;
+	}
+	const remote::RDSKcpUdpSessionMetrics serverMetrics = server.metrics();
+	const remote::RDSKcpUdpSessionMetrics clientMetrics = client.metrics();
+	return serverMetrics.state
+			== remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		&& clientMetrics.state
+			== remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		&& serverMetrics.elapsedMilliseconds > 0
+		&& clientMetrics.elapsedMilliseconds > 0
+		&& serverMetrics.sentDatagrams > 0
+		&& serverMetrics.receivedDatagrams > 0
+		&& clientMetrics.sentDatagrams > 0
+		&& clientMetrics.receivedDatagrams > 0
+		&& serverMetrics.sentBytes > 0
+		&& clientMetrics.receivedBytes > 0;
 }
 
 } // namespace

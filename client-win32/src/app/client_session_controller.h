@@ -99,6 +99,7 @@ private:
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;
+	RDSKcpUdpSessionState m_reportedKcpState;
 	RDSRelaySessionId m_pendingDataOfferSessionId;
 	RDSDataOffer m_pendingDataOffer;
 	bool m_hasPendingDataOffer;

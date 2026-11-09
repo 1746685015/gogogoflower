@@ -45,6 +45,10 @@ private:
 	std::condition_variable m_condition;
 	bool m_paired;
 	bool m_failed;
+	bool m_tcpCompleted;
+	bool m_tlsCompleted;
+	bool m_helloCompleted;
+	bool m_pairingStarted;
 	std::vector<std::uint8_t> m_data;
 	remote::RDSRelaySessionId m_sessionId;
 };
@@ -54,6 +58,10 @@ RDSRelayProbeObserver::RDSRelayProbeObserver()
 	, m_condition()
 	, m_paired(false)
 	, m_failed(false)
+	, m_tcpCompleted(false)
+	, m_tlsCompleted(false)
+	, m_helloCompleted(false)
+	, m_pairingStarted(false)
 	, m_data()
 	, m_sessionId()
 {
@@ -71,10 +79,49 @@ RDSRelayProbeObserver::~RDSRelayProbeObserver() = default;
 void RDSRelayProbeObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
+	if (event.stageCompleted
+		&& event.stage
+			== remote::RDSRelayConnectionStage::TcpConnectingRelayConnectionStage
+		&& event.errorCode == ERROR_SUCCESS)
+	{
+		m_tcpCompleted = true;
+	}
+	else if (event.stageCompleted
+		&& event.stage
+			== remote::RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage
+		&& event.errorCode == ERROR_SUCCESS)
+	{
+		m_tlsCompleted = true;
+	}
+	else if (event.stageCompleted
+		&& event.stage
+			== remote::RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage
+		&& event.errorCode == ERROR_SUCCESS)
+	{
+		m_helloCompleted = true;
+	}
+	else if (!event.stageCompleted
+		&& (event.stage
+			== remote::RDSRelayConnectionStage::RegisteringRelayConnectionStage
+			|| event.stage
+				== remote::RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage))
+	{
+		m_pairingStarted = true;
+	}
 	if (event.type == remote::RDSRelayEventType::PairedRelayEventType)
 	{
-		m_paired = true;
-		m_sessionId = event.sessionId;
+		if (event.stageCompleted
+			&& event.stage == remote::RDSRelayConnectionStage::PairedRelayConnectionStage
+			&& event.errorCode == ERROR_SUCCESS
+			&& m_tcpCompleted && m_tlsCompleted && m_helloCompleted && m_pairingStarted)
+		{
+			m_paired = true;
+			m_sessionId = event.sessionId;
+		}
+		else
+		{
+			m_failed = true;
+		}
 	}
 	else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
 		m_failed = true;

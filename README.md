@@ -9,6 +9,7 @@
 | 仓库、CI、文档骨架 | Verified | 本仓库文件及需求追踪矩阵 |
 | Go 控制协议与消息分帧 | Verified | 单元测试、畸形帧与长度限制测试 |
 | HELLO/能力协商 | Verified core | TLS 后首帧协商 app protocol v2、角色、能力位、nonce 与最大帧；不兼容端点结构化拒绝 |
+| 连接阶段与 KCP 指标 | Verified core | TCP/TLS/HELLO/配对分阶段耗时和错误码；KCP 包、字节、拒绝及队列快照 |
 | Server 注册、Client 配对 | Verified | Relay 集成测试 |
 | 会话 ID 校验与双向数据帧转发 | Verified | 双向转发和 session mismatch 测试 |
 | Graceful shutdown、配对/空闲/写超时 | Verified | 超时错误码与关停集成测试 |

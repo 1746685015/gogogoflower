@@ -36,6 +36,22 @@ struct RDSKcpUdpSessionConfiguration
 	std::uint32_t pollIntervalMilliseconds;
 };
 
+struct RDSKcpUdpSessionMetrics
+{
+	RDSKcpUdpSessionMetrics();
+
+	RDSKcpUdpSessionState state;
+	int lastError;
+	std::uint64_t elapsedMilliseconds;
+	std::uint64_t sentDatagrams;
+	std::uint64_t receivedDatagrams;
+	std::uint64_t rejectedDatagrams;
+	std::uint64_t sentBytes;
+	std::uint64_t receivedBytes;
+	std::size_t pendingWriteBytes;
+	std::size_t pendingReadBytes;
+};
+
 class RDSKcpUdpSession final
 {
 public:
@@ -59,6 +75,7 @@ public:
 		std::uint32_t timeoutMilliseconds);
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
+	RDSKcpUdpSessionMetrics metrics() const;
 
 private:
 	class RDSKcpUdpSessionData;

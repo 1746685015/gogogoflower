@@ -140,6 +140,13 @@ std::uint32_t MonotonicMilliseconds()
 		std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
+std::uint64_t MonotonicMilliseconds64()
+{
+	const auto now = std::chrono::steady_clock::now().time_since_epoch();
+	return static_cast<std::uint64_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
 } // namespace
 
 namespace remote
@@ -150,6 +157,20 @@ RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	, maximumPendingReadBytes(1024U * 1024U)
 	, helloIntervalMilliseconds(500)
 	, pollIntervalMilliseconds(10)
+{
+}
+
+RDSKcpUdpSessionMetrics::RDSKcpUdpSessionMetrics()
+	: state(RDSKcpUdpSessionState::StoppedKcpUdpSessionState)
+	, lastError(ERROR_SUCCESS)
+	, elapsedMilliseconds(0)
+	, sentDatagrams(0)
+	, receivedDatagrams(0)
+	, rejectedDatagrams(0)
+	, sentBytes(0)
+	, receivedBytes(0)
+	, pendingWriteBytes(0)
+	, pendingReadBytes(0)
 {
 }
 
@@ -175,6 +196,7 @@ public:
 		std::uint32_t timeoutMilliseconds);
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
+	RDSKcpUdpSessionMetrics metrics() const;
 
 private:
 	void run();
@@ -196,6 +218,12 @@ private:
 	std::atomic<bool> m_stopRequested;
 	std::atomic<RDSKcpUdpSessionState> m_state;
 	std::atomic<int> m_lastError;
+	std::atomic<std::uint64_t> m_startedMilliseconds;
+	std::atomic<std::uint64_t> m_sentDatagrams;
+	std::atomic<std::uint64_t> m_receivedDatagrams;
+	std::atomic<std::uint64_t> m_rejectedDatagrams;
+	std::atomic<std::uint64_t> m_sentBytes;
+	std::atomic<std::uint64_t> m_receivedBytes;
 	std::thread m_worker;
 	RDSDataOffer m_offer;
 	RDSAeadKeyMaterial m_keyMaterial;
@@ -213,6 +241,12 @@ RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
 	, m_stopRequested(false)
 	, m_state(RDSKcpUdpSessionState::StoppedKcpUdpSessionState)
 	, m_lastError(ERROR_SUCCESS)
+	, m_startedMilliseconds(0)
+	, m_sentDatagrams(0)
+	, m_receivedDatagrams(0)
+	, m_rejectedDatagrams(0)
+	, m_sentBytes(0)
+	, m_receivedBytes(0)
 	, m_keyMaterial()
 	, m_useAead(false)
 	, m_pendingWriteBytes(0)
@@ -273,6 +307,12 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
 		m_pendingReadBytes = 0;
 	}
 	m_stopRequested.store(false);
+	m_startedMilliseconds.store(MonotonicMilliseconds64());
+	m_sentDatagrams.store(0);
+	m_receivedDatagrams.store(0);
+	m_rejectedDatagrams.store(0);
+	m_sentBytes.store(0);
+	m_receivedBytes.store(0);
 	setState(RDSKcpUdpSessionState::StartingKcpUdpSessionState, ERROR_SUCCESS);
 	try
 	{
@@ -402,6 +442,27 @@ std::size_t RDSKcpUdpSession::RDSKcpUdpSessionData::pendingReadBytes() const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	return m_pendingReadBytes;
+}
+
+RDSKcpUdpSessionMetrics RDSKcpUdpSession::RDSKcpUdpSessionData::metrics() const
+{
+	RDSKcpUdpSessionMetrics snapshot;
+	snapshot.state = state();
+	snapshot.lastError = lastError();
+	const std::uint64_t startedMilliseconds = m_startedMilliseconds.load();
+	if (startedMilliseconds != 0)
+		snapshot.elapsedMilliseconds = MonotonicMilliseconds64() - startedMilliseconds;
+	snapshot.sentDatagrams = m_sentDatagrams.load();
+	snapshot.receivedDatagrams = m_receivedDatagrams.load();
+	snapshot.rejectedDatagrams = m_rejectedDatagrams.load();
+	snapshot.sentBytes = m_sentBytes.load();
+	snapshot.receivedBytes = m_receivedBytes.load();
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		snapshot.pendingWriteBytes = m_pendingWriteBytes;
+		snapshot.pendingReadBytes = m_pendingReadBytes;
+	}
+	return snapshot;
 }
 
 void RDSKcpUdpSession::RDSKcpUdpSessionData::run()
@@ -574,7 +635,11 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::sendPacket(
 		static_cast<int>(packet.size()),
 		0);
 	if (sent == static_cast<int>(packet.size()))
+	{
+		m_sentDatagrams.fetch_add(1);
+		m_sentBytes.fetch_add(packet.size());
 		return ERROR_SUCCESS;
+	}
 	if (sent != SOCKET_ERROR)
 		return WSAEMSGSIZE;
 	const int errorCode = WSAGetLastError();
@@ -603,11 +668,20 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::receivePackets(
 		if (received <= 0)
 			return WSAECONNRESET;
 		if (received > static_cast<int>(UDP_ENVELOPE_MAXIMUM_DATAGRAM_SIZE))
+		{
+			m_rejectedDatagrams.fetch_add(1);
 			continue;
+		}
+		m_receivedDatagrams.fetch_add(1);
+		m_receivedBytes.fetch_add(static_cast<std::uint64_t>(received));
 		std::vector<std::uint8_t> packet(
 			buffer.begin(),
 			buffer.begin() + received);
-		(void)channel->inputPacket(packet);
+		if (channel->inputPacket(packet)
+			!= RDSKcpChannelResult::SuccessKcpChannelResult)
+		{
+			m_rejectedDatagrams.fetch_add(1);
+		}
 	}
 }
 
@@ -732,6 +806,11 @@ std::size_t RDSKcpUdpSession::pendingWriteBytes() const
 std::size_t RDSKcpUdpSession::pendingReadBytes() const
 {
 	return m_data->pendingReadBytes();
+}
+
+RDSKcpUdpSessionMetrics RDSKcpUdpSession::metrics() const
+{
+	return m_data->metrics();
 }
 
 } // namespace remote

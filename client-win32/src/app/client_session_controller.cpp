@@ -108,6 +108,36 @@ std::wstring OemOutputToWide(const std::vector<std::uint8_t> &output)
 		return L"[command output could not be decoded]";
 	return value;
 }
+
+std::wstring KcpStateStatus(const remote::RDSKcpUdpSessionMetrics &metrics)
+{
+	std::wostringstream status;
+	switch (metrics.state)
+	{
+	case remote::RDSKcpUdpSessionState::StartingKcpUdpSessionState:
+		status << L"[Data Binding] KCP worker started";
+		break;
+	case remote::RDSKcpUdpSessionState::BindingKcpUdpSessionState:
+		status << L"[Data Binding] Authenticating the UDP route";
+		break;
+	case remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState:
+		status << L"[KCP Active] Authenticated encrypted data path ready";
+		break;
+	case remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState:
+		status << L"[KCP Failed] Data path stopped with error " << metrics.lastError;
+		break;
+	default:
+		status << L"[KCP Stopped] Data path is inactive";
+		break;
+	}
+	status << L"; elapsed_ms=" << metrics.elapsedMilliseconds
+		<< L", tx_packets=" << metrics.sentDatagrams
+		<< L", rx_packets=" << metrics.receivedDatagrams
+		<< L", rejected=" << metrics.rejectedDatagrams
+		<< L", tx_bytes=" << metrics.sentBytes
+		<< L", rx_bytes=" << metrics.receivedBytes << L".";
+	return status.str();
+}
 }
 
 namespace remote
@@ -118,6 +148,7 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_sessionId()
 	, m_viewer()
 	, m_kcpSession()
+	, m_reportedKcpState(RDSKcpUdpSessionState::StoppedKcpUdpSessionState)
 	, m_pendingDataOfferSessionId()
 	, m_pendingDataOffer()
 	, m_hasPendingDataOffer(false)
@@ -338,6 +369,7 @@ HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
 	if (startResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(startResult);
 	m_kcpSession = std::move(session);
+	m_reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(m_kcpSession.get());
 	if (!m_stream)
 	{
@@ -653,6 +685,7 @@ void RDSClientSessionController::stop()
 	m_pendingDataOfferSessionId = RDSRelaySessionId();
 	m_pendingDataOffer = RDSDataOffer();
 	m_hasPendingDataOffer = false;
+	m_reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 	m_connection = nullptr;
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;
@@ -712,8 +745,21 @@ HRESULT RDSClientSessionController::updateControlLease(
 	std::wstring *status,
 	std::wstring *nextButtonLabel)
 {
-	UNREFERENCED_PARAMETER(status);
-	UNREFERENCED_PARAMETER(nextButtonLabel);
+	if (status == nullptr || nextButtonLabel == nullptr)
+		return E_POINTER;
+	if (m_kcpSession)
+	{
+		const RDSKcpUdpSessionMetrics metrics = m_kcpSession->metrics();
+		if (metrics.state != m_reportedKcpState)
+		{
+			m_reportedKcpState = metrics.state;
+			*status = KcpStateStatus(metrics);
+			*nextButtonLabel = m_controlGranted
+				? L"Release control"
+				: (m_controlPending ? L"Request pending" : L"Request control");
+			return S_OK;
+		}
+	}
 	return S_FALSE;
 }
 

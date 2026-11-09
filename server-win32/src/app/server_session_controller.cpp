@@ -123,6 +123,39 @@ std::wstring ParticipantName(const remote::RDSRelaySessionId &sessionId)
 	return name.str();
 }
 
+std::wstring KcpStateStatus(
+	const std::wstring &participantName,
+	const remote::RDSKcpUdpSessionMetrics &metrics)
+{
+	std::wostringstream status;
+	status << participantName << L" ";
+	switch (metrics.state)
+	{
+	case remote::RDSKcpUdpSessionState::StartingKcpUdpSessionState:
+		status << L"[Data Binding] KCP worker started";
+		break;
+	case remote::RDSKcpUdpSessionState::BindingKcpUdpSessionState:
+		status << L"[Data Binding] Authenticating the UDP route";
+		break;
+	case remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState:
+		status << L"[KCP Active] Authenticated encrypted data path ready";
+		break;
+	case remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState:
+		status << L"[KCP Failed] Data path stopped with error " << metrics.lastError;
+		break;
+	default:
+		status << L"[KCP Stopped] Data path is inactive";
+		break;
+	}
+	status << L"; elapsed_ms=" << metrics.elapsedMilliseconds
+		<< L", tx_packets=" << metrics.sentDatagrams
+		<< L", rx_packets=" << metrics.receivedDatagrams
+		<< L", rejected=" << metrics.rejectedDatagrams
+		<< L", tx_bytes=" << metrics.sentBytes
+		<< L", rx_bytes=" << metrics.receivedBytes << L".";
+	return status.str();
+}
+
 bool AutoApproveTasks()
 {
 	std::array<wchar_t, 8> value = {};
@@ -287,6 +320,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (!participant.fileTasks)
 		result = E_OUTOFMEMORY;
 	participant.kcpSession = std::move(kcpSession);
+	participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 	if (participant.kcpSession)
 	{
 		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
@@ -1417,8 +1451,28 @@ HRESULT RDSServerSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
-	if (m_controllerSessionId == RDSRelaySessionId()
-		|| std::chrono::steady_clock::now() < m_controlLeaseExpires)
+	const auto now = std::chrono::steady_clock::now();
+	const bool controlLeaseExpired = m_controllerSessionId != RDSRelaySessionId()
+		&& now >= m_controlLeaseExpires;
+	if (!controlLeaseExpired)
+	{
+		for (auto &participant : m_participants)
+		{
+			if (!participant.second.kcpSession)
+				continue;
+			const RDSKcpUdpSessionMetrics metrics =
+				participant.second.kcpSession->metrics();
+			if (metrics.state == participant.second.reportedKcpState)
+				continue;
+			participant.second.reportedKcpState = metrics.state;
+			*status = KcpStateStatus(participant.second.name, metrics);
+			*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId()
+				? L"Approve request"
+				: L"Revoke control";
+			return S_OK;
+		}
+	}
+	if (!controlLeaseExpired)
 		return S_FALSE;
 
 	const auto controller = m_participants.find(m_controllerSessionId);
