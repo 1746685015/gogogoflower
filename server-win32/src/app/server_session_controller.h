@@ -31,6 +31,7 @@
 #include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/transport_readiness.h"
 
 namespace remote
 {
@@ -107,6 +108,12 @@ private:
 		RDSDataOffer offer;
 		std::unique_ptr<RDSKeyExchange> keyExchange;
 	};
+	struct RDSPendingTransport
+	{
+		std::unique_ptr<RDSKcpUdpSession> session;
+		RDSTransportReadiness readiness;
+		std::wstring peerFingerprint;
+	};
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -126,6 +133,7 @@ private:
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status);
+	HRESULT updatePendingTransports(std::wstring *status);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
 		std::uint64_t requestId,
@@ -140,6 +148,7 @@ private:
 	RDSSharingProbe m_sharing;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
+	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;
 	RDSRelaySessionId m_controllerSessionId;
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;

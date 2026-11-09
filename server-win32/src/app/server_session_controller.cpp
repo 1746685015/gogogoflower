@@ -226,6 +226,7 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_sharing()
 	, m_participants()
 	, m_pendingSecureSessions()
+	, m_pendingTransports()
 	, m_controllerSessionId()
 	, m_controlLeaseDuration(ControlLeaseDuration())
 	, m_controlLeaseExpires()
@@ -276,6 +277,8 @@ HRESULT RDSServerSessionController::onPaired(
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	if (m_participants.find(sessionId) != m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+	if (m_pendingTransports.find(sessionId) != m_pendingTransports.end())
+		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
 	m_connection = connection;
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending != m_pendingSecureSessions.end())
@@ -292,6 +295,8 @@ HRESULT RDSServerSessionController::openParticipant(
 		return E_INVALIDARG;
 	if (m_participants.find(sessionId) != m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+	if (kcpSession && kcpSession->state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
 	HRESULT result = S_OK;
 	if (!m_sharing.isOpen())
@@ -477,6 +482,13 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 			prompt.c_str(),
 			L"Verify end-to-end encryption",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		// Revalidate after the modal loop before dereferencing its earlier session state.
+		const auto currentPending = m_pendingSecureSessions.find(sessionId);
+		if (m_connection != connection || currentPending == m_pendingSecureSessions.end()
+			|| currentPending->second.keyExchange.get() != &exchange)
+		{
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		}
 		if (!accepted)
 		{
 			exchange.confirmAuthenticationCode(false, &response);
@@ -497,6 +509,8 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 			requestId,
 			sessionId,
 			response);
+		if (sendResult == ERROR_SUCCESS && exchange.state() == RDSKeyExchangeState::ReadyKeyExchangeState)
+			return completeKeyExchange(connection, sessionId, status);
 		*status = L"Local verification accepted; waiting for the Client confirmation.";
 		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 	}
@@ -539,27 +553,84 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 		std::make_unique<RDSKcpUdpSession>();
 	if (!session)
 		return E_OUTOFMEMORY;
+	RDSPendingTransport transport;
+	if (!transport.readiness.init(sessionId, pending->second.offer, keyMaterial.keyEpoch()))
+		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	const int startResult = session->start(
 		pending->second.offer,
 		std::move(keyMaterial));
 	if (startResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(startResult);
+	transport.session = std::move(session);
+	transport.peerFingerprint = peerFingerprint;
+	m_pendingTransports.emplace(sessionId, std::move(transport));
 	m_pendingSecureSessions.erase(pending);
-	const HRESULT result = openParticipant(connection, sessionId, std::move(session));
-	if (FAILED(result))
-		return result;
-	const HRESULT trustResult = RememberTrustedDevice(true, peerFingerprint);
-	*status = SUCCEEDED(trustResult)
-		? L"Device identity verified and remembered; encrypted KCP transport started."
-		: L"Device identity verified, but its trust record could not be saved; "
-			L"encrypted KCP transport started.";
+	*status = L"Device identity verified; waiting for both authenticated KCP transports before RDP startup.";
 	return S_OK;
+}
+
+HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status)
+{
+	for (auto pending = m_pendingTransports.begin(); pending != m_pendingTransports.end(); ++pending)
+	{
+		const RDSRelaySessionId sessionId = pending->first;
+		RDSPendingTransport &transport = pending->second;
+		const RDSKcpUdpSessionState state = transport.session->state();
+		if (state == RDSKcpUdpSessionState::FailedKcpUdpSessionState
+			|| transport.readiness.hasExpired(std::chrono::steady_clock::now()))
+		{
+			m_connection->closeSession(sessionId);
+			m_pendingTransports.erase(pending);
+			*status = ParticipantName(sessionId) + L" [Transport Failed] KCP readiness failed or timed out; "
+				L"only this session was closed.";
+			return S_OK;
+		}
+		if (state != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+			continue;
+		if (!transport.readiness.isLocalReady())
+		{
+			std::vector<std::uint8_t> payload;
+			if (!transport.readiness.markLocalReady(&payload))
+				return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+			const int result = m_connection->sendTaskMessage(
+				RDSRelayMessageType::TransportReadyRelayMessageType,
+				TRANSPORT_READY_REQUEST_ID,
+				sessionId,
+				payload);
+			if (result != ERROR_SUCCESS)
+			{
+				m_connection->closeSession(sessionId);
+				m_pendingTransports.erase(pending);
+				*status = ParticipantName(sessionId) + L" [Transport Failed] Ready notification failed.";
+				return S_OK;
+			}
+		}
+		if (!transport.readiness.isReady())
+			continue;
+		const std::wstring fingerprint = transport.peerFingerprint;
+		auto session = std::move(transport.session);
+		m_pendingTransports.erase(pending);
+		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session));
+		if (FAILED(result))
+		{
+			m_connection->closeSession(sessionId);
+			*status = ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
+			return S_OK;
+		}
+		const HRESULT trustResult = RememberTrustedDevice(true, fingerprint);
+		*status = ParticipantName(sessionId) + L" [Transport Ready] Both KCP endpoints ready; RDP invitation sent.";
+		if (FAILED(trustResult))
+			*status += L" Device trust record could not be saved.";
+		return S_OK;
+	}
+	return S_FALSE;
 }
 
 bool RDSServerSessionController::onParticipantDisconnected(
 	const RDSRelaySessionId &sessionId)
 {
 	m_pendingSecureSessions.erase(sessionId);
+	m_pendingTransports.erase(sessionId);
 	const auto participant = m_participants.find(sessionId);
 	if (participant == m_participants.end())
 		return false;
@@ -701,6 +772,17 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			sessionId,
 			payload,
 			status);
+	if (messageType == RDSRelayMessageType::TransportReadyRelayMessageType)
+	{
+		const auto pending = m_pendingTransports.find(sessionId);
+		if (requestId != TRANSPORT_READY_REQUEST_ID || pending == m_pendingTransports.end()
+			|| !pending->second.readiness.receivePeerReady(payload))
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
+		*status = ParticipantName(sessionId) + L" peer KCP readiness validated.";
+		return S_OK;
+	}
 	if (m_participants.find(sessionId) == m_participants.end())
 		return E_INVALIDARG;
 	if (messageType == RDSRelayMessageType::CommandCancelRelayMessageType)
@@ -1355,6 +1437,7 @@ void RDSServerSessionController::stop()
 	}
 	m_participants.clear();
 	m_pendingSecureSessions.clear();
+	m_pendingTransports.clear();
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_connection = nullptr;
@@ -1456,6 +1539,13 @@ HRESULT RDSServerSessionController::updateControlLease(
 		&& now >= m_controlLeaseExpires;
 	if (!controlLeaseExpired)
 	{
+		const HRESULT transportResult = updatePendingTransports(status);
+		if (transportResult != S_FALSE)
+		{
+			*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId()
+				? L"Approve request" : L"Revoke control";
+			return transportResult;
+		}
 		for (auto &participant : m_participants)
 		{
 			if (!participant.second.kcpSession)

@@ -144,6 +144,7 @@ public:
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int rotatePairingToken(const std::wstring &token);
+	int closeSession(const RDSRelaySessionId &sessionId);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);

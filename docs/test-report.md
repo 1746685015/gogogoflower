@@ -25,10 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
-| x64 Debug CTest | PASS | 22/22；包含 HELLO、CNG token/设备身份、信任撤销、Schannel、HKDF、AEAD、KCP 和真实 UDP session |
-| x86 Debug CTest | PASS | 22/22；与 x64 使用相同 HELLO、身份、协议、TLS 指纹和加密向量 |
-| x64 Release CTest | PASS | 22/22；包含 HELLO、CNG token、设备身份与完整核心测试集合 |
-| x86 Release CTest | PASS | 22/22；包含 HELLO、CNG token、设备身份与完整核心测试集合 |
+| x64 Debug CTest | PASS | 23/23；新增就绪屏障、超时与上下文隔离测试 |
+| x86 Debug CTest | PASS | 23/23；与 x64 相同测试集合 |
+| x64 Release CTest | PASS | 23/23；与 Debug 相同测试集合 |
+| x86 Release CTest | PASS | 23/23；与 Debug 相同测试集合 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -42,6 +42,7 @@
 | C++ Relay protocol unit tests | PASS | 正常帧、错误 magic/version/type/length、截断帧 |
 | HELLO application v2 negotiation | PASS | 首帧/角色、版本、能力、nonce、request/session 关联、动态最大帧和严格 JSON 拒绝 |
 | Connection/KCP observability | PASS | 结构化阶段顺序、耗时/错误码、匿名 session 前缀及 UDP 包/字节/拒绝计数 |
+| KCP transport readiness | PASS | x64 Debug/x86 Release 真实 kturn + AEAD + RDP 探针；缺 ready 不启动 RDP；单会话关闭隔离 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |

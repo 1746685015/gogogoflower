@@ -22,6 +22,7 @@
 #include "remote/kcp_udp_session.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/transport_readiness.h"
 
 namespace remote
 {
@@ -100,6 +101,8 @@ private:
 	RDSViewerProbe m_viewer;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;
 	RDSKcpUdpSessionState m_reportedKcpState;
+	RDSTransportReadiness m_transportReadiness;
+	std::wstring m_pendingPeerFingerprint;
 	RDSRelaySessionId m_pendingDataOfferSessionId;
 	RDSDataOffer m_pendingDataOffer;
 	bool m_hasPendingDataOffer;

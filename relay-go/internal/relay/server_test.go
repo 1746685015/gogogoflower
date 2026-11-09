@@ -149,6 +149,8 @@ func TestKeyExchangeMessagesAreOpaqueAndBidirectional(t *testing.T) {
 		{name: "client reveal", messageType: protocol.TypeKeyReveal, source: clientConnection, destination: serverConnection},
 		{name: "server confirmation", messageType: protocol.TypeKeyConfirmation, source: serverConnection, destination: clientConnection},
 		{name: "client reject", messageType: protocol.TypeKeyReject, source: clientConnection, destination: serverConnection},
+		{name: "server ready", messageType: protocol.TypeTransportReady, source: serverConnection, destination: clientConnection},
+		{name: "client ready", messageType: protocol.TypeTransportReady, source: clientConnection, destination: serverConnection},
 	}
 	for index, test := range tests {
 		payload := []byte{byte(index + 1), 0xA5}
@@ -163,6 +165,48 @@ func TestKeyExchangeMessagesAreOpaqueAndBidirectional(t *testing.T) {
 			forwarded.SessionID != sessionID || !bytes.Equal(forwarded.Payload, payload) {
 			t.Fatalf("%s forwarded message = %#v", test.name, forwarded)
 		}
+	}
+}
+
+func TestScopedServerClosePreservesOtherViewer(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+	serverConnection, firstClient, firstSession := pairTestEndpoints(t, address, "scoped-close-key")
+	defer serverConnection.Close()
+	defer firstClient.Close()
+	secondClient := dialTestEndpoint(t, address)
+	defer secondClient.Close()
+	sendKeyMessage(t, secondClient, protocol.TypeConnect, 3, "scoped-close-key")
+	secondPair := readTestMessage(t, secondClient)
+	if secondPair.Type != protocol.TypePairOK || readTestMessage(t, serverConnection).Type != protocol.TypePairOK {
+		t.Fatal("second viewer was not paired")
+	}
+
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type: protocol.TypeClose, RequestID: 4, SessionID: firstSession,
+	})
+	if readTestMessage(t, firstClient).Type != protocol.TypeClose ||
+		readTestMessage(t, serverConnection).SessionID != firstSession {
+		t.Fatal("scoped close did not acknowledge both endpoints")
+	}
+	writeTestMessage(t, serverConnection, protocol.Message{
+		Type: protocol.TypeTunnelData, RequestID: 5, SessionID: firstSession, Payload: []byte("stale"),
+	})
+	if response := decodeErrorResponse(t, readTestMessage(t, serverConnection)); response.Code != "SESSION_MISMATCH" {
+		t.Fatalf("closed session response = %q, want SESSION_MISMATCH", response.Code)
+	}
+	writeTestMessage(t, secondClient, protocol.Message{
+		Type: protocol.TypeTransportReady, RequestID: 6, SessionID: firstSession, Payload: []byte("wrong-session"),
+	})
+	if response := decodeErrorResponse(t, readTestMessage(t, secondClient)); response.Code != "SESSION_MISMATCH" {
+		t.Fatalf("cross-session ready response = %q, want SESSION_MISMATCH", response.Code)
+	}
+	writeTestMessage(t, secondClient, protocol.Message{
+		Type: protocol.TypeTunnelData, RequestID: 7, SessionID: secondPair.SessionID, Payload: []byte("still-active"),
+	})
+	if forwarded := readTestMessage(t, serverConnection); string(forwarded.Payload) != "still-active" ||
+		forwarded.SessionID != secondPair.SessionID {
+		t.Fatal("remaining viewer stopped forwarding after scoped close")
 	}
 }
 

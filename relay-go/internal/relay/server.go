@@ -378,9 +378,13 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
 		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify,
 		protocol.TypeFileCancel, protocol.TypeTaskError, protocol.TypeKeyCommit,
-		protocol.TypeKeyReveal, protocol.TypeKeyConfirmation, protocol.TypeKeyReject:
+		protocol.TypeKeyReveal, protocol.TypeKeyConfirmation, protocol.TypeKeyReject,
+		protocol.TypeTransportReady:
 		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeClose:
+		if currentEndpoint.serverRole && message.SessionID != [16]byte{} {
+			return server.closeParticipant(currentEndpoint, message)
+		}
 		return errCloseRequested
 	default:
 		server.sendError(currentEndpoint, message.RequestID, "UNEXPECTED_MESSAGE", "message is not allowed from this endpoint")
@@ -615,6 +619,23 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 		return fmt.Errorf("forward tunnel data: %w", err)
 	}
 	return nil
+}
+
+func (server *Server) closeParticipant(currentEndpoint *endpoint, message protocol.Message) error {
+	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
+	if !exists {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session is not active")
+		return nil
+	}
+	// Revoke routing before acknowledging the close; the Server's other sessions remain registered.
+	server.sessions.Remove(peerID)
+	server.revokeDataRoute(message.SessionID)
+	if peerValue, exists := server.endpoints.Load(peerID); exists {
+		peerEndpoint := peerValue.(*endpoint)
+		_ = peerEndpoint.send(server.config, message)
+		peerEndpoint.close()
+	}
+	return currentEndpoint.send(server.config, message)
 }
 
 func (server *Server) sendError(currentEndpoint *endpoint, requestID uint64, code string, message string) {

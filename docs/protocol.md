@@ -38,7 +38,7 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 6 | PING | Endpoint → Relay | 空 |
 | 7 | PONG | Relay → Endpoint | 空 |
 | 8 | TUNNEL_DATA | 已配对端点 ↔ Relay | 不透明字节 |
-| 9 | CLOSE | 双向 | 空 |
+| 9 | CLOSE | 双向 | 空；Server 指定非零 session 时仅关闭该 Viewer，零值仍关闭整个控制连接 |
 | 10 | ERROR | Relay → Endpoint | 错误 JSON |
 | 11 | INVITATION | Server → Relay → Client | 不透明 UTF-8 invitation；禁止记录 |
 | 12 | CONTROL_REQUEST | Client → Relay → Server | 空；申请控制 |
@@ -67,6 +67,7 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 47 | KEY_REJECT | Endpoint → Relay → Peer | 空；拒绝端到端验证码或终止握手 |
 | 48 | HELLO | Endpoint → Relay | 严格 JSON；application version、build、role、capabilities、256-bit nonce、最大帧 |
 | 49 | HELLO_OK | Relay → Endpoint | 严格 JSON；协商版本、Relay build、能力交集、nonce 回显、协商最大帧 |
+| 50 | TRANSPORT_READY | Endpoint → Relay → Peer | 52 字节；KCP 激活后发送，request ID 固定为 2 |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
 
@@ -87,8 +88,9 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 4 | `DEVICE_IDENTITY_V2` | 支持带长期设备签名的 `KEY_REVEAL` v2 |
 | 5 | `MULTI_VIEWER` | 支持一个 Server 的多 session |
 | 6 | `TASK_CHANNELS` | 支持命令、文件、终端和诊断消息族 |
+| 7 | `TRANSPORT_READY` | 双方确认 KCP 就绪后才能启动 RDP；支持单 session 关闭 |
 
-端点必须至少提供 bits 2、3、4。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
+端点必须至少提供 bits 2、3、4、7，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
 registry 的 kturn 配对要求双方提供 `KCP_DATA`。未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
 未知字段，新增字段必须提升 application version 或先定义兼容规则。
 
@@ -116,6 +118,12 @@ kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RD
 `DATA_HELLO` 和 `DATA_READY` 使用 Relay 绑定 HMAC；只有双方确认端到端验证码后才启动 KCP。
 KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoch，nonce 为每方向
 32-bit 前缀加严格递增的 64-bit sequence。每次 KCP output（包括重传）分配新的外层 sequence。
+
+KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=1(1)、Direct COM backend=1(1)、
+发送方 role(1)、保留零(1)、key epoch(2)、保留零(2)、generation(8)、session(16)、route(16)。整数均为网络序。
+双方必须同时满足本地激活和对端上下文匹配，Server 才创建 invitation，Client 才调用 Viewer Connect。
+重复匹配消息不重置状态；错误角色、旧 generation/epoch、跨 session/route 或错误长度均拒绝。等待上限 15 秒，
+失败撤销对应 route 并关闭该 Viewer；独立的 `VIEWER_READY/STREAMING` 屏障尚未实现。
 
 ### KEY_REVEAL v2 与长期设备身份
 

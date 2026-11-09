@@ -177,7 +177,8 @@ bool TestExtendedMessageTypes()
 		remote::RDSRelayMessageType::KeyConfirmationRelayMessageType,
 		remote::RDSRelayMessageType::KeyRejectRelayMessageType,
 		remote::RDSRelayMessageType::HelloRelayMessageType,
-		remote::RDSRelayMessageType::HelloOkRelayMessageType
+		remote::RDSRelayMessageType::HelloOkRelayMessageType,
+		remote::RDSRelayMessageType::TransportReadyRelayMessageType
 	};
 	for (remote::RDSRelayMessageType messageType : messageTypes)
 	{

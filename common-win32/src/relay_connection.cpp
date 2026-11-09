@@ -329,6 +329,7 @@ public:
 	void setControlObserver(IRDSRelayControlObserver *observer);
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int rotatePairingToken(const std::wstring &token);
+	int closeSession(const RDSRelaySessionId &sessionId);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
@@ -569,6 +570,18 @@ int RDSRelayConnection::RDSRelayConnectionData::rotatePairingToken(
 	return sendPairingCredential(RDSRelayMessageType::RegisterRelayMessageType, token);
 }
 
+int RDSRelayConnection::RDSRelayConnectionData::closeSession(
+	const RDSRelaySessionId &sessionId)
+{
+	if (!m_paired.load() || sessionId == RDSRelaySessionId())
+		return WSAENOTCONN;
+	RDSRelayFrame frame;
+	frame.type = RDSRelayMessageType::CloseRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	frame.sessionId = sessionId;
+	return sendFrame(frame);
+}
+
 int RDSRelayConnection::RDSRelayConnectionData::sendTunnelData(
 	const RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &data)
@@ -665,7 +678,8 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 		|| messageType == RDSRelayMessageType::KeyCommitRelayMessageType
 		|| messageType == RDSRelayMessageType::KeyRevealRelayMessageType
 		|| messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType
-		|| messageType == RDSRelayMessageType::KeyRejectRelayMessageType;
+		|| messageType == RDSRelayMessageType::KeyRejectRelayMessageType
+		|| messageType == RDSRelayMessageType::TransportReadyRelayMessageType;
 	if (requestId == 0 || sessionId == RDSRelaySessionId()
 		|| (!clientOnly && !serverOnly && !bidirectional)
 		|| (clientOnly && m_role != RDSRelayRole::ClientRelayRole)
@@ -1163,6 +1177,7 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::KeyRevealRelayMessageType:
 	case RDSRelayMessageType::KeyConfirmationRelayMessageType:
 	case RDSRelayMessageType::KeyRejectRelayMessageType:
+	case RDSRelayMessageType::TransportReadyRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)
@@ -1426,6 +1441,11 @@ void RDSRelayConnection::setTaskObserver(IRDSRelayTaskObserver *observer)
 int RDSRelayConnection::rotatePairingToken(const std::wstring &token)
 {
 	return m_data->rotatePairingToken(token);
+}
+
+int RDSRelayConnection::closeSession(const RDSRelaySessionId &sessionId)
+{
+	return m_data->closeSession(sessionId);
 }
 
 int RDSRelayConnection::sendTunnelData(

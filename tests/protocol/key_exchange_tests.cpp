@@ -200,6 +200,39 @@ bool TestSuccessfulExchange()
 			== clientKeys.transmitNoncePrefix();
 }
 
+bool TestPeerConfirmationBeforeLocalApproval()
+{
+	for (bool serverFirst : {true, false})
+	{
+		remote::RDSKeyExchange server;
+		remote::RDSKeyExchange client;
+		RDSExchangeMessages messages;
+		std::wstring serverCode;
+		std::wstring clientCode;
+		if (!ReachAuthenticationCodes(&server, &client, &messages, &serverCode, &clientCode))
+			return false;
+		remote::RDSKeyExchange &first = serverFirst ? server : client;
+		remote::RDSKeyExchange &second = serverFirst ? client : server;
+		std::vector<std::uint8_t> firstConfirmation;
+		std::vector<std::uint8_t> secondConfirmation;
+		if (first.confirmAuthenticationCode(true, &firstConfirmation)
+				!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+			|| second.receiveConfirmation(firstConfirmation)
+				!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+			|| second.state() != remote::RDSKeyExchangeState::WaitingForUserConfirmationKeyExchangeState
+			|| second.confirmAuthenticationCode(true, &secondConfirmation)
+				!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+			|| second.state() != remote::RDSKeyExchangeState::ReadyKeyExchangeState
+			|| first.receiveConfirmation(secondConfirmation)
+				!= remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+			|| first.state() != remote::RDSKeyExchangeState::ReadyKeyExchangeState)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 bool TestCommitmentRejectsChangedReveal()
 {
 	remote::RDSKeyExchange server;
@@ -322,6 +355,11 @@ int main()
 	{
 		std::cerr << "Successful key exchange test failed.\n";
 		return 1;
+	}
+	if (!TestPeerConfirmationBeforeLocalApproval())
+	{
+		std::cerr << "Early peer confirmation test failed.\n";
+		return 6;
 	}
 	if (!TestCommitmentRejectsChangedReveal())
 	{

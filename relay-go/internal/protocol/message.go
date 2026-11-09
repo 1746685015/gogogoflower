@@ -73,6 +73,7 @@ const (
 	TypeKeyReject
 	TypeHello
 	TypeHelloOK
+	TypeTransportReady
 )
 
 type Message struct {
@@ -83,7 +84,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeHelloOK
+	return messageType >= TypeRegister && messageType <= TypeTransportReady
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

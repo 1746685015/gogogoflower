@@ -20,12 +20,13 @@ const (
 	capabilityDeviceIdentityV2 uint64 = 1 << 4
 	capabilityMultiViewer      uint64 = 1 << 5
 	capabilityTaskChannels     uint64 = 1 << 6
+	capabilityTransportReady   uint64 = 1 << 7
 
 	requiredEndpointCapabilities = capabilityDirectStream |
-		capabilityE2EAEAD | capabilityDeviceIdentityV2
+		capabilityE2EAEAD | capabilityDeviceIdentityV2 | capabilityTransportReady
 	relayCapabilities = capabilityKCPData | capabilityTLSTCPFallback |
 		capabilityDirectStream | capabilityE2EAEAD | capabilityDeviceIdentityV2 |
-		capabilityMultiViewer | capabilityTaskChannels
+		capabilityMultiViewer | capabilityTaskChannels | capabilityTransportReady
 )
 
 type helloRequest struct {

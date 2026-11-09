@@ -4,19 +4,35 @@ param(
 	[ValidateSet("Debug", "Release")]
 	[string]$Configuration = "Debug",
 	[ValidateRange(1024, 65535)]
-	[int]$Port = 39200
+	[int]$Port = 39200,
+	[switch]$Kcp,
+	[switch]$WithholdClientReady,
+	[ValidateRange(1024, 65535)]
+	[int]$DataPort = 39201
 )
 
 $ErrorActionPreference = "Stop"
+if ($WithholdClientReady -and -not $Kcp)
+{
+	throw "WithholdClientReady requires the KCP transport."
+}
 . (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $relayDirectory = Join-Path $repositoryRoot "relay-go"
 $relayExecutable = Join-Path $relayDirectory "relay.exe"
+$relayTarget = "./cmd/relay"
+if ($Kcp)
+{
+	$relayExecutable = Join-Path $relayDirectory "kturn.exe"
+	$relayTarget = "./cmd/kturn"
+}
 $probeExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\$Configuration\rdp_transport_probe.exe"
 $resultDirectory = Join-Path $repositoryRoot "out\test-results\rdp-transport"
 $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
+$clientOutput = Join-Path $resultDirectory "client-output.log"
+$clientError = Join-Path $resultDirectory "client-error.log"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
 $testKey = "2031425364758697a8b9cadbecfd0e1f2031425364758697a8b9cadbecfd0e1f"
@@ -35,7 +51,7 @@ $tlsMaterial = New-RDSRelayTestTlsMaterial `
 Push-Location $relayDirectory
 try
 {
-	& $goCommand.Source build -o $relayExecutable ./cmd/relay
+	& $goCommand.Source build -o $relayExecutable $relayTarget
 	if ($LASTEXITCODE -ne 0)
 	{
 		throw "Go Relay build failed with exit code $LASTEXITCODE."
@@ -48,6 +64,7 @@ finally
 
 $relayProcess = $null
 $serverProcess = $null
+$clientProcess = $null
 $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
@@ -56,9 +73,17 @@ try
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
 	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
+	$relayArguments = @("-address", "127.0.0.1:$Port", "-pair-timeout", "30s")
+	if ($Kcp)
+	{
+		$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "127.0.0.1:$DataPort",
+			"-tls-cert", $tlsMaterial.CertificatePath, "-tls-key", $tlsMaterial.PrivateKeyPath)
+		# Start-Process joins arguments into one command line; TLS paths may contain spaces.
+		$relayArguments = $relayArguments | ForEach-Object { '"' + $_ + '"' }
+	}
 	$relayProcess = Start-Process `
 		-FilePath $relayExecutable `
-		-ArgumentList "-address", "127.0.0.1:$Port", "-pair-timeout", "30s" `
+		-ArgumentList $relayArguments `
 		-PassThru `
 		-WindowStyle Hidden `
 		-RedirectStandardOutput $relayOutput `
@@ -79,25 +104,60 @@ try
 	$serverProcessHandle = $serverProcess.Handle
 	Start-Sleep -Milliseconds 500
 
-	& $probeExecutable client 127.0.0.1 $Port $testKey
-	if ($LASTEXITCODE -ne 0)
+	$clientArguments = @("client", "127.0.0.1", $Port.ToString(), $testKey)
+	if ($WithholdClientReady)
 	{
-		throw "Client RDP transport probe failed with exit code $LASTEXITCODE."
+		$clientArguments += "--withhold-ready"
+	}
+	$clientProcess = Start-Process `
+		-FilePath $probeExecutable `
+		-ArgumentList $clientArguments `
+		-PassThru `
+		-WindowStyle Hidden `
+		-RedirectStandardOutput $clientOutput `
+		-RedirectStandardError $clientError
+	$clientProcessHandle = $clientProcess.Handle
+	if (-not $clientProcess.WaitForExit(30000))
+	{
+		throw "Client RDP transport probe did not exit within 30 seconds."
+	}
+	$clientExitCode = $clientProcess.ExitCode
+	Get-Content -LiteralPath $clientOutput | Write-Host
+	Get-Content -LiteralPath $clientError | Write-Host
+	$expectedExitCode = if ($WithholdClientReady) { 13 } else { 0 }
+	if ($clientExitCode -ne $expectedExitCode)
+	{
+		throw "Client RDP transport probe exit code was $clientExitCode; expected $expectedExitCode."
 	}
 	if (-not $serverProcess.WaitForExit(30000))
 	{
 		throw "Server RDP transport probe did not exit within 30 seconds."
 	}
 	$serverExitCode = $serverProcess.ExitCode
-	if ($serverExitCode -ne 0)
+	if ($serverExitCode -ne $expectedExitCode)
 	{
-		throw "Server RDP transport probe failed with exit code $serverExitCode."
+		throw "Server RDP transport probe exit code was $serverExitCode; expected $expectedExitCode."
+	}
+	if ($WithholdClientReady)
+	{
+		$combinedOutput = (Get-Content -LiteralPath $serverError -Raw) + (Get-Content -LiteralPath $clientError -Raw)
+		if ($combinedOutput.Contains("RDP COM host initialized"))
+		{
+			throw "RDP initialized before both endpoints confirmed transport readiness."
+		}
+		Write-Host "Missing Client ready was rejected before RDP startup for windows-$Architecture $Configuration."
+		return
 	}
 
-	Write-Host "RDP Relay transport integration passed for windows-$Architecture $Configuration."
+	$transport = if ($Kcp) { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
+	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
 finally
 {
+	if ($clientProcess -ne $null -and -not $clientProcess.HasExited)
+	{
+		Stop-Process -Id $clientProcess.Id -Force
+	}
 	if ($serverProcess -ne $null -and -not $serverProcess.HasExited)
 	{
 		Stop-Process -Id $serverProcess.Id -Force

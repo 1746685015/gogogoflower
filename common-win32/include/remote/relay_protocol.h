@@ -71,7 +71,8 @@ enum class RDSRelayMessageType : std::uint16_t
 	KeyConfirmationRelayMessageType,
 	KeyRejectRelayMessageType,
 	HelloRelayMessageType,
-	HelloOkRelayMessageType
+	HelloOkRelayMessageType,
+	TransportReadyRelayMessageType
 };
 
 enum class RDSRelayProtocolResult
