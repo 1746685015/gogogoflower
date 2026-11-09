@@ -22,20 +22,31 @@ import (
 
 func main() {
 	outputDirectory := flag.String("output-directory", "", "directory for short-lived test TLS files")
+	profile := flag.String("profile", "valid", "certificate profile: valid or expired")
 	flag.Parse()
 	if *outputDirectory == "" {
 		fmt.Fprintln(os.Stderr, "test certificate output directory is required")
 		os.Exit(2)
 	}
-	if err := createTestCertificate(*outputDirectory); err != nil {
+	if err := createTestCertificate(*outputDirectory, *profile); err != nil {
 		fmt.Fprintf(os.Stderr, "create test certificate: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func createTestCertificate(outputDirectory string) error {
+func createTestCertificate(outputDirectory string, profile string) error {
 	if err := os.MkdirAll(outputDirectory, 0o700); err != nil {
 		return err
+	}
+	notBefore := time.Now().Add(-5 * time.Minute)
+	notAfter := time.Now().Add(24 * time.Hour)
+	switch profile {
+	case "valid":
+	case "expired":
+		notBefore = time.Now().Add(-2 * time.Hour)
+		notAfter = time.Now().Add(-time.Hour)
+	default:
+		return fmt.Errorf("unsupported certificate profile %q", profile)
 	}
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,8 +60,8 @@ func createTestCertificate(outputDirectory string) error {
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now().Add(-5 * time.Minute),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{"localhost"},

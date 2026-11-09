@@ -3,14 +3,16 @@ function New-RDSRelayTestTlsMaterial
 	param(
 		[string]$GoExecutable,
 		[string]$RelayDirectory,
-		[string]$OutputDirectory
+		[string]$OutputDirectory,
+		[ValidateSet("valid", "expired")]
+		[string]$Profile = "valid"
 	)
 
 	New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 	Push-Location $RelayDirectory
 	try
 	{
-		& $GoExecutable run ./cmd/testcert -output-directory $OutputDirectory
+		& $GoExecutable run ./cmd/testcert -output-directory $OutputDirectory -profile $Profile
 		if ($LASTEXITCODE -ne 0)
 		{
 			throw "Relay test certificate generation failed with exit code $LASTEXITCODE."

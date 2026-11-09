@@ -19,6 +19,8 @@ $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
+$expiredRelayOutput = Join-Path $resultDirectory "relay-expired-output.log"
+$expiredRelayError = Join-Path $resultDirectory "relay-expired-error.log"
 $testKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
@@ -39,6 +41,11 @@ $tlsMaterial = New-RDSRelayTestTlsMaterial `
 	-GoExecutable $goCommand.Source `
 	-RelayDirectory $relayDirectory `
 	-OutputDirectory (Join-Path $resultDirectory "tls")
+$expiredTlsMaterial = New-RDSRelayTestTlsMaterial `
+	-GoExecutable $goCommand.Source `
+	-RelayDirectory $relayDirectory `
+	-OutputDirectory (Join-Path $resultDirectory "tls-expired") `
+	-Profile "expired"
 
 Push-Location $relayDirectory
 try
@@ -55,6 +62,7 @@ finally
 }
 
 $relayProcess = $null
+$expiredRelayProcess = $null
 $serverProcess = $null
 $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
@@ -70,6 +78,33 @@ try
 	{
 		throw "Go Relay accepted a public control listener without TLS material."
 	}
+
+	$env:RELAY_TLS_CERT = $expiredTlsMaterial.CertificatePath
+	$env:RELAY_TLS_KEY = $expiredTlsMaterial.PrivateKeyPath
+	$env:RDS_RELAY_CERT_SHA256 = $expiredTlsMaterial.Fingerprint
+	$expiredRelayProcess = Start-Process `
+		-FilePath $relayExecutable `
+		-ArgumentList "-address", "127.0.0.1:$Port", "-pair-timeout", "15s" `
+		-PassThru `
+		-WindowStyle Hidden `
+		-RedirectStandardOutput $expiredRelayOutput `
+		-RedirectStandardError $expiredRelayError
+	Start-Sleep -Milliseconds 500
+	if ($expiredRelayProcess.HasExited)
+	{
+		throw "Go Relay with an expired certificate exited before the negative test."
+	}
+	& $probeExecutable client 127.0.0.1 $Port $testKey
+	if ($LASTEXITCODE -ne 5)
+	{
+		throw "Relay client did not reject an expired TLS certificate; exit code was $LASTEXITCODE."
+	}
+	Stop-Process -Id $expiredRelayProcess.Id -Force
+	if (-not $expiredRelayProcess.WaitForExit(5000))
+	{
+		throw "Expired-certificate Relay did not stop within 5 seconds."
+	}
+	$expiredRelayProcess = $null
 
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
 	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
@@ -92,6 +127,13 @@ try
 	if ($LASTEXITCODE -ne 5)
 	{
 		throw "Relay client did not reject an incorrect TLS certificate pin; exit code was $LASTEXITCODE."
+	}
+	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
+	Remove-Item Env:RDS_RELAY_CERT_SHA256 -ErrorAction SilentlyContinue
+	& $probeExecutable client 127.0.0.1 $Port $testKey
+	if ($LASTEXITCODE -ne 5)
+	{
+		throw "Relay client trusted an unknown certificate authority; exit code was $LASTEXITCODE."
 	}
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 
@@ -132,6 +174,10 @@ finally
 	if ($relayProcess -ne $null -and -not $relayProcess.HasExited)
 	{
 		Stop-Process -Id $relayProcess.Id -Force
+	}
+	if ($expiredRelayProcess -ne $null -and -not $expiredRelayProcess.HasExited)
+	{
+		Stop-Process -Id $expiredRelayProcess.Id -Force
 	}
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_CERT" -Value $previousRelayCertificate
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
