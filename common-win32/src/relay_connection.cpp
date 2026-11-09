@@ -656,7 +656,8 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 		|| messageType == RDSRelayMessageType::TerminalInputRelayMessageType
 		|| messageType == RDSRelayMessageType::TerminalCloseRelayMessageType
 		|| messageType == RDSRelayMessageType::FileListRequestRelayMessageType
-		|| messageType == RDSRelayMessageType::FilePullRequestRelayMessageType;
+		|| messageType == RDSRelayMessageType::FilePullRequestRelayMessageType
+		|| messageType == RDSRelayMessageType::ViewerReadyRelayMessageType;
 	const bool serverOnly = messageType == RDSRelayMessageType::CommandAcceptRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandRejectRelayMessageType
 		|| messageType == RDSRelayMessageType::CommandOutputRelayMessageType
@@ -666,7 +667,8 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 		|| messageType == RDSRelayMessageType::TerminalRejectRelayMessageType
 		|| messageType == RDSRelayMessageType::TerminalOutputRelayMessageType
 		|| messageType == RDSRelayMessageType::TerminalResultRelayMessageType
-		|| messageType == RDSRelayMessageType::FileListResultRelayMessageType;
+		|| messageType == RDSRelayMessageType::FileListResultRelayMessageType
+		|| messageType == RDSRelayMessageType::StreamingRelayMessageType;
 	const bool bidirectional = messageType == RDSRelayMessageType::FileOfferRelayMessageType
 		|| messageType == RDSRelayMessageType::FileAcceptRelayMessageType
 		|| messageType == RDSRelayMessageType::FileChunkRelayMessageType
@@ -1178,6 +1180,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::KeyConfirmationRelayMessageType:
 	case RDSRelayMessageType::KeyRejectRelayMessageType:
 	case RDSRelayMessageType::TransportReadyRelayMessageType:
+	case RDSRelayMessageType::ViewerReadyRelayMessageType:
+	case RDSRelayMessageType::StreamingRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)

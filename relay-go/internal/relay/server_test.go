@@ -168,6 +168,30 @@ func TestKeyExchangeMessagesAreOpaqueAndBidirectional(t *testing.T) {
 	}
 }
 
+func TestStreamStartupMessagesEnforceDirection(t *testing.T) {
+	address, stopServer := startTestServer(t)
+	defer stopServer()
+	serverConnection, clientConnection, sessionID := pairTestEndpoints(t, address, "startup-direction-key")
+	defer serverConnection.Close()
+	defer clientConnection.Close()
+	for _, messageType := range []protocol.MessageType{protocol.TypeViewerReady, protocol.TypeStreaming} {
+		source, destination := clientConnection, serverConnection
+		if messageType == protocol.TypeStreaming {
+			source, destination = serverConnection, clientConnection
+		}
+		message := protocol.Message{Type: messageType, RequestID: 2, SessionID: sessionID, Payload: []byte("opaque")}
+		writeTestMessage(t, source, message)
+		if forwarded := readTestMessage(t, destination); forwarded.Type != messageType ||
+			!bytes.Equal(forwarded.Payload, message.Payload) {
+			t.Fatal("startup message was not forwarded to its session peer")
+		}
+		writeTestMessage(t, destination, message)
+		if response := decodeErrorResponse(t, readTestMessage(t, destination)); response.Code != "NOT_AUTHORIZED" {
+			t.Fatalf("reverse startup message response = %q, want NOT_AUTHORIZED", response.Code)
+		}
+	}
+}
+
 func TestScopedServerClosePreservesOtherViewer(t *testing.T) {
 	address, stopServer := startTestServer(t)
 	defer stopServer()

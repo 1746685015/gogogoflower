@@ -42,6 +42,9 @@ namespace remote
 {
 RDSViewerProbe::RDSViewerProbe()
 	: m_viewer()
+	, m_connectionPoint()
+	, m_events()
+	, m_eventCookie(0)
 	, m_atlModule(nullptr)
 	, m_hostWindow(nullptr)
 	, m_isConnected(false)
@@ -58,11 +61,16 @@ HRESULT RDSViewerProbe::init()
 	if (m_viewer)
 		return S_OK;
 
-	return CoCreateInstance(
+	HRESULT result = CoCreateInstance(
 		__uuidof(RDPViewer),
 		nullptr,
 		CLSCTX_INPROC_SERVER,
 		IID_PPV_ARGS(m_viewer.ReleaseAndGetAddressOf()));
+	if (SUCCEEDED(result))
+		result = subscribeEvents();
+	if (FAILED(result))
+		disconnect();
+	return result;
 }
 
 HRESULT RDSViewerProbe::initHosted(HWND parentWindow)
@@ -136,9 +144,25 @@ HRESULT RDSViewerProbe::initHosted(HWND parentWindow)
 	HRESULT result = getControlFunction(m_hostWindow, control.GetAddressOf());
 	if (SUCCEEDED(result))
 		result = control.As(&m_viewer);
+	if (SUCCEEDED(result))
+		result = subscribeEvents();
 	if (FAILED(result))
 		disconnect();
 	return result;
+}
+
+HRESULT RDSViewerProbe::subscribeEvents()
+{
+	Microsoft::WRL::ComPtr<IConnectionPointContainer> container;
+	HRESULT result = m_viewer.As(&container);
+	if (SUCCEEDED(result))
+		result = container->FindConnectionPoint(__uuidof(_IRDPSessionEvents), m_connectionPoint.GetAddressOf());
+	if (FAILED(result))
+		return result;
+	m_events = Microsoft::WRL::Make<RDSViewerEvents>();
+	if (!m_events)
+		return E_OUTOFMEMORY;
+	return m_connectionPoint->Advise(m_events.Get(), &m_eventCookie);
 }
 
 HRESULT RDSViewerProbe::connect(const std::wstring &connectionString)
@@ -154,6 +178,7 @@ HRESULT RDSViewerProbe::connect(const std::wstring &connectionString)
 	if (!invitation.isValid() || !viewerName.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;
 
+	m_events->beginConnection();
 	HRESULT result = m_viewer->Connect(
 		invitation.value(),
 		viewerName.value(),
@@ -206,6 +231,7 @@ HRESULT RDSViewerProbe::connectUsingTransportStream(
 	RDSScopedBStr password(L"");
 	if (!ignoredConnectionString.isValid() || !name.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;
+	m_events->beginConnection();
 	result = m_viewer->Connect(
 		ignoredConnectionString.value(),
 		name.value(),
@@ -234,6 +260,11 @@ void RDSViewerProbe::disconnect()
 	if (m_isConnected && m_viewer)
 		m_viewer->Disconnect();
 	m_isConnected = false;
+	if (m_connectionPoint && m_eventCookie != 0)
+		m_connectionPoint->Unadvise(m_eventCookie);
+	m_eventCookie = 0;
+	m_connectionPoint.Reset();
+	m_events.Reset();
 	m_viewer.Reset();
 	if (m_hostWindow != nullptr)
 	{
@@ -250,5 +281,15 @@ void RDSViewerProbe::disconnect()
 bool RDSViewerProbe::isConnected() const
 {
 	return m_isConnected;
+}
+
+RDSViewerConnectionState RDSViewerProbe::connectionState() const
+{
+	return m_events ? m_events->state() : RDSViewerConnectionState::IdleViewerConnectionState;
+}
+
+HRESULT RDSViewerProbe::lastConnectionError() const
+{
+	return m_events ? m_events->lastError() : S_OK;
 }
 }

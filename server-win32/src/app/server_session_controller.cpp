@@ -283,13 +283,17 @@ HRESULT RDSServerSessionController::onPaired(
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending != m_pendingSecureSessions.end())
 		return beginKeyExchange(connection, sessionId, &pending->second);
-	return openParticipant(connection, sessionId, nullptr);
+	RDSTransportReadiness readiness;
+	if (!readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole))
+		return E_INVALIDARG;
+	return openParticipant(connection, sessionId, nullptr, readiness);
 }
 
 HRESULT RDSServerSessionController::openParticipant(
 	RDSRelayConnection *connection,
 	const RDSRelaySessionId &sessionId,
-	std::unique_ptr<RDSKcpUdpSession> kcpSession)
+	std::unique_ptr<RDSKcpUdpSession> kcpSession,
+	const RDSTransportReadiness &readiness)
 {
 	if (connection == nullptr || sessionId == RDSRelaySessionId())
 		return E_INVALIDARG;
@@ -309,6 +313,10 @@ HRESULT RDSServerSessionController::openParticipant(
 		return result;
 	m_connection = connection;
 
+	RDSServerParticipant participant;
+	participant.readiness = readiness;
+	if (!participant.readiness.beginViewerStartup())
+		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 	std::wstring connectionString;
 	std::vector<std::uint8_t> invitation;
 	const std::wstring participantName = ParticipantName(sessionId);
@@ -316,8 +324,6 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
 		result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	ClearSensitiveString(&connectionString);
-
-	RDSServerParticipant participant;
 	participant.name = participantName;
 	participant.controlPending = false;
 	participant.authorizedFileRoot.clear();
@@ -608,19 +614,18 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		if (!transport.readiness.isReady())
 			continue;
 		const std::wstring fingerprint = transport.peerFingerprint;
+		const RDSTransportReadiness readiness = transport.readiness;
 		auto session = std::move(transport.session);
 		m_pendingTransports.erase(pending);
-		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session));
+		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness);
 		if (FAILED(result))
 		{
 			m_connection->closeSession(sessionId);
 			*status = ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
 			return S_OK;
 		}
-		const HRESULT trustResult = RememberTrustedDevice(true, fingerprint);
+		m_participants.at(sessionId).peerFingerprint = fingerprint;
 		*status = ParticipantName(sessionId) + L" [Transport Ready] Both KCP endpoints ready; RDP invitation sent.";
-		if (FAILED(trustResult))
-			*status += L" Device trust record could not be saved.";
 		return S_OK;
 	}
 	return S_FALSE;
@@ -699,6 +704,8 @@ HRESULT RDSServerSessionController::onControlMessage(
 
 	if (messageType == RDSRelayMessageType::ControlRequestRelayMessageType)
 	{
+		if (!participant->second.readiness.isStreaming())
+			return E_PENDING;
 		if (m_controllerSessionId != RDSRelaySessionId()
 			&& m_controllerSessionId != sessionId)
 		{
@@ -783,8 +790,21 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		*status = ParticipantName(sessionId) + L" peer KCP readiness validated.";
 		return S_OK;
 	}
+	if (messageType == RDSRelayMessageType::ViewerReadyRelayMessageType)
+	{
+		const auto participant = m_participants.find(sessionId);
+		if (requestId != TRANSPORT_READY_REQUEST_ID || participant == m_participants.end()
+			|| !participant->second.readiness.receiveViewerReady(payload))
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
+		*status = participant->second.name + L" [Viewer Ready] Client authenticated; validating the RDP attendee.";
+		return S_OK;
+	}
 	if (m_participants.find(sessionId) == m_participants.end())
 		return E_INVALIDARG;
+	if (!m_participants.at(sessionId).readiness.isStreaming())
+		return E_PENDING;
 	if (messageType == RDSRelayMessageType::CommandCancelRelayMessageType)
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
@@ -1548,6 +1568,48 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 		for (auto &participant : m_participants)
 		{
+			if (participant.second.readiness.hasExpired(now))
+			{
+				const RDSRelaySessionId sessionId = participant.first;
+				m_connection->closeSession(sessionId);
+				onParticipantDisconnected(sessionId);
+				*status = ParticipantName(sessionId) + L" [Viewer Failed] Authentication timed out; session closed.";
+				*nextButtonLabel = L"Approve request";
+				return S_OK;
+			}
+			if (participant.second.readiness.isViewerReady() && !participant.second.readiness.isStreaming())
+			{
+				int changedAttendees = 0;
+				if (FAILED(m_sharing.setAttendeeControlLevel(
+					participant.second.name, CTRL_LEVEL_VIEW, &changedAttendees)))
+					continue;
+				std::vector<std::uint8_t> payload;
+				if (!participant.second.readiness.markStreaming(&payload))
+					continue;
+				const int sendResult = m_connection->sendTaskMessage(
+					RDSRelayMessageType::StreamingRelayMessageType, TRANSPORT_READY_REQUEST_ID,
+					participant.first, payload);
+				if (sendResult != ERROR_SUCCESS)
+				{
+					const RDSRelaySessionId sessionId = participant.first;
+					m_connection->closeSession(sessionId);
+					onParticipantDisconnected(sessionId);
+					*status = ParticipantName(sessionId) + L" [Viewer Failed] Streaming acknowledgement failed.";
+				}
+				else
+				{
+					*status = participant.second.name + L" [Streaming] Authenticated RDP attendee is view-only.";
+					if (!participant.second.peerFingerprint.empty())
+					{
+						if (FAILED(RememberTrustedDevice(true, participant.second.peerFingerprint)))
+							*status += L" Device trust record could not be saved.";
+						participant.second.peerFingerprint.clear();
+					}
+				}
+				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId()
+					? L"Approve request" : L"Revoke control";
+				return S_OK;
+			}
 			if (!participant.second.kcpSession)
 				continue;
 			const RDSKcpUdpSessionMetrics metrics =

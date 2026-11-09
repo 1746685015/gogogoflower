@@ -14,7 +14,9 @@
 namespace
 {
 constexpr std::size_t READY_PAYLOAD_SIZE = 52;
-constexpr std::array<std::uint8_t, 4> READY_MAGIC = {'R', 'T', 'R', '2'};
+constexpr char READY_MAGIC[] = "RTR2";
+constexpr char VIEWER_READY_MAGIC[] = "RVR2";
+constexpr char STREAMING_MAGIC[] = "RSS2";
 constexpr std::uint8_t READY_VERSION = 1;
 constexpr std::uint8_t DIRECT_COM_BACKEND = 1;
 }
@@ -31,6 +33,10 @@ RDSTransportReadiness::RDSTransportReadiness()
 	, m_localReady(false)
 	, m_peerReady(false)
 	, m_deadline()
+	, m_viewerStarting(false)
+	, m_viewerReady(false)
+	, m_streaming(false)
+	, m_viewerDeadline()
 {
 }
 
@@ -61,6 +67,23 @@ bool RDSTransportReadiness::isInitialized() const
 	return m_initialized;
 }
 
+bool RDSTransportReadiness::initTls(const RDSRelaySessionId &sessionId, RDSDataEndpointRole role)
+{
+	if (m_initialized || sessionId == RDSRelaySessionId()
+		|| (role != RDSDataEndpointRole::ServerDataEndpointRole
+			&& role != RDSDataEndpointRole::ClientDataEndpointRole))
+	{
+		return false;
+	}
+	m_sessionId = sessionId;
+	m_generation = 1;
+	m_role = role;
+	m_initialized = true;
+	m_localReady = true;
+	m_peerReady = true;
+	return true;
+}
+
 bool RDSTransportReadiness::isLocalReady() const
 {
 	return m_localReady;
@@ -73,15 +96,23 @@ bool RDSTransportReadiness::isReady() const
 
 bool RDSTransportReadiness::hasExpired(std::chrono::steady_clock::time_point now) const
 {
-	return m_initialized && !isReady() && now >= m_deadline;
+	return m_initialized && ((!isReady() && now >= m_deadline)
+		|| (m_viewerStarting && !m_streaming && now >= m_viewerDeadline));
 }
 
 bool RDSTransportReadiness::markLocalReady(std::vector<std::uint8_t> *payload)
 {
 	if (payload == nullptr || !m_initialized || m_localReady || hasExpired(std::chrono::steady_clock::now()))
 		return false;
+	encodeContext(READY_MAGIC, payload);
+	m_localReady = true;
+	return true;
+}
+
+void RDSTransportReadiness::encodeContext(const char *magic, std::vector<std::uint8_t> *payload) const
+{
 	payload->assign(READY_PAYLOAD_SIZE, 0);
-	std::copy(READY_MAGIC.begin(), READY_MAGIC.end(), payload->begin());
+	std::copy_n(magic, 4U, payload->begin());
 	(*payload)[4] = READY_VERSION;
 	(*payload)[5] = DIRECT_COM_BACKEND;
 	(*payload)[6] = static_cast<std::uint8_t>(m_role);
@@ -91,14 +122,23 @@ bool RDSTransportReadiness::markLocalReady(std::vector<std::uint8_t> *payload)
 		(*payload)[12U + index] = static_cast<std::uint8_t>(m_generation >> ((7U - index) * 8U));
 	std::copy(m_sessionId.begin(), m_sessionId.end(), payload->begin() + 20);
 	std::copy(m_routeId.begin(), m_routeId.end(), payload->begin() + 36);
-	m_localReady = true;
-	return true;
 }
 
 bool RDSTransportReadiness::receivePeerReady(const std::vector<std::uint8_t> &payload)
 {
+	if (!matchesPeerContext(READY_MAGIC, payload))
+		return false;
+	// A duplicate matching ready message cannot advance or reset the barrier.
+	m_peerReady = true;
+	return true;
+}
+
+bool RDSTransportReadiness::matchesPeerContext(
+	const char *magic,
+	const std::vector<std::uint8_t> &payload) const
+{
 	if (!m_initialized || hasExpired(std::chrono::steady_clock::now()) || payload.size() != READY_PAYLOAD_SIZE
-		|| !std::equal(READY_MAGIC.begin(), READY_MAGIC.end(), payload.begin())
+		|| !std::equal(magic, magic + 4, payload.begin())
 		|| payload[4] != READY_VERSION || payload[5] != DIRECT_COM_BACKEND
 		|| payload[7] != 0 || payload[10] != 0 || payload[11] != 0)
 	{
@@ -119,8 +159,71 @@ bool RDSTransportReadiness::receivePeerReady(const std::vector<std::uint8_t> &pa
 	{
 		return false;
 	}
-	// A duplicate matching ready message cannot advance or reset the barrier.
-	m_peerReady = true;
+	return true;
+}
+
+bool RDSTransportReadiness::beginViewerStartup()
+{
+	if (!isReady() || m_viewerStarting || hasExpired(std::chrono::steady_clock::now()))
+		return false;
+	m_viewerStarting = true;
+	m_viewerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(VIEWER_READY_TIMEOUT_SECONDS);
+	return true;
+}
+
+bool RDSTransportReadiness::isViewerReady() const
+{
+	return m_viewerReady;
+}
+
+bool RDSTransportReadiness::isStreaming() const
+{
+	return m_streaming;
+}
+
+bool RDSTransportReadiness::markViewerReady(std::vector<std::uint8_t> *payload)
+{
+	if (payload == nullptr || m_role != RDSDataEndpointRole::ClientDataEndpointRole
+		|| !m_viewerStarting || m_viewerReady || hasExpired(std::chrono::steady_clock::now()))
+	{
+		return false;
+	}
+	encodeContext(VIEWER_READY_MAGIC, payload);
+	m_viewerReady = true;
+	return true;
+}
+
+bool RDSTransportReadiness::receiveViewerReady(const std::vector<std::uint8_t> &payload)
+{
+	if (m_role != RDSDataEndpointRole::ServerDataEndpointRole || !m_viewerStarting
+		|| !matchesPeerContext(VIEWER_READY_MAGIC, payload))
+	{
+		return false;
+	}
+	m_viewerReady = true;
+	return true;
+}
+
+bool RDSTransportReadiness::markStreaming(std::vector<std::uint8_t> *payload)
+{
+	if (payload == nullptr || m_role != RDSDataEndpointRole::ServerDataEndpointRole
+		|| !m_viewerReady || m_streaming || hasExpired(std::chrono::steady_clock::now()))
+	{
+		return false;
+	}
+	encodeContext(STREAMING_MAGIC, payload);
+	m_streaming = true;
+	return true;
+}
+
+bool RDSTransportReadiness::receiveStreaming(const std::vector<std::uint8_t> &payload)
+{
+	if (m_role != RDSDataEndpointRole::ClientDataEndpointRole || !m_viewerReady
+		|| !matchesPeerContext(STREAMING_MAGIC, payload))
+	{
+		return false;
+	}
+	m_streaming = true;
 	return true;
 }
 }

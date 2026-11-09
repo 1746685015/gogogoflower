@@ -102,6 +102,8 @@ private:
 		std::wstring authorizedFileRoot;
 		bool controlPending;
 		RDSKcpUdpSessionState reportedKcpState;
+		RDSTransportReadiness readiness;
+		std::wstring peerFingerprint;
 	};
 	struct RDSPendingSecureSession
 	{
@@ -117,7 +119,8 @@ private:
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
-		std::unique_ptr<RDSKcpUdpSession> kcpSession);
+		std::unique_ptr<RDSKcpUdpSession> kcpSession,
+		const RDSTransportReadiness &readiness);
 	HRESULT beginKeyExchange(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,

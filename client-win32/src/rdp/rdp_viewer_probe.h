@@ -11,9 +11,12 @@
 
 #include <windows.h>
 #include <rdpencomapi.h>
+#include <ocidl.h>
 #include <wrl/client.h>
 
 #include <string>
+
+#include "rdp/rdp_viewer_events.h"
 
 namespace remote
 {
@@ -34,12 +37,18 @@ public:
 	void resize(int width, int height);
 	void disconnect();
 	bool isConnected() const;
+	RDSViewerConnectionState connectionState() const;
+	HRESULT lastConnectionError() const;
 
 private:
 	RDSViewerProbe(const RDSViewerProbe &) = delete;
 	RDSViewerProbe &operator=(const RDSViewerProbe &) = delete;
+	HRESULT subscribeEvents();
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIViewer> m_viewer;
+	Microsoft::WRL::ComPtr<IConnectionPoint> m_connectionPoint;
+	Microsoft::WRL::ComPtr<RDSViewerEvents> m_events;
+	DWORD m_eventCookie;
 	HMODULE m_atlModule;
 	HWND m_hostWindow;
 	bool m_isConnected;

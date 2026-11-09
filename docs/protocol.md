@@ -68,6 +68,8 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 48 | HELLO | Endpoint → Relay | 严格 JSON；application version、build、role、capabilities、256-bit nonce、最大帧 |
 | 49 | HELLO_OK | Relay → Endpoint | 严格 JSON；协商版本、Relay build、能力交集、nonce 回显、协商最大帧 |
 | 50 | TRANSPORT_READY | Endpoint → Relay → Peer | 52 字节；KCP 激活后发送，request ID 固定为 2 |
+| 51 | VIEWER_READY | Client → Relay → Server | 52 字节；实际 RDP 认证事件后发送，magic=`RVR2` |
+| 52 | STREAMING | Server → Relay → Client | 52 字节；确认该 attendee 已获 VIEW，magic=`RSS2` |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
 
@@ -89,8 +91,9 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 5 | `MULTI_VIEWER` | 支持一个 Server 的多 session |
 | 6 | `TASK_CHANNELS` | 支持命令、文件、终端和诊断消息族 |
 | 7 | `TRANSPORT_READY` | 双方确认 KCP 就绪后才能启动 RDP；支持单 session 关闭 |
+| 8 | `STREAM_STARTUP` | Viewer 实际认证与 Server 观看权限确认屏障 |
 
-端点必须至少提供 bits 2、3、4、7，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
+端点必须至少提供 bits 2、3、4、7、8，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
 registry 的 kturn 配对要求双方提供 `KCP_DATA`。未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
 未知字段，新增字段必须提升 application version 或先定义兼容规则。
 
@@ -123,7 +126,9 @@ KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=
 发送方 role(1)、保留零(1)、key epoch(2)、保留零(2)、generation(8)、session(16)、route(16)。整数均为网络序。
 双方必须同时满足本地激活和对端上下文匹配，Server 才创建 invitation，Client 才调用 Viewer Connect。
 重复匹配消息不重置状态；错误角色、旧 generation/epoch、跨 session/route 或错误长度均拒绝。等待上限 15 秒，
-失败撤销对应 route 并关闭该 Viewer；独立的 `VIEWER_READY/STREAMING` 屏障尚未实现。
+失败撤销对应 route 并关闭该 Viewer。Viewer 通过连接点的实际认证事件发送 `VIEWER_READY`；Server 确认
+对应 attendee 已获得 VIEW 后返回 `STREAMING`。两者沿用 ready 上下文，request ID=2，等待上限 30 秒。
+TLS/TCP 使用 route=0、generation=1、epoch=0 的独立上下文。重复确认不重置期限，Streaming 前禁止控制和任务授权。
 
 ### KEY_REVEAL v2 与长期设备身份
 

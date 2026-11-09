@@ -49,6 +49,41 @@ bool TestBothOrdersAndDuplicates()
 		&& !server.init(sessionId, Offer(remote::RDSDataEndpointRole::ServerDataEndpointRole), 3);
 }
 
+bool TestViewerStartupBarrier()
+{
+	remote::RDSRelaySessionId sessionId = {};
+	sessionId.fill(0x17);
+	remote::RDSTransportReadiness server;
+	remote::RDSTransportReadiness client;
+	if (!server.initTls(sessionId, remote::RDSDataEndpointRole::ServerDataEndpointRole)
+		|| !client.initTls(sessionId, remote::RDSDataEndpointRole::ClientDataEndpointRole)
+		|| !server.beginViewerStartup() || !client.beginViewerStartup())
+	{
+		return false;
+	}
+	std::vector<std::uint8_t> viewerReady;
+	std::vector<std::uint8_t> streaming;
+	if (server.markViewerReady(&viewerReady) || client.markStreaming(&streaming)
+		|| server.markStreaming(&streaming) || client.beginViewerStartup()
+		|| !client.markViewerReady(&viewerReady) || client.isStreaming()
+		|| !server.hasExpired(std::chrono::steady_clock::now() + std::chrono::seconds(31)))
+	{
+		return false;
+	}
+	for (std::size_t index = 0; index < viewerReady.size(); ++index)
+	{
+		auto corrupted = viewerReady;
+		corrupted[index] ^= 0x80;
+		if (server.receiveViewerReady(corrupted))
+			return false;
+	}
+	return !server.receivePeerReady(viewerReady) && !client.receiveStreaming(viewerReady)
+		&& server.receiveViewerReady(viewerReady) && server.receiveViewerReady(viewerReady)
+		&& server.markStreaming(&streaming) && server.isStreaming()
+		&& client.receiveStreaming(streaming) && client.receiveStreaming(streaming) && client.isStreaming()
+		&& !server.hasExpired(std::chrono::steady_clock::now() + std::chrono::hours(1));
+}
+
 bool TestRejectsStaleAndMalformedContext()
 {
 	remote::RDSRelaySessionId sessionId = {};
@@ -98,7 +133,7 @@ bool TestRejectsStaleAndMalformedContext()
 
 int main()
 {
-	if (!TestBothOrdersAndDuplicates() || !TestRejectsStaleAndMalformedContext())
+	if (!TestBothOrdersAndDuplicates() || !TestRejectsStaleAndMalformedContext() || !TestViewerStartupBarrier())
 	{
 		std::cerr << "Transport readiness tests failed.\n";
 		return 1;

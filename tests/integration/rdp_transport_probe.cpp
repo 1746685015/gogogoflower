@@ -18,6 +18,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -55,7 +56,7 @@ public:
 		const remote::RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &payload) override;
 	bool getDataOffer(remote::RDSDataOffer *offer) const;
-	std::vector<std::uint8_t> peerReadyMessage() const;
+	std::vector<std::uint8_t> readyMessage(remote::RDSRelayMessageType type) const;
 	bool isPaired() const;
 	bool hasFailed() const;
 	bool hasInvitation() const;
@@ -70,7 +71,7 @@ private:
 	remote::RDSRelaySessionId m_sessionId;
 	remote::RDSDataOffer m_offer;
 	bool m_hasOffer;
-	std::vector<std::uint8_t> m_peerReadyMessage;
+	std::map<remote::RDSRelayMessageType, std::vector<std::uint8_t>> m_readyMessages;
 };
 
 RDSRdpRelayObserver::RDSRdpRelayObserver()
@@ -81,7 +82,7 @@ RDSRdpRelayObserver::RDSRdpRelayObserver()
 	, m_sessionId()
 	, m_offer()
 	, m_hasOffer(false)
-	, m_peerReadyMessage()
+	, m_readyMessages()
 {
 }
 
@@ -113,13 +114,15 @@ void RDSRdpRelayObserver::onRelayTaskMessage(
 	const std::vector<std::uint8_t> &payload)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	if (messageType != remote::RDSRelayMessageType::TransportReadyRelayMessageType
+	if ((messageType != remote::RDSRelayMessageType::TransportReadyRelayMessageType
+			&& messageType != remote::RDSRelayMessageType::ViewerReadyRelayMessageType
+			&& messageType != remote::RDSRelayMessageType::StreamingRelayMessageType)
 		|| requestId != remote::TRANSPORT_READY_REQUEST_ID || sessionId != m_sessionId)
 	{
 		m_failed.store(true);
 		return;
 	}
-	m_peerReadyMessage = payload;
+	m_readyMessages[messageType] = payload;
 }
 
 bool RDSRdpRelayObserver::getDataOffer(remote::RDSDataOffer *offer) const
@@ -131,10 +134,11 @@ bool RDSRdpRelayObserver::getDataOffer(remote::RDSDataOffer *offer) const
 	return true;
 }
 
-std::vector<std::uint8_t> RDSRdpRelayObserver::peerReadyMessage() const
+std::vector<std::uint8_t> RDSRdpRelayObserver::readyMessage(remote::RDSRelayMessageType type) const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
-	return m_peerReadyMessage;
+	const auto message = m_readyMessages.find(type);
+	return message == m_readyMessages.end() ? std::vector<std::uint8_t>() : message->second;
 }
 
 void RDSRdpRelayObserver::onRelayEvent(const remote::RDSRelayEvent &event)
@@ -298,6 +302,7 @@ bool StartTestKcpTransport(
 	RDSRdpRelayObserver *observer,
 	const remote::RDSDataOffer &offer,
 	bool withholdReady,
+	remote::RDSTransportReadiness *readiness,
 	remote::RDSKcpUdpSession *session)
 {
 	// Fixed fixture secrets are restricted to this probe; production uses authenticated ephemeral ECDH.
@@ -307,12 +312,11 @@ bool StartTestKcpTransport(
 	transcriptHash.fill(0xB2);
 	const auto sessionId = observer->sessionId();
 	remote::RDSAeadKeyMaterial keys;
-	remote::RDSTransportReadiness readiness;
 	if (remote::DeriveAeadKeyMaterial(
 		sharedSecret.data(), sharedSecret.size(), transcriptHash.data(), transcriptHash.size(),
 		sessionId, offer.routeId, offer.generation, offer.conversationId, offer.role, 1, &keys)
 			!= remote::RDSAeadResult::SuccessAeadResult
-		|| !readiness.init(sessionId, offer, keys.keyEpoch())
+		|| !readiness->init(sessionId, offer, keys.keyEpoch())
 		|| session->start(offer, std::move(keys)) != ERROR_SUCCESS)
 	{
 		return false;
@@ -329,16 +333,19 @@ bool StartTestKcpTransport(
 	{
 		return false;
 	}
-	if (!withholdReady && (!readiness.markLocalReady(&payload)
+	if (!withholdReady && (!readiness->markLocalReady(&payload)
 		|| connection->sendTaskMessage(remote::RDSRelayMessageType::TransportReadyRelayMessageType,
 			remote::TRANSPORT_READY_REQUEST_ID, sessionId, payload) != ERROR_SUCCESS))
 	{
 		return false;
 	}
 	return WaitWithMessages(
-		[observer, &readiness]() { return readiness.receivePeerReady(observer->peerReadyMessage()); },
+		[observer, readiness]() {
+			return readiness->receivePeerReady(observer->readyMessage(
+				remote::RDSRelayMessageType::TransportReadyRelayMessageType));
+		},
 		[observer]() { return observer->hasFailed(); },
-		std::chrono::seconds(remote::TRANSPORT_READY_TIMEOUT_SECONDS)) && readiness.isReady();
+		std::chrono::seconds(remote::TRANSPORT_READY_TIMEOUT_SECONDS)) && readiness->isReady();
 }
 }
 
@@ -350,7 +357,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 1;
 	}
 	const bool withholdReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-ready";
-	if (argumentCount == 6 && !withholdReady)
+	const bool withholdViewerReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-viewer-ready";
+	if (argumentCount == 6 && !withholdReady && !withholdViewerReady)
 		return 1;
 
 	remote::RDSRelayRole role;
@@ -394,10 +402,11 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	const remote::RDSRelaySessionId sessionId = observer.sessionId();
 	remote::RDSDataOffer offer;
 	remote::RDSKcpUdpSession kcpSession;
+	remote::RDSTransportReadiness readiness;
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
 	if (observer.getDataOffer(&offer))
 	{
-		if (!StartTestKcpTransport(&connection, &observer, offer, withholdReady, &kcpSession))
+		if (!StartTestKcpTransport(&connection, &observer, offer, withholdReady, &readiness, &kcpSession))
 		{
 			connection.closeSession(sessionId);
 			connection.stop();
@@ -409,6 +418,9 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 	else
 	{
+		readiness.initTls(sessionId, role == remote::RDSRelayRole::ServerRelayRole
+			? remote::RDSDataEndpointRole::ServerDataEndpointRole
+			: remote::RDSDataEndpointRole::ClientDataEndpointRole);
 		stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&connection, sessionId);
 	}
 	if (!stream)
@@ -464,6 +476,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 
 	std::wstring connectionString;
+	if (!readiness.beginViewerStartup())
+		return 14;
 	if (role == remote::RDSRelayRole::ServerRelayRole)
 	{
 		result = sharingProbe.createInvitation(&connectionString);
@@ -528,12 +542,42 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 	std::wcerr << L"RDP custom transport accepted.\n";
 
+	bool startupFailed = false;
 	const bool exchangedRdpBytes = WaitWithMessages(
-		[&stream]() {
-			return stream->bytesSent() > 0 && stream->bytesReceived() > 0;
+		[&]() {
+			std::vector<std::uint8_t> payload;
+			if (role == remote::RDSRelayRole::ClientRelayRole)
+			{
+				if (viewerProbe.connectionState() == remote::RDSViewerConnectionState::AuthenticatedViewerConnectionState
+					&& !readiness.isViewerReady() && !withholdViewerReady)
+				{
+					startupFailed = !readiness.markViewerReady(&payload)
+						|| connection.sendTaskMessage(remote::RDSRelayMessageType::ViewerReadyRelayMessageType,
+							remote::TRANSPORT_READY_REQUEST_ID, sessionId, payload) != ERROR_SUCCESS;
+				}
+				const auto streaming = observer.readyMessage(remote::RDSRelayMessageType::StreamingRelayMessageType);
+				if (!streaming.empty() && !readiness.isStreaming())
+					startupFailed = !readiness.receiveStreaming(streaming);
+			}
+			else
+			{
+				const auto viewerReady = observer.readyMessage(remote::RDSRelayMessageType::ViewerReadyRelayMessageType);
+				if (!viewerReady.empty() && !readiness.isViewerReady())
+					startupFailed = !readiness.receiveViewerReady(viewerReady);
+				int changedAttendees = 0;
+				if (readiness.isViewerReady() && !readiness.isStreaming()
+					&& SUCCEEDED(sharingProbe.setAttendeeControlLevel(L"RelayViewer", CTRL_LEVEL_VIEW, &changedAttendees)))
+				{
+					startupFailed = !readiness.markStreaming(&payload)
+						|| connection.sendTaskMessage(remote::RDSRelayMessageType::StreamingRelayMessageType,
+							remote::TRANSPORT_READY_REQUEST_ID, sessionId, payload) != ERROR_SUCCESS;
+				}
+			}
+			return !startupFailed && readiness.isStreaming() && stream->bytesSent() > 0 && stream->bytesReceived() > 0;
 		},
-		[&observer]() { return observer.hasFailed(); },
-		std::chrono::seconds(20));
+		[&]() { return startupFailed || observer.hasFailed() || readiness.hasExpired(std::chrono::steady_clock::now()); },
+		std::chrono::seconds(remote::VIEWER_READY_TIMEOUT_SECONDS));
+	std::wcerr << L"Viewer authentication/streaming barrier=" << readiness.isStreaming() << L".\n";
 	std::wcerr << L"RDP byte wait completed; sent=" << stream->bytesSent()
 		<< L", received=" << stream->bytesReceived() << L".\n";
 
@@ -552,9 +596,9 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	std::wcerr << L"Relay transport stopped.\n";
 	if (!exchangedRdpBytes)
 	{
-		std::wcerr << L"RDP stack did not exchange bidirectional transport bytes; sent="
+		std::wcerr << L"RDP stack did not reach authenticated Streaming with bidirectional bytes; sent="
 			<< stream->bytesSent() << L", received=" << stream->bytesReceived() << L".\n";
-		return 11;
+		return readiness.hasExpired(std::chrono::steady_clock::now()) ? 14 : 11;
 	}
 
 	std::wcout << L"RDP Relay transport probe passed; bytes sent="

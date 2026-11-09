@@ -1,4 +1,6 @@
 add_library(remote_rdp_viewer STATIC
+	src/rdp/rdp_viewer_events.cpp
+	src/rdp/rdp_viewer_events.h
 	src/rdp/rdp_viewer_probe.cpp
 	src/rdp/rdp_viewer_probe.h
 )

@@ -41,7 +41,7 @@ bool TestResponseAcceptsAnyFieldOrder()
 {
 	const std::string response =
 		" { \"Nonce\" : \"" + NONCE
-		+ "\", \"MaximumPayload\" : 32768, \"Capabilities\" : 255, "
+		+ "\", \"MaximumPayload\" : 32768, \"Capabilities\" : 511, "
 			"\"BuildVersion\" : \"relay-0.1.0\", \"ProtocolVersion\" : 2 } ";
 	std::uint32_t negotiatedMaximumPayload = 0;
 	return remote::ValidateHelloResponse(
@@ -62,7 +62,7 @@ bool TestResponseRejections()
 	};
 	const std::vector<TestCase> tests = {
 		{
-			"{\"ProtocolVersion\":1,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"{\"ProtocolVersion\":1,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536}",
 			remote::RDSHelloNegotiationResult::IncompatibleVersionHelloNegotiationResult
 		},
@@ -72,39 +72,44 @@ bool TestResponseRejections()
 			remote::RDSHelloNegotiationResult::MissingCapabilityHelloNegotiationResult
 		},
 		{
+			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536}",
+			remote::RDSHelloNegotiationResult::MissingCapabilityHelloNegotiationResult
+		},
+		{
 			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":127,"
 				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536}",
 			remote::RDSHelloNegotiationResult::MissingCapabilityHelloNegotiationResult
 		},
 		{
-			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + std::string(64U, 'b') + "\",\"MaximumPayload\":65536}",
 			remote::RDSHelloNegotiationResult::NonceMismatchHelloNegotiationResult
 		},
 		{
-			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65537}",
 			remote::RDSHelloNegotiationResult::PayloadLimitHelloNegotiationResult
 		},
 		{
-			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536,}",
 			remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult
 		},
 		{
-			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + NONCE
 				+ "\",\"MaximumPayload\":65536,\"Unknown\":1}",
 			remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult
 		},
 		{
 			"{\"ProtocolVersion\":2,\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\","
-				"\"Capabilities\":255,\"Nonce\":\"" + NONCE
+				"\"Capabilities\":511,\"Nonce\":\"" + NONCE
 				+ "\",\"MaximumPayload\":65536}",
 			remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult
 		},
 		{
-			"\v{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":255,"
+			"\v{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
 				"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536}",
 			remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult
 		}

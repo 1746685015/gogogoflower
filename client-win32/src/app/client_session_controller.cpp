@@ -201,6 +201,8 @@ HRESULT RDSClientSessionController::onPaired(
 		m_hasPendingDataOffer = true;
 		return beginKeyExchange(connection, sessionId);
 	}
+	if (!m_transportReadiness.initTls(sessionId, RDSDataEndpointRole::ClientDataEndpointRole))
+		return E_INVALIDARG;
 	m_stream = Microsoft::WRL::Make<RDSRdpTransportStream>(connection, sessionId);
 	return m_stream ? S_OK : E_OUTOFMEMORY;
 }
@@ -423,6 +425,8 @@ HRESULT RDSClientSessionController::onInvitation(
 	{
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 	}
+	if (!m_transportReadiness.beginViewerStartup())
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 
 	std::wstring connectionString;
 	if (!InvitationToWide(invitation, &connectionString))
@@ -437,12 +441,7 @@ HRESULT RDSClientSessionController::onInvitation(
 			ParticipantName(m_sessionId));
 	}
 	ClearSensitiveString(&connectionString);
-	if (SUCCEEDED(result) && !m_pendingPeerFingerprint.empty())
-	{
-		RememberTrustedDevice(false, m_pendingPeerFingerprint);
-		m_pendingPeerFingerprint.clear();
-	}
-	return result;
+	return SUCCEEDED(result) ? S_FALSE : result;
 }
 
 HRESULT RDSClientSessionController::onControlMessage(
@@ -510,6 +509,19 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		}
 		*status = L"Server KCP readiness validated; waiting for the RDP invitation.";
+		return S_OK;
+	}
+	if (messageType == RDSRelayMessageType::StreamingRelayMessageType)
+	{
+		if (requestId != TRANSPORT_READY_REQUEST_ID || !m_transportReadiness.receiveStreaming(payload))
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		*status = L"RDP Viewer connected; [Streaming] Server confirmed authenticated view-only access.";
+		if (!m_pendingPeerFingerprint.empty())
+		{
+			if (FAILED(RememberTrustedDevice(false, m_pendingPeerFingerprint)))
+				*status += L" Device trust record could not be saved.";
+			m_pendingPeerFingerprint.clear();
+		}
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::CommandAcceptRelayMessageType)
@@ -751,6 +763,8 @@ HRESULT RDSClientSessionController::toggleControl(
 		return E_POINTER;
 	if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+	if (!m_transportReadiness.isStreaming())
+		return E_PENDING;
 	if (m_controlPending)
 		return HRESULT_FROM_WIN32(ERROR_BUSY);
 
@@ -783,6 +797,38 @@ HRESULT RDSClientSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
+	const RDSViewerConnectionState viewerState = m_viewer.connectionState();
+	if (m_connection != nullptr && (m_transportReadiness.hasExpired(std::chrono::steady_clock::now())
+		|| viewerState == RDSViewerConnectionState::FailedViewerConnectionState
+		|| viewerState == RDSViewerConnectionState::ClosedViewerConnectionState))
+	{
+		m_connection->closeSession(m_sessionId);
+		stop();
+		*status = L"[Viewer Failed] RDP authentication failed, timed out, or disconnected; session closed.";
+		*nextButtonLabel = L"Request control";
+		return S_OK;
+	}
+	if (viewerState == RDSViewerConnectionState::AuthenticatedViewerConnectionState
+		&& !m_transportReadiness.isViewerReady())
+	{
+		std::vector<std::uint8_t> payload;
+		if (!m_transportReadiness.markViewerReady(&payload))
+			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		const int result = m_connection->sendTaskMessage(
+			RDSRelayMessageType::ViewerReadyRelayMessageType, TRANSPORT_READY_REQUEST_ID, m_sessionId, payload);
+		if (result != ERROR_SUCCESS)
+		{
+			m_connection->closeSession(m_sessionId);
+			stop();
+			*status = L"[Viewer Failed] Viewer-ready notification failed; session closed.";
+		}
+		else
+		{
+			*status = L"[Viewer Ready] RDP authenticated; waiting for the Server streaming acknowledgement.";
+		}
+		*nextButtonLabel = L"Request control";
+		return S_OK;
+	}
 	if (m_kcpSession)
 	{
 		const RDSKcpUdpSessionMetrics metrics = m_kcpSession->metrics();

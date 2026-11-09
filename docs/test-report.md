@@ -43,6 +43,7 @@
 | HELLO application v2 negotiation | PASS | 首帧/角色、版本、能力、nonce、request/session 关联、动态最大帧和严格 JSON 拒绝 |
 | Connection/KCP observability | PASS | 结构化阶段顺序、耗时/错误码、匿名 session 前缀及 UDP 包/字节/拒绝计数 |
 | KCP transport readiness | PASS | x64 Debug/x86 Release 真实 kturn + AEAD + RDP 探针；缺 ready 不启动 RDP；单会话关闭隔离 |
+| Viewer startup barrier | PASS (x64 Debug) | 实际 RDP 认证事件、VIEWER_READY/STREAMING、KCP/TLS 正向链路和缺 ready 的 30 秒超时 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |

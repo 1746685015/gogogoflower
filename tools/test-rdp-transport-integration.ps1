@@ -7,6 +7,7 @@ param(
 	[int]$Port = 39200,
 	[switch]$Kcp,
 	[switch]$WithholdClientReady,
+	[switch]$WithholdViewerReady,
 	[ValidateRange(1024, 65535)]
 	[int]$DataPort = 39201
 )
@@ -15,6 +16,10 @@ $ErrorActionPreference = "Stop"
 if ($WithholdClientReady -and -not $Kcp)
 {
 	throw "WithholdClientReady requires the KCP transport."
+}
+if ($WithholdClientReady -and $WithholdViewerReady)
+{
+	throw "Only one readiness fault can be injected per run."
 }
 . (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
@@ -109,6 +114,10 @@ try
 	{
 		$clientArguments += "--withhold-ready"
 	}
+	if ($WithholdViewerReady)
+	{
+		$clientArguments += "--withhold-viewer-ready"
+	}
 	$clientProcess = Start-Process `
 		-FilePath $probeExecutable `
 		-ArgumentList $clientArguments `
@@ -117,14 +126,14 @@ try
 		-RedirectStandardOutput $clientOutput `
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
-	if (-not $clientProcess.WaitForExit(30000))
+	if (-not $clientProcess.WaitForExit(45000))
 	{
-		throw "Client RDP transport probe did not exit within 30 seconds."
+		throw "Client RDP transport probe did not exit within 45 seconds."
 	}
 	$clientExitCode = $clientProcess.ExitCode
 	Get-Content -LiteralPath $clientOutput | Write-Host
 	Get-Content -LiteralPath $clientError | Write-Host
-	$expectedExitCode = if ($WithholdClientReady) { 13 } else { 0 }
+	$expectedExitCode = if ($WithholdClientReady) { 13 } elseif ($WithholdViewerReady) { 14 } else { 0 }
 	if ($clientExitCode -ne $expectedExitCode)
 	{
 		throw "Client RDP transport probe exit code was $clientExitCode; expected $expectedExitCode."
@@ -146,6 +155,18 @@ try
 			throw "RDP initialized before both endpoints confirmed transport readiness."
 		}
 		Write-Host "Missing Client ready was rejected before RDP startup for windows-$Architecture $Configuration."
+		return
+	}
+	if ($WithholdViewerReady)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			if (-not (Get-Content -LiteralPath $logPath -Raw).Contains("Viewer authentication/streaming barrier=0"))
+			{
+				throw "Missing Viewer ready did not leave both endpoints behind the streaming barrier."
+			}
+		}
+		Write-Host "Missing Viewer ready timed out without entering Streaming for windows-$Architecture $Configuration."
 		return
 	}
 

@@ -1092,8 +1092,8 @@ void RDSRelayAppWindow::handleInvitation(
 		setStatus(L"Remote desktop connection failed.");
 		return;
 	}
-	appendLog(L"RDP Viewer connected through the Relay transport.");
-	setStatus(L"Remote desktop connected (view-only by default).");
+	appendLog(L"RDP Viewer connection requested; waiting for authentication and streaming confirmation.");
+	setStatus(L"Remote desktop authentication in progress.");
 }
 
 void RDSRelayAppWindow::handleControlMessage(
