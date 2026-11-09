@@ -19,10 +19,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cwctype>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -195,6 +197,18 @@ void ClearSensitiveUtf8String(std::string *value)
 std::wstring OperationErrorMessage(const wchar_t *operation, int errorCode)
 {
 	return std::wstring(operation) + L" failed with error code " + std::to_wstring(errorCode) + L".";
+}
+
+std::wstring TlsConnectionMessage(const remote::RDSTlsConnectionInfo &connectionInfo)
+{
+	std::wostringstream message;
+	message << L"Authenticated " << connectionInfo.protocol
+		<< L" connection established; certificate_sha256="
+		<< std::hex << std::setfill(L'0');
+	for (std::size_t index = 0; index < 8U; ++index)
+		message << std::setw(2) << static_cast<unsigned int>(connectionInfo.certificateSha256[index]);
+	message << L"...";
+	return message.str();
 }
 
 int LoadTlsClientOptions(
@@ -710,16 +724,21 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 		result = m_tlsStream.start(socketValue(), m_tlsOptions);
 		if (result == ERROR_SUCCESS)
 		{
-			completeStage(
-				RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage,
-				RDSRelayEventType::ConnectedRelayEventType,
-				L"Authenticated TLS connection established.");
-			beginStage(
-				RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage,
-				RDSRelayEventType::StatusRelayEventType,
-				L"Negotiating Relay application protocol and capabilities...");
-			result = sendHandshake();
-			ClearSensitiveString(&m_token);
+			RDSTlsConnectionInfo connectionInfo;
+			result = m_tlsStream.getConnectionInfo(&connectionInfo);
+			if (result == ERROR_SUCCESS)
+			{
+				completeStage(
+					RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage,
+					RDSRelayEventType::ConnectedRelayEventType,
+					TlsConnectionMessage(connectionInfo));
+				beginStage(
+					RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage,
+					RDSRelayEventType::StatusRelayEventType,
+					L"Negotiating Relay application protocol and capabilities...");
+				result = sendHandshake();
+				ClearSensitiveString(&m_token);
+			}
 		}
 	}
 	if (result == ERROR_SUCCESS && !m_stopRequested.load())

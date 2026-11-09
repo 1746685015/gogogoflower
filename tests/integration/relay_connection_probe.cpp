@@ -47,6 +47,7 @@ private:
 	bool m_failed;
 	bool m_tcpCompleted;
 	bool m_tlsCompleted;
+	bool m_tlsTelemetry;
 	bool m_helloCompleted;
 	bool m_pairingStarted;
 	std::vector<std::uint8_t> m_data;
@@ -60,6 +61,7 @@ RDSRelayProbeObserver::RDSRelayProbeObserver()
 	, m_failed(false)
 	, m_tcpCompleted(false)
 	, m_tlsCompleted(false)
+	, m_tlsTelemetry(false)
 	, m_helloCompleted(false)
 	, m_pairingStarted(false)
 	, m_data()
@@ -92,6 +94,9 @@ void RDSRelayProbeObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 		&& event.errorCode == ERROR_SUCCESS)
 	{
 		m_tlsCompleted = true;
+		m_tlsTelemetry = event.message.find(L"Authenticated TLS 1.")
+			!= std::wstring::npos
+			&& event.message.find(L"certificate_sha256=") != std::wstring::npos;
 	}
 	else if (event.stageCompleted
 		&& event.stage
@@ -113,7 +118,8 @@ void RDSRelayProbeObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 		if (event.stageCompleted
 			&& event.stage == remote::RDSRelayConnectionStage::PairedRelayConnectionStage
 			&& event.errorCode == ERROR_SUCCESS
-			&& m_tcpCompleted && m_tlsCompleted && m_helloCompleted && m_pairingStarted)
+			&& m_tcpCompleted && m_tlsCompleted && m_tlsTelemetry
+			&& m_helloCompleted && m_pairingStarted)
 		{
 			m_paired = true;
 			m_sessionId = event.sessionId;

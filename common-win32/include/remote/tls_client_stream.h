@@ -35,6 +35,14 @@ struct RDSTlsClientOptions
 	RDSTlsCertificateSha256 pinnedCertificateSha256;
 };
 
+struct RDSTlsConnectionInfo
+{
+	RDSTlsConnectionInfo();
+
+	std::wstring protocol;
+	RDSTlsCertificateSha256 certificateSha256;
+};
+
 bool ParseTlsCertificateSha256(
 	const std::wstring &value,
 	RDSTlsCertificateSha256 *certificateSha256);
@@ -49,6 +57,7 @@ public:
 	void reset();
 	bool isInitialized() const;
 	bool hasBufferedData() const;
+	int getConnectionInfo(RDSTlsConnectionInfo *connectionInfo) const;
 	int sendAll(const std::uint8_t *data, std::size_t size);
 	int receiveAll(std::uint8_t *data, std::size_t size);
 

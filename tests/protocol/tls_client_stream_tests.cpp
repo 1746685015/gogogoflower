@@ -23,6 +23,13 @@ int Fail(const std::string &message)
 
 int wmain()
 {
+	remote::RDSTlsClientStream stream;
+	remote::RDSTlsConnectionInfo connectionInfo;
+	if (stream.getConnectionInfo(nullptr) != ERROR_INVALID_PARAMETER)
+		return Fail("a null TLS connection-info output was accepted");
+	if (stream.getConnectionInfo(&connectionInfo) != ERROR_INVALID_STATE)
+		return Fail("TLS connection info was available before a handshake");
+
 	remote::RDSTlsCertificateSha256 fingerprint = {};
 	const std::wstring compact =
 		L"000102030405060708090A0B0C0D0E0F"

@@ -59,6 +59,39 @@ bool ConstantTimeEqual(
 	return difference == 0;
 }
 
+std::wstring TlsProtocolName(DWORD protocol)
+{
+#ifdef SP_PROT_TLS1_3_CLIENT
+	if ((protocol & SP_PROT_TLS1_3_CLIENT) != 0)
+		return L"TLS 1.3";
+#endif
+	if ((protocol & SP_PROT_TLS1_2_CLIENT) != 0)
+		return L"TLS 1.2";
+	return L"TLS (unknown version)";
+}
+
+int HashCertificate(
+	const CERT_CONTEXT *certificateContext,
+	remote::RDSTlsCertificateSha256 *certificateSha256)
+{
+	if (certificateContext == nullptr || certificateSha256 == nullptr)
+		return ERROR_INVALID_PARAMETER;
+	DWORD hashSize = static_cast<DWORD>(certificateSha256->size());
+	if (!CryptHashCertificate2(
+		BCRYPT_SHA256_ALGORITHM,
+		0,
+		nullptr,
+		certificateContext->pbCertEncoded,
+		certificateContext->cbCertEncoded,
+		certificateSha256->data(),
+		&hashSize)
+		|| hashSize != certificateSha256->size())
+	{
+		return ERROR_INVALID_DATA;
+	}
+	return ERROR_SUCCESS;
+}
+
 bool SupportsServerAuthentication(const CERT_CONTEXT *certificateContext)
 {
 	DWORD usageSize = 0;
@@ -120,6 +153,12 @@ RDSTlsClientOptions::RDSTlsClientOptions()
 {
 }
 
+RDSTlsConnectionInfo::RDSTlsConnectionInfo()
+	: protocol()
+	, certificateSha256()
+{
+}
+
 bool ParseTlsCertificateSha256(
 	const std::wstring &value,
 	RDSTlsCertificateSha256 *certificateSha256)
@@ -161,6 +200,7 @@ public:
 	void reset();
 	bool isInitialized() const;
 	bool hasBufferedData() const;
+	int getConnectionInfo(RDSTlsConnectionInfo *connectionInfo) const;
 	int sendAll(const std::uint8_t *data, std::size_t size);
 	int receiveAll(std::uint8_t *data, std::size_t size);
 
@@ -171,6 +211,7 @@ private:
 	int acquireCredentials(const RDSTlsClientOptions &options);
 	int performHandshake(const RDSTlsClientOptions &options);
 	int validatePinnedCertificate(const RDSTlsClientOptions &options);
+	int queryConnectionInfo();
 	int sendHandshakeToken(const SecBuffer &outputBuffer);
 	int receiveCiphertext();
 	int decryptNextRecord();
@@ -181,6 +222,7 @@ private:
 	bool m_credentialsInitialized;
 	bool m_contextInitialized;
 	SecPkgContext_StreamSizes m_streamSizes;
+	RDSTlsConnectionInfo m_connectionInfo;
 	std::vector<std::uint8_t> m_ciphertext;
 	std::vector<std::uint8_t> m_plaintext;
 	std::size_t m_plaintextOffset;
@@ -193,6 +235,7 @@ RDSTlsClientStream::RDSTlsClientStreamData::RDSTlsClientStreamData()
 	, m_credentialsInitialized(false)
 	, m_contextInitialized(false)
 	, m_streamSizes()
+	, m_connectionInfo()
 	, m_ciphertext()
 	, m_plaintext()
 	, m_plaintextOffset(0)
@@ -227,6 +270,8 @@ int RDSTlsClientStream::RDSTlsClientStreamData::start(
 		if (status != SEC_E_OK || m_streamSizes.cbMaximumMessage == 0)
 			result = WSAECONNABORTED;
 	}
+	if (result == ERROR_SUCCESS)
+		result = queryConnectionInfo();
 	if (result != ERROR_SUCCESS)
 		reset();
 	return result;
@@ -245,6 +290,7 @@ void RDSTlsClientStream::RDSTlsClientStreamData::reset()
 	m_credentialsInitialized = false;
 	m_contextInitialized = false;
 	m_streamSizes = {};
+	m_connectionInfo = RDSTlsConnectionInfo();
 	m_ciphertext.clear();
 	m_plaintext.clear();
 	m_plaintextOffset = 0;
@@ -258,6 +304,17 @@ bool RDSTlsClientStream::RDSTlsClientStreamData::isInitialized() const
 bool RDSTlsClientStream::RDSTlsClientStreamData::hasBufferedData() const
 {
 	return m_plaintextOffset < m_plaintext.size() || !m_ciphertext.empty();
+}
+
+int RDSTlsClientStream::RDSTlsClientStreamData::getConnectionInfo(
+	RDSTlsConnectionInfo *connectionInfo) const
+{
+	if (connectionInfo == nullptr)
+		return ERROR_INVALID_PARAMETER;
+	if (!m_contextInitialized || m_connectionInfo.protocol.empty())
+		return ERROR_INVALID_STATE;
+	*connectionInfo = m_connectionInfo;
+	return ERROR_SUCCESS;
 }
 
 int RDSTlsClientStream::RDSTlsClientStreamData::acquireCredentials(
@@ -422,20 +479,42 @@ int RDSTlsClientStream::RDSTlsClientStreamData::validatePinnedCertificate(
 	}
 
 	RDSTlsCertificateSha256 actualSha256 = {};
-	DWORD hashSize = static_cast<DWORD>(actualSha256.size());
-	if (!CryptHashCertificate2(
-		BCRYPT_SHA256_ALGORITHM,
-		0,
-		nullptr,
-		certificateContext->pbCertEncoded,
-		certificateContext->cbCertEncoded,
-		actualSha256.data(),
-		&hashSize)
-		|| hashSize != actualSha256.size()
+	if (HashCertificate(certificateContext.get(), &actualSha256) != ERROR_SUCCESS
 		|| !ConstantTimeEqual(actualSha256, options.pinnedCertificateSha256))
 	{
 		return ERROR_ACCESS_DENIED;
 	}
+	return ERROR_SUCCESS;
+}
+
+int RDSTlsClientStream::RDSTlsClientStreamData::queryConnectionInfo()
+{
+	SecPkgContext_ConnectionInfo connectionInfo = {};
+	SECURITY_STATUS status = QueryContextAttributesW(
+		&m_context,
+		SECPKG_ATTR_CONNECTION_INFO,
+		&connectionInfo);
+	if (status != SEC_E_OK)
+		return WSAECONNABORTED;
+
+	CERT_CONTEXT *rawCertificateContext = nullptr;
+	status = QueryContextAttributesW(
+		&m_context,
+		SECPKG_ATTR_REMOTE_CERT_CONTEXT,
+		&rawCertificateContext);
+	if (status != SEC_E_OK || rawCertificateContext == nullptr)
+		return WSAECONNABORTED;
+	std::unique_ptr<CERT_CONTEXT, RDSCertificateContextDeleter> certificateContext(
+		rawCertificateContext);
+
+	RDSTlsConnectionInfo result;
+	result.protocol = TlsProtocolName(connectionInfo.dwProtocol);
+	const int hashResult = HashCertificate(
+		certificateContext.get(),
+		&result.certificateSha256);
+	if (hashResult != ERROR_SUCCESS)
+		return hashResult;
+	m_connectionInfo = result;
 	return ERROR_SUCCESS;
 }
 
@@ -637,6 +716,12 @@ bool RDSTlsClientStream::isInitialized() const
 bool RDSTlsClientStream::hasBufferedData() const
 {
 	return m_data->hasBufferedData();
+}
+
+int RDSTlsClientStream::getConnectionInfo(
+	RDSTlsConnectionInfo *connectionInfo) const
+{
+	return m_data->getConnectionInfo(connectionInfo);
 }
 
 int RDSTlsClientStream::sendAll(const std::uint8_t *data, std::size_t size)
