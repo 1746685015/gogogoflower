@@ -36,6 +36,7 @@ add_library(remote_relay STATIC
 	src/task_protocol.cpp
 	src/tls_client_stream.cpp
 	src/transport_readiness.cpp
+	src/transport_policy.cpp
 	src/udp_envelope.cpp
 )
 

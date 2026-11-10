@@ -16,6 +16,7 @@
 
 #include "remote/data_offer.h"
 #include "remote/relay_protocol.h"
+#include "remote/transport_policy.h"
 
 namespace remote
 {
@@ -34,6 +35,7 @@ enum class RDSRelayEventType
 	StatusRelayEventType,
 	ErrorRelayEventType,
 	ParticipantDisconnectedRelayEventType,
+	SessionResetRelayEventType,
 	DisconnectedRelayEventType
 };
 
@@ -145,6 +147,7 @@ public:
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int rotatePairingToken(const std::wstring &token);
 	int closeSession(const RDSRelaySessionId &sessionId);
+	int requestTlsFallback(const RDSRelaySessionId &sessionId, RDSTransportFailureReason reason);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);

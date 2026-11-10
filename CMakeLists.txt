@@ -89,6 +89,12 @@ target_compile_options(transport_readiness_tests PRIVATE /W4 /permissive- /utf-8
 target_link_libraries(transport_readiness_tests PRIVATE remote_relay)
 add_test(NAME transport_readiness_tests COMMAND transport_readiness_tests)
 
+add_executable(transport_policy_tests tests/protocol/transport_policy_tests.cpp)
+target_compile_definitions(transport_policy_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(transport_policy_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(transport_policy_tests PRIVATE remote_relay)
+add_test(NAME transport_policy_tests COMMAND transport_policy_tests)
+
 add_executable(rdp_viewer_events_tests tests/protocol/rdp_viewer_events_tests.cpp)
 target_compile_definitions(rdp_viewer_events_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(rdp_viewer_events_tests PRIVATE /W4 /permissive- /utf-8)

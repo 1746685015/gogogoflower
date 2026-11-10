@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -94,6 +95,7 @@ private:
 		const std::vector<std::uint8_t> &payload,
 		std::wstring *status);
 	HRESULT completeKeyExchange(std::wstring *status);
+	HRESULT recoverTransport(RDSTransportFailureReason reason, std::wstring *status);
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
@@ -110,6 +112,8 @@ private:
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
 	bool m_controlPending;
+	bool m_recovering;
+	std::chrono::steady_clock::time_point m_recoveryDeadline;
 	std::uint64_t m_nextTaskId;
 	std::uint64_t m_activeCommandTaskId;
 	std::uint64_t m_activeDiagnosticTaskId;

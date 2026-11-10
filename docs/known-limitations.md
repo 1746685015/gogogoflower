@@ -4,7 +4,8 @@
 - Windows 已有原生图形窗口、Viewer ActiveX、invitation 控制帧和 Relay RDP transport；当前端到端证据只来自同机独立进程。
 - 当前 transport 依赖 Windows 10+ 的 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`；Windows 7 兼容路径尚未实现。
 - Relay 已支持一个 Server 多 Client；当前自动验收上限为两个 Viewer，尚未执行更大规模压力测试。
-- Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；自动重连尚未实现。
+- Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；KCP 建立失败或 worker 错误可受控重建
+  TLS/TCP 会话，控制连接自身的自动重连尚未实现；持续无 ACK 检测和 NAT 恢复仍待补齐。
 - Relay/kturn 已有单进程全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证失败和单 UDP Route
   令牌桶限制；同一 NAT 用户会共享 IP 配额，且尚无跨实例共享配额、可信代理来源传递、设备维度限速和
   真实公网容量曲线。

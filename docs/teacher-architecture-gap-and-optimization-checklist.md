@@ -163,15 +163,15 @@ session。
 
 #### 4.4 安全降级与功能开关
 
-当前缺口：没有 Data Offer 时可以使用 TCP，但 KCP 已开始后失败的自动恢复/降级状态仍不完整。
+已完成就绪失败/worker 错误后的受控 TLS/TCP 重建；持续无 ACK 和网络切换恢复仍待补齐。
 
-- [ ] 建立 `KcpConnecting -> KcpActive -> Recovering -> TlsTcpFallback` 状态机。
+- [x] 建立 `KcpConnecting -> KcpActive -> Recovering -> TlsTcpFallback` 状态机。
 - [ ] 明确绑定失败、ready 超时、连续无 ACK、socket 错误和 route 撤销的降级条件。
-- [ ] 降级前停止 KCP 输出并关闭旧 stream，禁止 KCP/TCP 同时写同一 RDP session。
-- [ ] 降级通过控制消息协商，双方确认同一 generation 后再切换。
-- [ ] UI 明确显示当前使用 KCP 还是 TLS/TCP，不允许“已连接”掩盖降级。
-- [ ] 生产模式禁止回退到未认证 UDP 或明文 TCP。
-- [ ] 提供禁用 KCP、强制 KCP 和自动选择三种可审计配置。
+- [x] 降级前停止 KCP 输出并关闭旧 stream，禁止 KCP/TCP 同时写同一 RDP session。
+- [x] 降级通过控制消息协商，双方接收同一新 session 上下文后重建，旧 route 撤销。
+- [x] UI 明确显示当前使用 KCP 还是 TLS/TCP，不允许“已连接”掩盖降级。
+- [x] 生产模式禁止回退到未认证 UDP 或明文 TCP。
+- [x] 提供禁用 KCP、强制 KCP 和自动选择三种可审计配置。
 
 验收门禁：UDP 被防火墙完全阻断时仍可通过 TLS/TCP 建立 RDP；切换过程无重复、串流和权限继承。
 

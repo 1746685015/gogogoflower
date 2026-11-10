@@ -1076,6 +1076,11 @@ func sendTokenMessage(
 
 func sendTestHello(t *testing.T, connection net.Conn, role string) {
 	t.Helper()
+	sendTestHelloWithCapabilities(t, connection, role, relayCapabilities)
+}
+
+func sendTestHelloWithCapabilities(t *testing.T, connection net.Conn, role string, capabilities uint64) {
+	t.Helper()
 	if _, loaded := testHelloConnections.LoadOrStore(connection, struct{}{}); loaded {
 		return
 	}
@@ -1083,7 +1088,7 @@ func sendTestHello(t *testing.T, connection net.Conn, role string) {
 		ProtocolVersion: applicationProtocolVersion,
 		BuildVersion:    "test-0.1.0",
 		Role:            role,
-		Capabilities:    relayCapabilities,
+		Capabilities:    capabilities,
 		Nonce:           strings.Repeat("01", 32),
 		MaximumPayload:  testMaximumPayload,
 	})

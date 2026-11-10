@@ -23,6 +23,7 @@
 | 长期设备身份与撤销 | Verified core | CNG 持久化 ECDSA P-256、临时 ECDH 签名、首次 SAS 固定指纹、已知设备提示、信任列表/撤销 |
 | Relay/kturn 资源治理 | Verified core | 全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证退避、单 Route UDP 包/字节令牌桶 |
 | kturn UDP/KCP 数据面 | Verified core | 认证 Route、官方 KCP、AES-256-GCM、重放窗口、丢包下 128 KiB 双向流 |
+| 受控 TLS/TCP 降级 | Verified core | KCP 就绪失败后撤销旧 route、替换 session、重新认证 Viewer；不继承控制权 |
 | E2E 临时密钥认证 | Verified core / UI acceptance pending | P-256 commit/reveal、人工六位码、HKDF 方向密钥、确认 MAC；独立安全评审待完成 |
 | Relay 承载真实 RDP 字节流 | Verified on this machine | 自定义 transport 单元测试、双进程探针、三轮 UI 闭环 |
 | invitation 安全转发 | Verified on this machine | Server-only `INVITATION` 控制帧与权限测试 |
@@ -76,6 +77,9 @@ Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝�
 设备密钥签名。跨实例限速/配额、独立密码协议审计、生产证书运维和公网双机验收未完成前，仍不能直接把
 当前版本作为公网产品部署。当前版本已有单进程连接、会话与 UDP Route 配额，但还没有跨实例共享限流、
 设备维度限流和生产容量数据。
+
+Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 KCP 时不允许 TCP 降级。
+降级会重建 RDP 会话，并重新申请控制授权。持续无 ACK 和网络切换恢复尚待完成。
 
 ## 构建 Windows 原型
 

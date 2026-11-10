@@ -70,6 +70,8 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 50 | TRANSPORT_READY | Endpoint → Relay → Peer | 52 字节；KCP 激活后发送，request ID 固定为 2 |
 | 51 | VIEWER_READY | Client → Relay → Server | 52 字节；实际 RDP 认证事件后发送，magic=`RVR2` |
 | 52 | STREAMING | Server → Relay → Client | 52 字节；确认该 attendee 已获 VIEW，magic=`RSS2` |
+| 53 | TRANSPORT_RESTART | Endpoint → Relay | 4 字节：version=1、TLS/TCP=1、reason=1..4、reserved=0；头部为旧 session |
+| 54 | SESSION_RESET | Relay → 两端 | restart 的 4 字节 + 新 session ID 16 字节；随后发送新 `PAIR_OK` |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
 
@@ -92,10 +94,21 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 6 | `TASK_CHANNELS` | 支持命令、文件、终端和诊断消息族 |
 | 7 | `TRANSPORT_READY` | 双方确认 KCP 就绪后才能启动 RDP；支持单 session 关闭 |
 | 8 | `STREAM_STARTUP` | Viewer 实际认证与 Server 观看权限确认屏障 |
+| 9 | `TRANSPORT_RESTART` | 撤销旧 KCP route，以新 session 重建 TLS/TCP RDP |
 
 端点必须至少提供 bits 2、3、4、7、8，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
-registry 的 kturn 配对要求双方提供 `KCP_DATA`。未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
+registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有的 `TLS_TCP_FALLBACK`；无共同 transport
+时不消费一次性 token。`RDS_TRANSPORT_MODE=auto|kcp|tcp` 决定 Win32 端实际报价，默认 `auto`。
+未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
 未知字段，新增字段必须提升 application version 或先定义兼容规则。
+
+### 受控 TLS/TCP 降级
+
+仅已有 KCP route 且双方均允许 TLS/TCP 与 restart 时接受 `TRANSPORT_RESTART`，每个会话链只允许一次。
+端点先停止旧 KCP/COM stream；Relay 原子替换 session ID、撤销旧 UDP route，并在双方新 `PAIR_OK`
+之前发送 `SESSION_RESET`。同一 Viewer 的转发与重建串行，其他 Viewer 独立。旧 session 消息全部拒绝。
+两端清理旧权限/任务，新 Viewer 重新经过认证和 `VIEWER_READY/STREAMING`，控制权必须重新批准。
+恢复等待有 15 秒上限；强制 KCP 或协商拒绝则关闭该 Viewer。此过程会重建桌面会话，不保证无感迁移。
 
 ### DATA_OFFER v1 payload
 

@@ -225,17 +225,29 @@ RDSHelloNegotiationResult EncodeHelloRequest(
 	std::uint32_t maximumPayload,
 	std::vector<std::uint8_t> *payload)
 {
+	return EncodeHelloRequest(serverRole, nonce, maximumPayload, HELLO_ENDPOINT_CAPABILITIES, payload);
+}
+
+RDSHelloNegotiationResult EncodeHelloRequest(
+	bool serverRole,
+	const std::string &nonce,
+	std::uint32_t maximumPayload,
+	std::uint64_t capabilities,
+	std::vector<std::uint8_t> *payload)
+{
 	if (payload == nullptr)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	payload->clear();
-	if (!IsValidNonce(nonce) || maximumPayload == 0)
+	if (!IsValidNonce(nonce) || maximumPayload == 0
+		|| (capabilities & HELLO_REQUIRED_CAPABILITIES) != HELLO_REQUIRED_CAPABILITIES
+		|| (capabilities & (HELLO_CAPABILITY_KCP_DATA | HELLO_CAPABILITY_TLS_TCP_FALLBACK)) == 0)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	const std::string role = serverRole ? "server" : "client";
 	const std::string text = std::string("{\"ProtocolVersion\":")
 		+ std::to_string(HELLO_APPLICATION_PROTOCOL_VERSION)
 		+ ",\"BuildVersion\":\"" + BUILD_VERSION
 		+ "\",\"Role\":\"" + role
-		+ "\",\"Capabilities\":" + std::to_string(HELLO_ENDPOINT_CAPABILITIES)
+		+ "\",\"Capabilities\":" + std::to_string(capabilities)
 		+ ",\"Nonce\":\"" + nonce
 		+ "\",\"MaximumPayload\":" + std::to_string(maximumPayload) + "}";
 	if (text.size() > MAXIMUM_HELLO_PAYLOAD_SIZE)

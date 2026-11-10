@@ -86,6 +86,7 @@ type endpoint struct {
 	id              uint64
 	connection      net.Conn
 	writerMutex     sync.Mutex
+	routeMutex      sync.Mutex
 	closeOnce       sync.Once
 	paired          atomic.Bool
 	registeredAt    time.Time
@@ -340,6 +341,8 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 		})
 	case protocol.TypeTunnelData:
 		return server.handleTunnelData(currentEndpoint, message)
+	case protocol.TypeTransportRestart:
+		return server.handleTransportRestart(currentEndpoint, message)
 	case protocol.TypeInvitation:
 		if !currentEndpoint.serverRole {
 			server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "only the server endpoint can send an invitation")
@@ -384,6 +387,12 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 	case protocol.TypeClose:
 		if currentEndpoint.serverRole && message.SessionID != [16]byte{} {
 			return server.closeParticipant(currentEndpoint, message)
+		}
+		if !currentEndpoint.serverRole && message.SessionID != [16]byte{} {
+			if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
+				server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "close session is no longer active")
+				return nil
+			}
 		}
 		return errCloseRequested
 	default:
@@ -495,6 +504,8 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 }
 
 func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.Message) error {
+	currentEndpoint.routeMutex.Lock()
+	defer currentEndpoint.routeMutex.Unlock()
 	if currentEndpoint.helloRole != "client" {
 		server.sendPairFailed(currentEndpoint, message.RequestID, "ROLE_MISMATCH", "only a client HELLO role can connect")
 		return errCloseRequested
@@ -525,8 +536,37 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		return nil
 	}
 
-	sessionID, serverID, err := server.sessions.Pair(credential.value, currentEndpoint.id)
+	if !server.admission.acquireSession(currentEndpoint.addressKey) {
+		server.sendPairFailed(currentEndpoint, message.RequestID, "CAPACITY_LIMIT", "source IP session capacity is currently full")
+		return nil
+	}
+	admitted := false
+	defer func() {
+		if !admitted {
+			server.admission.releaseSession(currentEndpoint.addressKey)
+		}
+	}()
+	var serverEndpoint *endpoint
+	var useKCP bool
+	errIncompatible := errors.New("paired endpoints do not share a data transport")
+	sessionID, _, err := server.sessions.PairWithValidator(credential.value, currentEndpoint.id, func(serverID uint64) error {
+		serverValue, exists := server.endpoints.Load(serverID)
+		if !exists {
+			return session.ErrNotFound
+		}
+		serverEndpoint = serverValue.(*endpoint)
+		common := currentEndpoint.capabilities & serverEndpoint.capabilities & server.requiredTransportCapability()
+		if common == 0 {
+			return errIncompatible
+		}
+		useKCP = common&capabilityKCPData != 0
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, errIncompatible) {
+			server.sendPairFailed(currentEndpoint, message.RequestID, "INCOMPATIBLE_CAPABILITY", err.Error())
+			return nil
+		}
 		if errors.Is(err, session.ErrNotFound) {
 			server.admission.recordAuthenticationFailure(authenticationKey)
 			server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server is not available")
@@ -538,30 +578,7 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		}
 		return fmt.Errorf("pair endpoint: %w", err)
 	}
-	serverValue, exists := server.endpoints.Load(serverID)
-	if !exists {
-		server.sessions.Remove(currentEndpoint.id)
-		server.sendPairFailed(currentEndpoint, message.RequestID, "SERVER_UNAVAILABLE", "requested server disconnected")
-		return nil
-	}
-	serverEndpoint := serverValue.(*endpoint)
-	requiredTransportCapability := server.requiredTransportCapability()
-	if currentEndpoint.capabilities&requiredTransportCapability == 0 ||
-		serverEndpoint.capabilities&requiredTransportCapability == 0 {
-		server.sessions.Remove(currentEndpoint.id)
-		server.sendPairFailed(
-			currentEndpoint,
-			message.RequestID,
-			"INCOMPATIBLE_CAPABILITY",
-			"paired endpoints do not share the required transport capability",
-		)
-		return nil
-	}
-	if !server.admission.acquireSession(currentEndpoint.addressKey) {
-		server.sessions.Remove(currentEndpoint.id)
-		server.sendPairFailed(currentEndpoint, message.RequestID, "CAPACITY_LIMIT", "source IP session capacity is currently full")
-		return nil
-	}
+	admitted = true
 	server.admission.recordAuthenticationSuccess(authenticationKey)
 
 	currentEndpoint.known = true
@@ -577,7 +594,7 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		RequestID: message.RequestID,
 		SessionID: sessionID,
 	}
-	if server.config.DataRegistry != nil {
+	if useKCP {
 		if err := server.offerDataRoute(serverEndpoint, currentEndpoint, sessionID); err != nil {
 			return fmt.Errorf("offer data route: %w", err)
 		}
@@ -594,7 +611,7 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 
 func (server *Server) requiredTransportCapability() uint64 {
 	if server.config.DataRegistry != nil {
-		return capabilityKCPData
+		return capabilityKCPData | capabilityTLSTCPFallback
 	}
 	return capabilityTLSTCPFallback
 }
@@ -615,9 +632,97 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 		return errors.New("paired endpoint is unavailable")
 	}
 	peerEndpoint := peerValue.(*endpoint)
+	clientEndpoint := currentEndpoint
+	if currentEndpoint.serverRole {
+		clientEndpoint = peerEndpoint
+	}
+	clientEndpoint.routeMutex.Lock()
+	defer clientEndpoint.routeMutex.Unlock()
+	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session was replaced or closed")
+		return nil
+	}
 	if err := peerEndpoint.send(server.config, message); err != nil {
+		if currentEndpoint.serverRole {
+			peerEndpoint.close()
+			return nil
+		}
 		return fmt.Errorf("forward tunnel data: %w", err)
 	}
+	return nil
+}
+
+func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message protocol.Message) error {
+	// v1, TLS/TCP, bounded reason (binding/timeout/socket/stalled), reserved.
+	if message.RequestID == 0 || len(message.Payload) != 4 || message.Payload[0] != 1 ||
+		message.Payload[1] != 1 || message.Payload[2] < 1 || message.Payload[2] > 4 || message.Payload[3] != 0 {
+		server.sendError(currentEndpoint, message.RequestID, "INVALID_RESTART", "invalid transport restart request")
+		return nil
+	}
+	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
+	if !exists {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "restart session is not active")
+		return nil
+	}
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return errors.New("restart peer is unavailable")
+	}
+	peerEndpoint := peerValue.(*endpoint)
+	clientEndpoint := currentEndpoint
+	if currentEndpoint.serverRole {
+		clientEndpoint = peerEndpoint
+	}
+	clientEndpoint.routeMutex.Lock()
+	defer clientEndpoint.routeMutex.Unlock()
+	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "restart session was already replaced")
+		return nil
+	}
+	needed := capabilityTLSTCPFallback | capabilityTransportRestart
+	if currentEndpoint.capabilities&peerEndpoint.capabilities&needed != needed {
+		server.sendError(currentEndpoint, message.RequestID, "INCOMPATIBLE_CAPABILITY", "both endpoints must permit TLS restart")
+		return nil
+	}
+	server.dataMutex.Lock()
+	_, hasKCPRoute := server.dataRoutes[message.SessionID]
+	server.dataMutex.Unlock()
+	if !hasKCPRoute {
+		server.sendError(currentEndpoint, message.RequestID, "RESTART_LIMIT", "only an existing KCP session can fall back once")
+		return nil
+	}
+	newSessionID, err := server.sessions.ReplaceSession(currentEndpoint.id, message.SessionID)
+	if err != nil {
+		return fmt.Errorf("replace transport session: %w", err)
+	}
+	server.revokeDataRoute(message.SessionID)
+	resetPayload := append(append([]byte{}, message.Payload...), newSessionID[:]...)
+	reset := protocol.Message{
+		Type: protocol.TypeSessionReset, RequestID: message.RequestID,
+		SessionID: message.SessionID, Payload: resetPayload,
+	}
+	// Serialize against all data for this Viewer. Neither peer may receive new
+	// session data until both reset notices have preceded the new PAIR_OK.
+	for _, receiver := range []*endpoint{currentEndpoint, peerEndpoint} {
+		if err := receiver.send(server.config, reset); err != nil {
+			clientEndpoint.close()
+			if currentEndpoint.serverRole {
+				return nil
+			}
+			return err
+		}
+	}
+	pair := protocol.Message{Type: protocol.TypePairOK, RequestID: message.RequestID, SessionID: newSessionID}
+	for _, receiver := range []*endpoint{currentEndpoint, peerEndpoint} {
+		if err := receiver.send(server.config, pair); err != nil {
+			clientEndpoint.close()
+			if currentEndpoint.serverRole {
+				return nil
+			}
+			return err
+		}
+	}
+	server.logger.Printf("restarted data transport for endpoint %d", clientEndpoint.id)
 	return nil
 }
 
@@ -625,6 +730,17 @@ func (server *Server) closeParticipant(currentEndpoint *endpoint, message protoc
 	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
 	if !exists {
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session is not active")
+		return nil
+	}
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return nil
+	}
+	peerEndpoint := peerValue.(*endpoint)
+	peerEndpoint.routeMutex.Lock()
+	defer peerEndpoint.routeMutex.Unlock()
+	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
+		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session was already replaced")
 		return nil
 	}
 	// Revoke routing before acknowledging the close; the Server's other sessions remain registered.
@@ -663,6 +779,10 @@ func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64
 }
 
 func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
+	if !currentEndpoint.serverRole {
+		currentEndpoint.routeMutex.Lock()
+		defer currentEndpoint.routeMutex.Unlock()
+	}
 	if currentEndpoint.sessionAdmitted {
 		server.admission.releaseSession(currentEndpoint.addressKey)
 		currentEndpoint.sessionAdmitted = false

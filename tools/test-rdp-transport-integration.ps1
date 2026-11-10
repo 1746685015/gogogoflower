@@ -8,6 +8,9 @@ param(
 	[switch]$Kcp,
 	[switch]$WithholdClientReady,
 	[switch]$WithholdViewerReady,
+	[switch]$FallbackAfterKcpFailure,
+	[ValidateSet("auto", "kcp", "tcp")]
+	[string]$TransportMode = "auto",
 	[ValidateRange(1024, 65535)]
 	[int]$DataPort = 39201
 )
@@ -20,6 +23,10 @@ if ($WithholdClientReady -and -not $Kcp)
 if ($WithholdClientReady -and $WithholdViewerReady)
 {
 	throw "Only one readiness fault can be injected per run."
+}
+if ($FallbackAfterKcpFailure -and (-not $Kcp -or $WithholdClientReady -or $WithholdViewerReady -or $TransportMode -ne "auto"))
+{
+	throw "FallbackAfterKcpFailure requires KCP and cannot be combined with another readiness fault."
 }
 . (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
@@ -73,11 +80,13 @@ $clientProcess = $null
 $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
+$previousTransportMode = $env:RDS_TRANSPORT_MODE
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
 	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
+	$env:RDS_TRANSPORT_MODE = $TransportMode
 	$relayArguments = @("-address", "127.0.0.1:$Port", "-pair-timeout", "30s")
 	if ($Kcp)
 	{
@@ -99,9 +108,14 @@ try
 		throw "Go Relay exited before the RDP transport test started."
 	}
 
+	$serverArguments = @("server", "127.0.0.1", $Port.ToString(), $testKey)
+	if ($FallbackAfterKcpFailure)
+	{
+		$serverArguments += "--fallback-ready"
+	}
 	$serverProcess = Start-Process `
 		-FilePath $probeExecutable `
-		-ArgumentList "server", "127.0.0.1", $Port, $testKey `
+		-ArgumentList $serverArguments `
 		-PassThru `
 		-WindowStyle Hidden `
 		-RedirectStandardOutput $serverOutput `
@@ -117,6 +131,10 @@ try
 	if ($WithholdViewerReady)
 	{
 		$clientArguments += "--withhold-viewer-ready"
+	}
+	if ($FallbackAfterKcpFailure)
+	{
+		$clientArguments += "--fallback-ready"
 	}
 	$clientProcess = Start-Process `
 		-FilePath $probeExecutable `
@@ -170,7 +188,19 @@ try
 		return
 	}
 
-	$transport = if ($Kcp) { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
+	if ($FallbackAfterKcpFailure)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			$probeLog = Get-Content -LiteralPath $logPath -Raw
+			if (-not $probeLog.Contains("Fallback replaced session") -or
+				-not $probeLog.Contains("Viewer authentication/streaming barrier=1"))
+			{
+				throw "TLS fallback did not replace the session and authenticate the new Viewer."
+			}
+		}
+	}
+	$transport = if ($FallbackAfterKcpFailure) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
 finally
@@ -190,4 +220,5 @@ finally
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_CERT" -Value $previousRelayCertificate
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
 	Restore-RDSEnvironmentVariable -Name "RDS_RELAY_CERT_SHA256" -Value $previousRelayFingerprint
+	Restore-RDSEnvironmentVariable -Name "RDS_TRANSPORT_MODE" -Value $previousTransportMode
 }

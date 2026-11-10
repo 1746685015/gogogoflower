@@ -158,6 +158,8 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_stream()
 	, m_controlGranted(false)
 	, m_controlPending(false)
+	, m_recovering(false)
+	, m_recoveryDeadline()
 	, m_nextTaskId(1)
 	, m_activeCommandTaskId(0)
 	, m_activeDiagnosticTaskId(0)
@@ -515,7 +517,9 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	{
 		if (requestId != TRANSPORT_READY_REQUEST_ID || !m_transportReadiness.receiveStreaming(payload))
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		*status = L"RDP Viewer connected; [Streaming] Server confirmed authenticated view-only access.";
+		*status = m_kcpSession
+			? L"RDP Viewer connected; [Streaming: KCP/AEAD] Server confirmed view-only access."
+			: L"RDP Viewer connected; [Streaming: TLS/TCP] Server confirmed view-only access.";
 		if (!m_pendingPeerFingerprint.empty())
 		{
 			if (FAILED(RememberTrustedDevice(false, m_pendingPeerFingerprint)))
@@ -739,6 +743,8 @@ void RDSClientSessionController::stop()
 	m_controlGranted = false;
 	m_controlPending = false;
 	m_activeCommandTaskId = 0;
+	m_recovering = false;
+	m_recoveryDeadline = std::chrono::steady_clock::time_point();
 	m_activeDiagnosticTaskId = 0;
 	m_activeTerminalTaskId = 0;
 	m_terminalReady = false;
@@ -791,12 +797,51 @@ HRESULT RDSClientSessionController::toggleControl(
 	return S_OK;
 }
 
+HRESULT RDSClientSessionController::recoverTransport(
+	RDSTransportFailureReason reason,
+	std::wstring *status)
+{
+	RDSRelayConnection *connection = m_connection;
+	const RDSRelaySessionId sessionId = m_sessionId;
+	// Stop the old writer before asking the Relay to publish a new session.
+	stop();
+	const int result = connection->requestTlsFallback(sessionId, reason);
+	if (result != ERROR_SUCCESS)
+	{
+		connection->closeSession(sessionId);
+		*status = L"[Transport Failed] KCP failed; fallback unavailable or disabled; session closed.";
+		return S_OK;
+	}
+	m_connection = connection;
+	m_sessionId = sessionId;
+	m_recovering = true;
+	m_recoveryDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+	*status = L"[Recovering] KCP stopped; requesting a fresh TLS/TCP session with view-only permissions.";
+	return S_OK;
+}
+
 HRESULT RDSClientSessionController::updateControlLease(
 	std::wstring *status,
 	std::wstring *nextButtonLabel)
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
+	*nextButtonLabel = L"Request control";
+	const auto now = std::chrono::steady_clock::now();
+	if (m_recovering)
+	{
+		if (now < m_recoveryDeadline)
+			return S_FALSE;
+		m_connection->closeSession(m_sessionId);
+		stop();
+		*status = L"[Recovery Failed] TLS/TCP session restart timed out; session closed.";
+		return S_OK;
+	}
+	if (m_kcpSession && (m_kcpSession->state() == RDSKcpUdpSessionState::FailedKcpUdpSessionState
+		|| (!m_transportReadiness.isReady() && m_transportReadiness.hasExpired(now))))
+	{
+		return recoverTransport(RDSTransportFailureReason::TimeoutTransportFailureReason, status);
+	}
 	const RDSViewerConnectionState viewerState = m_viewer.connectionState();
 	if (m_connection != nullptr && (m_transportReadiness.hasExpired(std::chrono::steady_clock::now())
 		|| viewerState == RDSViewerConnectionState::FailedViewerConnectionState
@@ -832,15 +877,6 @@ HRESULT RDSClientSessionController::updateControlLease(
 	if (m_kcpSession)
 	{
 		const RDSKcpUdpSessionMetrics metrics = m_kcpSession->metrics();
-		if (metrics.state == RDSKcpUdpSessionState::FailedKcpUdpSessionState
-			|| m_transportReadiness.hasExpired(std::chrono::steady_clock::now()))
-		{
-			m_connection->closeSession(m_sessionId);
-			stop();
-			*status = L"[Transport Failed] KCP readiness failed or timed out; session closed.";
-			*nextButtonLabel = L"Request control";
-			return S_OK;
-		}
 		if (metrics.state == RDSKcpUdpSessionState::ActiveKcpUdpSessionState
 			&& !m_transportReadiness.isLocalReady())
 		{

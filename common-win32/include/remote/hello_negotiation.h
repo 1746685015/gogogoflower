@@ -25,11 +25,13 @@ constexpr std::uint64_t HELLO_CAPABILITY_MULTI_VIEWER = 1ULL << 5U;
 constexpr std::uint64_t HELLO_CAPABILITY_TASK_CHANNELS = 1ULL << 6U;
 constexpr std::uint64_t HELLO_CAPABILITY_TRANSPORT_READY = 1ULL << 7U;
 constexpr std::uint64_t HELLO_CAPABILITY_STREAM_STARTUP = 1ULL << 8U;
+constexpr std::uint64_t HELLO_CAPABILITY_TRANSPORT_RESTART = 1ULL << 9U;
 constexpr std::uint64_t HELLO_ENDPOINT_CAPABILITIES =
 	HELLO_CAPABILITY_KCP_DATA | HELLO_CAPABILITY_TLS_TCP_FALLBACK
 	| HELLO_CAPABILITY_DIRECT_STREAM | HELLO_CAPABILITY_E2E_AEAD
 	| HELLO_CAPABILITY_DEVICE_IDENTITY_V2 | HELLO_CAPABILITY_MULTI_VIEWER
-	| HELLO_CAPABILITY_TASK_CHANNELS | HELLO_CAPABILITY_TRANSPORT_READY | HELLO_CAPABILITY_STREAM_STARTUP;
+	| HELLO_CAPABILITY_TASK_CHANNELS | HELLO_CAPABILITY_TRANSPORT_READY | HELLO_CAPABILITY_STREAM_STARTUP
+	| HELLO_CAPABILITY_TRANSPORT_RESTART;
 constexpr std::uint64_t HELLO_REQUIRED_CAPABILITIES =
 	HELLO_CAPABILITY_DIRECT_STREAM | HELLO_CAPABILITY_E2E_AEAD
 	| HELLO_CAPABILITY_DEVICE_IDENTITY_V2 | HELLO_CAPABILITY_TRANSPORT_READY | HELLO_CAPABILITY_STREAM_STARTUP;
@@ -49,6 +51,12 @@ RDSHelloNegotiationResult EncodeHelloRequest(
 	bool serverRole,
 	const std::string &nonce,
 	std::uint32_t maximumPayload,
+	std::vector<std::uint8_t> *payload);
+RDSHelloNegotiationResult EncodeHelloRequest(
+	bool serverRole,
+	const std::string &nonce,
+	std::uint32_t maximumPayload,
+	std::uint64_t capabilities,
 	std::vector<std::uint8_t> *payload);
 RDSHelloNegotiationResult ValidateHelloResponse(
 	const std::vector<std::uint8_t> &payload,

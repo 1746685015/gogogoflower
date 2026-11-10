@@ -60,12 +60,14 @@ public:
 	bool isPaired() const;
 	bool hasFailed() const;
 	bool hasInvitation() const;
+	unsigned int resetCount() const;
 	remote::RDSRelaySessionId sessionId() const;
 	std::vector<std::uint8_t> takeInvitation();
 
 private:
 	std::atomic<bool> m_paired;
 	std::atomic<bool> m_failed;
+	std::atomic<unsigned int> m_resets;
 	mutable std::mutex m_mutex;
 	std::vector<std::uint8_t> m_invitation;
 	remote::RDSRelaySessionId m_sessionId;
@@ -77,6 +79,7 @@ private:
 RDSRdpRelayObserver::RDSRdpRelayObserver()
 	: m_paired(false)
 	, m_failed(false)
+	, m_resets(0)
 	, m_mutex()
 	, m_invitation()
 	, m_sessionId()
@@ -149,6 +152,15 @@ void RDSRdpRelayObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 		m_sessionId = event.sessionId;
 		m_paired.store(true);
 	}
+	else if (event.type == remote::RDSRelayEventType::SessionResetRelayEventType)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_invitation.clear();
+		m_readyMessages.clear();
+		m_hasOffer = false;
+		m_paired.store(false);
+		m_resets.fetch_add(1);
+	}
 	else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
 		m_failed.store(true);
 	else if (event.type == remote::RDSRelayEventType::DisconnectedRelayEventType
@@ -170,6 +182,11 @@ bool RDSRdpRelayObserver::hasInvitation() const
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	return !m_invitation.empty();
+}
+
+unsigned int RDSRdpRelayObserver::resetCount() const
+{
+	return m_resets.load();
 }
 
 remote::RDSRelaySessionId RDSRdpRelayObserver::sessionId() const
@@ -323,8 +340,9 @@ bool StartTestKcpTransport(
 	}
 	const bool active = WaitWithMessages(
 		[session]() { return session->state() == remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState; },
-		[session, observer]() {
+		[session, observer, sessionId]() {
 			return observer->hasFailed()
+				|| observer->sessionId() != sessionId
 				|| session->state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState;
 		},
 		std::chrono::seconds(remote::TRANSPORT_READY_TIMEOUT_SECONDS));
@@ -344,7 +362,9 @@ bool StartTestKcpTransport(
 			return readiness->receivePeerReady(observer->readyMessage(
 				remote::RDSRelayMessageType::TransportReadyRelayMessageType));
 		},
-		[observer]() { return observer->hasFailed(); },
+		[observer, sessionId]() {
+			return observer->hasFailed() || !observer->isPaired() || observer->sessionId() != sessionId;
+		},
 		std::chrono::seconds(remote::TRANSPORT_READY_TIMEOUT_SECONDS)) && readiness->isReady();
 }
 }
@@ -353,12 +373,14 @@ int wmain(int argumentCount, wchar_t *arguments[])
 {
 	if (argumentCount != 5 && argumentCount != 6)
 	{
-		std::wcerr << L"Usage: rdp_transport_probe <server|client> <host> <port> <test-key> [--withhold-ready]\n";
+		std::wcerr << L"Usage: rdp_transport_probe <server|client> <host> <port> <test-key> "
+			L"[--withhold-ready|--withhold-viewer-ready|--fallback-ready]\n";
 		return 1;
 	}
 	const bool withholdReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-ready";
 	const bool withholdViewerReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-viewer-ready";
-	if (argumentCount == 6 && !withholdReady && !withholdViewerReady)
+	const bool fallbackReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--fallback-ready";
+	if (argumentCount == 6 && !withholdReady && !withholdViewerReady && !fallbackReady)
 		return 1;
 
 	remote::RDSRelayRole role;
@@ -399,22 +421,53 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		connection.stop();
 		return 9;
 	}
-	const remote::RDSRelaySessionId sessionId = observer.sessionId();
+	remote::RDSRelaySessionId sessionId = observer.sessionId();
 	remote::RDSDataOffer offer;
 	remote::RDSKcpUdpSession kcpSession;
 	remote::RDSTransportReadiness readiness;
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
 	if (observer.getDataOffer(&offer))
 	{
-		if (!StartTestKcpTransport(&connection, &observer, offer, withholdReady, &readiness, &kcpSession))
+		const bool suppressReady = withholdReady || (fallbackReady && role == remote::RDSRelayRole::ClientRelayRole);
+		if (!StartTestKcpTransport(&connection, &observer, offer, suppressReady, &readiness, &kcpSession))
 		{
-			connection.closeSession(sessionId);
-			connection.stop();
-			std::wcerr << L"KCP transport readiness failed.\n";
-			return 13;
+			kcpSession.stop();
+			if (!fallbackReady)
+			{
+				connection.closeSession(sessionId);
+				connection.stop();
+				std::wcerr << L"KCP transport readiness failed.\n";
+				return 13;
+			}
+			if (role == remote::RDSRelayRole::ClientRelayRole)
+			{
+				if (connection.requestTlsFallback(sessionId,
+					remote::RDSTransportFailureReason::TimeoutTransportFailureReason) != ERROR_SUCCESS)
+				{
+					return 15;
+				}
+			}
+			if (!WaitWithMessages([&]() { return observer.isPaired() && observer.sessionId() != sessionId; },
+				[&]() { return observer.hasFailed(); }, std::chrono::seconds(20)) || observer.resetCount() != 1)
+			{
+				connection.stop();
+				return 15;
+			}
+			sessionId = observer.sessionId();
+			readiness = remote::RDSTransportReadiness();
+			if (!readiness.initTls(sessionId, role == remote::RDSRelayRole::ServerRelayRole
+				? remote::RDSDataEndpointRole::ServerDataEndpointRole : remote::RDSDataEndpointRole::ClientDataEndpointRole))
+			{
+				return 15;
+			}
+			stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&connection, sessionId);
+			std::wcerr << L"Fallback replaced session and stopped KCP before TLS/TCP RDP startup.\n";
 		}
-		stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&kcpSession);
-		std::wcerr << L"Both KCP transports ready before RDP startup.\n";
+		else
+		{
+			stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&kcpSession);
+			std::wcerr << L"Both KCP transports ready before RDP startup.\n";
+		}
 	}
 	else
 	{

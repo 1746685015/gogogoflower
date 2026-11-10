@@ -227,6 +227,7 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_participants()
 	, m_pendingSecureSessions()
 	, m_pendingTransports()
+	, m_recoveringSessions()
 	, m_controllerSessionId()
 	, m_controlLeaseDuration(ControlLeaseDuration())
 	, m_controlLeaseExpires()
@@ -585,11 +586,7 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		if (state == RDSKcpUdpSessionState::FailedKcpUdpSessionState
 			|| transport.readiness.hasExpired(std::chrono::steady_clock::now()))
 		{
-			m_connection->closeSession(sessionId);
-			m_pendingTransports.erase(pending);
-			*status = ParticipantName(sessionId) + L" [Transport Failed] KCP readiness failed or timed out; "
-				L"only this session was closed.";
-			return S_OK;
+			return recoverTransport(sessionId, RDSTransportFailureReason::TimeoutTransportFailureReason, status);
 		}
 		if (state != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 			continue;
@@ -634,6 +631,7 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 bool RDSServerSessionController::onParticipantDisconnected(
 	const RDSRelaySessionId &sessionId)
 {
+	m_recoveringSessions.erase(sessionId);
 	m_pendingSecureSessions.erase(sessionId);
 	m_pendingTransports.erase(sessionId);
 	const auto participant = m_participants.find(sessionId);
@@ -653,6 +651,8 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		participant->second.fileTasks->stop();
 	if (controllerDisconnected)
 	{
+		int changedAttendees = 0;
+		m_sharing.setAttendeeControlLevel(participant->second.name, CTRL_LEVEL_VIEW, &changedAttendees);
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	}
@@ -1458,6 +1458,7 @@ void RDSServerSessionController::stop()
 	m_participants.clear();
 	m_pendingSecureSessions.clear();
 	m_pendingTransports.clear();
+	m_recoveringSessions.clear();
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_connection = nullptr;
@@ -1548,6 +1549,24 @@ HRESULT RDSServerSessionController::toggleControl(
 	return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
 
+HRESULT RDSServerSessionController::recoverTransport(
+	const RDSRelaySessionId &sessionId,
+	RDSTransportFailureReason reason,
+	std::wstring *status)
+{
+	onParticipantDisconnected(sessionId);
+	const int result = m_connection->requestTlsFallback(sessionId, reason);
+	if (result != ERROR_SUCCESS)
+	{
+		m_connection->closeSession(sessionId);
+		*status = ParticipantName(sessionId) + L" [Transport Failed] Fallback unavailable or disabled; session closed.";
+		return S_OK;
+	}
+	m_recoveringSessions[sessionId] = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+	*status = ParticipantName(sessionId) + L" [Recovering] KCP stopped; requesting a new TLS/TCP session.";
+	return S_OK;
+}
+
 HRESULT RDSServerSessionController::updateControlLease(
 	std::wstring *status,
 	std::wstring *nextButtonLabel)
@@ -1555,6 +1574,16 @@ HRESULT RDSServerSessionController::updateControlLease(
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
 	const auto now = std::chrono::steady_clock::now();
+	for (auto recovery = m_recoveringSessions.begin(); recovery != m_recoveringSessions.end(); ++recovery)
+	{
+		if (now < recovery->second)
+			continue;
+		m_connection->closeSession(recovery->first);
+		*status = ParticipantName(recovery->first) + L" [Recovery Failed] Session restart timed out; session closed.";
+		m_recoveringSessions.erase(recovery);
+		*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+		return S_OK;
+	}
 	const bool controlLeaseExpired = m_controllerSessionId != RDSRelaySessionId()
 		&& now >= m_controlLeaseExpires;
 	if (!controlLeaseExpired)
@@ -1568,6 +1597,15 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 		for (auto &participant : m_participants)
 		{
+			if (participant.second.kcpSession
+				&& participant.second.kcpSession->state() == RDSKcpUdpSessionState::FailedKcpUdpSessionState)
+			{
+				const RDSRelaySessionId sessionId = participant.first;
+				const HRESULT result = recoverTransport(
+					sessionId, RDSTransportFailureReason::SocketTransportFailureReason, status);
+				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+				return result;
+			}
 			if (participant.second.readiness.hasExpired(now))
 			{
 				const RDSRelaySessionId sessionId = participant.first;
@@ -1598,7 +1636,9 @@ HRESULT RDSServerSessionController::updateControlLease(
 				}
 				else
 				{
-					*status = participant.second.name + L" [Streaming] Authenticated RDP attendee is view-only.";
+					*status = participant.second.name + (participant.second.kcpSession
+						? L" [Streaming: KCP/AEAD] Authenticated RDP attendee is view-only."
+						: L" [Streaming: TLS/TCP] Authenticated RDP attendee is view-only.");
 					if (!participant.second.peerFingerprint.empty())
 					{
 						if (FAILED(RememberTrustedDevice(true, participant.second.peerFingerprint)))

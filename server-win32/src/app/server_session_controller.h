@@ -137,6 +137,10 @@ private:
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status);
 	HRESULT updatePendingTransports(std::wstring *status);
+	HRESULT recoverTransport(
+		const RDSRelaySessionId &sessionId,
+		RDSTransportFailureReason reason,
+		std::wstring *status);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
 		std::uint64_t requestId,
@@ -152,6 +156,7 @@ private:
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;
+	std::map<RDSRelaySessionId, std::chrono::steady_clock::time_point> m_recoveringSessions;
 	RDSRelaySessionId m_controllerSessionId;
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;

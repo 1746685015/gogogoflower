@@ -122,6 +122,16 @@ func (manager *Manager) RotateToken(
 }
 
 func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, error) {
+	return manager.PairWithValidator(key, clientID, nil)
+}
+
+// The validator runs under the manager lock and must not reenter the manager.
+// Admission failures must leave one-time tokens available for a compatible peer.
+func (manager *Manager) PairWithValidator(
+	key string,
+	clientID uint64,
+	validate func(serverID uint64) error,
+) ([16]byte, uint64, error) {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
 
@@ -148,6 +158,11 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		return [16]byte{}, 0, ErrSessionLimit
 	}
 
+	if validate != nil {
+		if err := validate(serverID); err != nil {
+			return [16]byte{}, 0, err
+		}
+	}
 	sessionID, err := manager.newSessionID()
 	if err != nil {
 		return [16]byte{}, 0, err
@@ -165,6 +180,25 @@ func (manager *Manager) Pair(key string, clientID uint64) ([16]byte, uint64, err
 		}
 	}
 	return sessionID, serverID, nil
+}
+
+// ReplaceSession preserves admission counts and consumes no new pairing token.
+// Both endpoints immediately lose access to the old session ID.
+func (manager *Manager) ReplaceSession(endpointID uint64, oldSessionID [16]byte) ([16]byte, error) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+	currentRoute, exists := manager.routes[oldSessionID]
+	if !exists || (endpointID != currentRoute.serverID && endpointID != currentRoute.clientID) {
+		return [16]byte{}, ErrNotFound
+	}
+	newSessionID, err := manager.newSessionID()
+	if err != nil {
+		return [16]byte{}, err
+	}
+	delete(manager.routes, oldSessionID)
+	manager.routes[newSessionID] = currentRoute
+	manager.endpoints[currentRoute.clientID].sessionID = newSessionID
+	return newSessionID, nil
 }
 
 func (manager *Manager) Peer(endpointID uint64, sessionID [16]byte) (uint64, bool) {

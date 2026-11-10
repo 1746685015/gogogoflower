@@ -1031,13 +1031,21 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	}
 	else if (event.type
 		== RDSRelayEventType::ParticipantDisconnectedRelayEventType
-		&& m_controller != nullptr)
+		|| event.type == RDSRelayEventType::SessionResetRelayEventType)
 	{
-		const bool controllerDisconnected =
-			m_controller->onParticipantDisconnected(event.sessionId);
-		if (controllerDisconnected && m_controlButton != nullptr)
+		if (m_controller == nullptr)
+			return;
+		const bool controllerDisconnected = m_controller->onParticipantDisconnected(event.sessionId);
+		if (event.type == RDSRelayEventType::SessionResetRelayEventType && m_controlButton != nullptr)
+		{
+			SetWindowTextW(m_controlButton,
+				m_role == RDSRelayRole::ServerRelayRole ? L"Approve request" : L"Request control");
+			setStatus(event.message);
+		}
+		else if (controllerDisconnected && m_controlButton != nullptr)
+		{
 			SetWindowTextW(m_controlButton, L"Approve request");
-		setStatus(L"A participant disconnected; remaining viewers stay connected.");
+		}
 	}
 	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
 	{

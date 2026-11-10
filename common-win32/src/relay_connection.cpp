@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -330,6 +331,7 @@ public:
 	void setTaskObserver(IRDSRelayTaskObserver *observer);
 	int rotatePairingToken(const std::wstring &token);
 	int closeSession(const RDSRelaySessionId &sessionId);
+	int requestTlsFallback(const RDSRelaySessionId &sessionId, RDSTransportFailureReason reason);
 	int sendTunnelData(
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &data);
@@ -390,6 +392,7 @@ private:
 	SOCKET m_socket;
 	std::thread m_worker;
 	RDSRelayRole m_role;
+	RDSTransportMode m_transportMode;
 	std::wstring m_host;
 	std::uint16_t m_port;
 	std::wstring m_token;
@@ -401,6 +404,7 @@ private:
 	std::atomic<std::uint64_t> m_nextRequestId;
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
+	std::set<RDSRelaySessionId> m_pendingTlsSessions;
 	RDSRelayConnectionStage m_stage;
 	std::chrono::steady_clock::time_point m_stageStarted;
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
@@ -421,6 +425,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_socket(INVALID_SOCKET)
 	, m_worker()
 	, m_role(RDSRelayRole::ClientRelayRole)
+	, m_transportMode(RDSTransportMode::AutomaticTransportMode)
 	, m_host()
 	, m_port(0)
 	, m_token()
@@ -432,6 +437,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_nextRequestId(1)
 	, m_paired(false)
 	, m_sessionId()
+	, m_pendingTlsSessions()
 	, m_stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
 	, m_stageStarted()
 	, m_dataObservers()
@@ -465,8 +471,15 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	const int tlsOptionsResult = LoadTlsClientOptions(host, &tlsOptions);
 	if (tlsOptionsResult != ERROR_SUCCESS)
 		return tlsOptionsResult;
+	wchar_t transportText[16] = {};
+	const DWORD transportLength = GetEnvironmentVariableW(
+		L"RDS_TRANSPORT_MODE", transportText, static_cast<DWORD>(std::size(transportText)));
+	RDSTransportMode transportMode = RDSTransportMode::AutomaticTransportMode;
+	if (transportLength >= std::size(transportText) || !ParseTransportMode(transportText, &transportMode))
+		return ERROR_INVALID_PARAMETER;
 
 	m_role = role;
+	m_transportMode = transportMode;
 	m_host = host;
 	m_port = port;
 	ClearSensitiveString(&m_token);
@@ -478,6 +491,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_nextRequestId = 1;
 	m_paired.store(false);
 	m_sessionId.fill(0);
+	m_pendingTlsSessions.clear();
 	m_stage = RDSRelayConnectionStage::IdleRelayConnectionStage;
 	m_stageStarted = std::chrono::steady_clock::now();
 	m_stopRequested.store(false);
@@ -579,6 +593,23 @@ int RDSRelayConnection::RDSRelayConnectionData::closeSession(
 	frame.type = RDSRelayMessageType::CloseRelayMessageType;
 	frame.requestId = m_nextRequestId++;
 	frame.sessionId = sessionId;
+	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::requestTlsFallback(
+	const RDSRelaySessionId &sessionId,
+	RDSTransportFailureReason reason)
+{
+	if (!m_paired.load() || sessionId == RDSRelaySessionId())
+		return ERROR_INVALID_STATE;
+	if (m_transportMode != RDSTransportMode::AutomaticTransportMode)
+		return ERROR_NOT_SUPPORTED;
+	RDSRelayFrame frame;
+	frame.type = RDSRelayMessageType::TransportRestartRelayMessageType;
+	frame.requestId = m_nextRequestId++;
+	frame.sessionId = sessionId;
+	if (!EncodeTransportRestart(reason, &frame.payload))
+		return ERROR_INVALID_PARAMETER;
 	return sendFrame(frame);
 }
 
@@ -919,6 +950,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendHello()
 		m_role == RDSRelayRole::ServerRelayRole,
 		utf8Nonce,
 		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
+		TransportCapabilities(m_transportMode),
 		&frame.payload) != RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
 	{
 		ClearSensitiveUtf8String(&utf8Nonce);
@@ -1101,19 +1133,50 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		}
 		break;
 	case RDSRelayMessageType::PairOkRelayMessageType:
+	{
+		const bool isTlsRestart = m_pendingTlsSessions.erase(frame.sessionId) != 0;
+		if (frame.sessionId == RDSRelaySessionId() || !frame.payload.empty())
+			return WSAEPROTONOSUPPORT;
+		if (m_role == RDSRelayRole::ClientRelayRole && m_paired.load() && !isTlsRestart)
+			return WSAEPROTONOSUPPORT;
 		m_sessionId = frame.sessionId;
 		m_paired.store(true);
 		completeStage(
 			RDSRelayConnectionStage::PairedRelayConnectionStage,
 			RDSRelayEventType::PairedRelayEventType,
-			L"Relay pairing completed.",
+			isTlsRestart ? L"[TLS/TCP Fallback] New session paired; control approval is required again."
+				: L"Relay pairing completed.",
 			ERROR_SUCCESS,
 			frame.sessionId);
 		break;
+	}
+	case RDSRelayMessageType::SessionResetRelayMessageType:
+	{
+		RDSRelaySessionId replacement = {};
+		if (!m_paired.load() || frame.requestId == 0
+			|| m_transportMode == RDSTransportMode::KcpTransportMode
+			|| !DecodeSessionReset(frame.payload, frame.sessionId, &replacement)
+			|| (m_role == RDSRelayRole::ClientRelayRole && frame.sessionId != m_sessionId))
+		{
+			return WSAEPROTONOSUPPORT;
+		}
+		if (!m_pendingTlsSessions.insert(replacement).second)
+			return WSAEPROTONOSUPPORT;
+		notify(
+			RDSRelayEventType::SessionResetRelayEventType,
+			L"[Recovering] Old session revoked; restarting RDP over TLS/TCP with fresh permissions.",
+			frame.sessionId);
+		break;
+	}
 	case RDSRelayMessageType::PongRelayMessageType:
 		break;
 	case RDSRelayMessageType::DataOfferRelayMessageType:
 	{
+		if (m_transportMode == RDSTransportMode::TlsTcpTransportMode
+			|| m_pendingTlsSessions.find(frame.sessionId) != m_pendingTlsSessions.end())
+		{
+			return WSAEPROTONOSUPPORT;
+		}
 		RDSDataOffer offer;
 		if (DecodeDataOffer(frame.payload, &offer)
 			!= RDSDataOfferResult::SuccessDataOfferResult)
@@ -1450,6 +1513,13 @@ int RDSRelayConnection::rotatePairingToken(const std::wstring &token)
 int RDSRelayConnection::closeSession(const RDSRelaySessionId &sessionId)
 {
 	return m_data->closeSession(sessionId);
+}
+
+int RDSRelayConnection::requestTlsFallback(
+	const RDSRelaySessionId &sessionId,
+	RDSTransportFailureReason reason)
+{
+	return m_data->requestTlsFallback(sessionId, reason);
 }
 
 int RDSRelayConnection::sendTunnelData(
