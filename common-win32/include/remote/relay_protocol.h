@@ -76,7 +76,8 @@ enum class RDSRelayMessageType : std::uint16_t
 	ViewerReadyRelayMessageType,
 	StreamingRelayMessageType,
 	TransportRestartRelayMessageType,
-	SessionResetRelayMessageType
+	SessionResetRelayMessageType,
+	DataLeaseRelayMessageType
 };
 
 enum class RDSRelayProtocolResult

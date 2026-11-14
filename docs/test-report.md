@@ -47,6 +47,7 @@
 | Controlled TLS/TCP restart | PASS | x64 Debug/x86 Release 缺 KCP ready 后替换 session、停止 KCP、重新完成真实 RDP 认证与双向字节；强制 TCP/KCP 正向通过 |
 | KCP ACK timeout / UDP fault proxy | PASS | 四构型覆盖绑定超时、空闲保持、无 ACK 超时与指标；x64 Debug/x86 Release 真实 kturn DATA 丢弃后降级并完成 RDP 认证 |
 | kturn public UDP address | PASS | IPv4/IPv6/DNS 配置与通配/无效端口拒绝；0.0.0.0 监听配合独立对外地址完成 ACK 故障与 RDP 降级 |
+| Active route lease | PASS | 四构型覆盖续租、空闲保活及超时；x64 Debug/x86 Release 12 秒 route 持续 26 秒后完成真实 RDP；拒绝跨 session/伪造/过期/撤销后的续租 |
 | Restart/token isolation | PASS | 拒绝不兼容配对不耗 token；重建旧 route 撤销、旧数据/旧 CLOSE 拒绝、第二 Viewer 保持、强制 KCP/畸形/伪造 reset 拒绝 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |

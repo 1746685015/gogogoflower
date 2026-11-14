@@ -111,6 +111,11 @@ func verifyRelayReady(
 
 func startDataOfferTestServer(t *testing.T) (string, *net.UDPAddr, *dataplane.Registry, func()) {
 	t.Helper()
+	return startDataOfferTestServerWithTTL(t, time.Minute)
+}
+
+func startDataOfferTestServerWithTTL(t *testing.T, ttl time.Duration) (string, *net.UDPAddr, *dataplane.Registry, func()) {
+	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -131,7 +136,7 @@ func startDataOfferTestServer(t *testing.T) (string, *net.UDPAddr, *dataplane.Re
 		IdleTimeout:        5 * time.Second,
 		WriteTimeout:       2 * time.Second,
 		DataAddress:        dataAddress.String(),
-		DataRouteTTL:       time.Minute,
+		DataRouteTTL:       ttl,
 		DataRegistry:       registry,
 		AllowLegacyPairing: true,
 	}, log.New(io.Discard, "", 0))

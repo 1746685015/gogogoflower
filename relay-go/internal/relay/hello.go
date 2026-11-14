@@ -23,13 +23,14 @@ const (
 	capabilityTransportReady   uint64 = 1 << 7
 	capabilityStreamStartup    uint64 = 1 << 8
 	capabilityTransportRestart uint64 = 1 << 9
+	capabilityDataLease        uint64 = 1 << 10
 
 	requiredEndpointCapabilities = capabilityDirectStream |
 		capabilityE2EAEAD | capabilityDeviceIdentityV2 | capabilityTransportReady | capabilityStreamStartup
 	relayCapabilities = capabilityKCPData | capabilityTLSTCPFallback |
 		capabilityDirectStream | capabilityE2EAEAD | capabilityDeviceIdentityV2 |
 		capabilityMultiViewer | capabilityTaskChannels | capabilityTransportReady | capabilityStreamStartup |
-		capabilityTransportRestart
+		capabilityTransportRestart | capabilityDataLease
 )
 
 type helloRequest struct {

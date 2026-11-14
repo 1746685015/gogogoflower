@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "remote/aead_codec.h"
 #include "remote/data_offer.h"
@@ -37,6 +38,7 @@ struct RDSKcpUdpSessionConfiguration
 	std::uint32_t pollIntervalMilliseconds;
 	std::uint32_t bindingTimeoutMilliseconds;
 	std::uint32_t acknowledgementTimeoutMilliseconds;
+	std::uint32_t keepaliveIntervalMilliseconds;
 };
 
 struct RDSKcpUdpSessionMetrics
@@ -71,6 +73,7 @@ public:
 	void stop();
 	RDSKcpUdpSessionState state() const;
 	int lastError() const;
+	int renewLease(const std::vector<std::uint8_t> &payload);
 	int write(const std::uint8_t *data, std::size_t length);
 	int read(
 		std::uint8_t *buffer,

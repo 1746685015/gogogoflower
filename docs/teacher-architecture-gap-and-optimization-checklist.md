@@ -166,7 +166,7 @@ session。
 已完成就绪失败/worker 错误后的受控 TLS/TCP 重建；持续无 ACK 和网络切换恢复仍待补齐。
 
 - [x] 建立 `KcpConnecting -> KcpActive -> Recovering -> TlsTcpFallback` 状态机。
-- [ ] 明确绑定失败、ready 超时、连续无 ACK、socket 错误和 route 撤销的降级条件。
+- [x] 绑定失败、ready/无 ACK 超时、socket 错误和 route 到期触发受控降级，恢复期限有上限。
 - [x] 降级前停止 KCP 输出并关闭旧 stream，禁止 KCP/TCP 同时写同一 RDP session。
 - [x] 降级通过控制消息协商，双方接收同一新 session 上下文后重建，旧 route 撤销。
 - [x] UI 明确显示当前使用 KCP 还是 TLS/TCP，不允许“已连接”掩盖降级。
@@ -183,7 +183,7 @@ session。
 - [ ] NAT 重绑定绑定 session、role、generation、nonce 和控制连接状态。
 - [ ] 短时网络切换保留有上限的恢复窗口，超时后创建新 generation 和新密钥。
 - [ ] 不复用旧 KCP conv、packet sequence、nonce 前缀或绑定 nonce。
-- [ ] Relay route TTL、端点 keepalive 和控制心跳使用统一生命周期策略。
+- [x] 在线控制心跳续租已激活 route，端点认证 HELLO 保活，断开撤销与过期后拒绝续租。
 - [ ] 恢复失败只影响当前 Viewer，不关闭 Server 的其他 session。
 - [ ] 测试 Wi-Fi/有线切换、端口映射变化、休眠唤醒和 Relay 短时不可达。
 

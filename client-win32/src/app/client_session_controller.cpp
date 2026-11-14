@@ -500,6 +500,13 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	if (connection == nullptr || connection != m_connection || status == nullptr
 		|| sessionId != m_sessionId || requestId == 0)
 		return E_INVALIDARG;
+	if (messageType == RDSRelayMessageType::DataLeaseRelayMessageType)
+	{
+		if (!m_kcpSession)
+			return E_PENDING;
+		const int result = m_kcpSession->renewLease(payload);
+		return result == ERROR_SUCCESS ? S_FALSE : HRESULT_FROM_WIN32(result);
+	}
 	if (IsKeyExchangeMessage(messageType))
 		return handleKeyExchangeMessage(
 			connection,

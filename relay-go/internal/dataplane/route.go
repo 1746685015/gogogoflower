@@ -346,6 +346,21 @@ func (registry *Registry) Revoke(routeID [16]byte) bool {
 	return true
 }
 
+// Renew extends an active route only while its control-session owner is live.
+// UDP traffic cannot renew a route or bring an expired/revoked route back.
+func (registry *Registry) Renew(routeID [16]byte, ttl time.Duration) (uint64, int64, bool) {
+	registry.mutex.Lock()
+	defer registry.mutex.Unlock()
+	currentRoute := registry.routes[routeID]
+	now := registry.now()
+	if ttl <= 0 || currentRoute == nil || !now.Before(currentRoute.expiresAt) ||
+		registry.routeState(currentRoute) != ActiveRouteState || currentRoute.expiresAt.Sub(now) > ttl/2 {
+		return 0, 0, false
+	}
+	currentRoute.expiresAt = now.Add(ttl)
+	return currentRoute.generation, currentRoute.expiresAt.Unix(), true
+}
+
 func (registry *Registry) RemoveExpired() int {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()

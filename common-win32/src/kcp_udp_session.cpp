@@ -160,6 +160,7 @@ RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	, pollIntervalMilliseconds(10)
 	, bindingTimeoutMilliseconds(15000)
 	, acknowledgementTimeoutMilliseconds(15000)
+	, keepaliveIntervalMilliseconds(15000)
 {
 }
 
@@ -192,6 +193,7 @@ public:
 	void stop();
 	RDSKcpUdpSessionState state() const;
 	int lastError() const;
+	int renewLease(const std::vector<std::uint8_t> &payload);
 	int write(const std::uint8_t *data, std::size_t length);
 	int read(
 		std::uint8_t *buffer,
@@ -238,6 +240,7 @@ private:
 	std::size_t m_pendingReadOffset;
 	std::size_t m_pendingReadBytes;
 	RDSKcpMetrics m_kcpMetrics;
+	std::atomic<std::int64_t> m_leaseExpiresAt;
 };
 
 RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
@@ -258,6 +261,7 @@ RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
 	, m_pendingReadOffset(0)
 	, m_pendingReadBytes(0)
 	, m_kcpMetrics()
+	, m_leaseExpiresAt(0)
 {
 }
 
@@ -290,7 +294,8 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
 		|| m_configuration.pollIntervalMilliseconds == 0
 		|| m_configuration.pollIntervalMilliseconds > 1000
 		|| m_configuration.bindingTimeoutMilliseconds == 0
-		|| m_configuration.acknowledgementTimeoutMilliseconds == 0)
+		|| m_configuration.acknowledgementTimeoutMilliseconds == 0
+		|| m_configuration.keepaliveIntervalMilliseconds == 0)
 		return ERROR_INVALID_PARAMETER;
 	std::vector<std::uint8_t> encodedOffer;
 	if (EncodeDataOffer(offer, &encodedOffer)
@@ -305,6 +310,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_offer = offer;
+		m_leaseExpiresAt.store(offer.expiresAtUnix);
 		m_keyMaterial.clear();
 		m_useAead = keyMaterial != nullptr;
 		if (keyMaterial != nullptr)
@@ -586,14 +592,14 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		const auto now = std::chrono::steady_clock::now();
 		if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState && now >= bindingDeadline)
 			return WSAETIMEDOUT;
-		if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
-			&& now >= nextHello)
+		if (now >= nextHello)
 		{
 			const int result = sendPacket(socketValue, hello);
 			if (result != ERROR_SUCCESS)
 				return result;
-			nextHello = now
-				+ std::chrono::milliseconds(m_configuration.helloIntervalMilliseconds);
+			const auto interval = channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
+				? m_configuration.helloIntervalMilliseconds : m_configuration.keepaliveIntervalMilliseconds;
+			nextHello = now + std::chrono::milliseconds(interval);
 		}
 
 		fd_set readSet;
@@ -619,6 +625,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		{
 			setState(RDSKcpUdpSessionState::ActiveKcpUdpSessionState, ERROR_SUCCESS);
 			progressAt = now;
+			nextHello = now + std::chrono::milliseconds(m_configuration.keepaliveIntervalMilliseconds);
 		}
 
 		RDSKcpChannelResult channelResult = pushWrites(channel.get());
@@ -783,7 +790,33 @@ void RDSKcpUdpSession::RDSKcpUdpSessionData::setState(
 
 bool RDSKcpUdpSession::RDSKcpUdpSessionData::offerExpired() const
 {
-	return static_cast<std::int64_t>(std::time(nullptr)) >= m_offer.expiresAtUnix;
+	return static_cast<std::int64_t>(std::time(nullptr)) >= m_leaseExpiresAt.load();
+}
+
+int RDSKcpUdpSession::RDSKcpUdpSessionData::renewLease(const std::vector<std::uint8_t> &payload)
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	if (payload.size() != 32 || !std::equal(payload.begin(), payload.begin() + 16, m_offer.routeId.begin()))
+		return ERROR_INVALID_DATA;
+	std::uint64_t generation = 0;
+	std::uint64_t expiresAt = 0;
+	for (std::size_t index = 0; index < 8; ++index)
+	{
+		generation = (generation << 8U) | payload[16U + index];
+		expiresAt = (expiresAt << 8U) | payload[24U + index];
+	}
+	if (generation != m_offer.generation
+		|| expiresAt > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())
+		|| expiresAt <= static_cast<std::uint64_t>(std::time(nullptr)))
+	{
+		return ERROR_INVALID_DATA;
+	}
+	if (state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState || offerExpired())
+		return ERROR_INVALID_STATE;
+	const auto expiration = static_cast<std::int64_t>(expiresAt);
+	if (expiration > m_leaseExpiresAt.load())
+		m_leaseExpiresAt.store(expiration);
+	return ERROR_SUCCESS;
 }
 
 RDSKcpUdpSession::RDSKcpUdpSession(
@@ -819,6 +852,11 @@ RDSKcpUdpSessionState RDSKcpUdpSession::state() const
 int RDSKcpUdpSession::lastError() const
 {
 	return m_data->lastError();
+}
+
+int RDSKcpUdpSession::renewLease(const std::vector<std::uint8_t> &payload)
+{
+	return m_data->renewLease(payload);
 }
 
 int RDSKcpUdpSession::write(const std::uint8_t *data, std::size_t length)

@@ -182,7 +182,8 @@ bool TestExtendedMessageTypes()
 		remote::RDSRelayMessageType::ViewerReadyRelayMessageType,
 		remote::RDSRelayMessageType::StreamingRelayMessageType,
 		remote::RDSRelayMessageType::TransportRestartRelayMessageType,
-		remote::RDSRelayMessageType::SessionResetRelayMessageType
+		remote::RDSRelayMessageType::SessionResetRelayMessageType,
+		remote::RDSRelayMessageType::DataLeaseRelayMessageType
 	};
 	for (remote::RDSRelayMessageType messageType : messageTypes)
 	{

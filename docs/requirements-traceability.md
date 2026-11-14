@@ -132,7 +132,8 @@
 | HKDF 方向密钥与 AES-256-GCM | Verified on this machine | RFC 5869/独立 AEAD 向量、篡改测试 |
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
-| KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败后重建；无 ACK/网络切换待补 |
+| KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败及无 ACK 后重建；网络切换待补 |
+| KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，在线 route 跨过初始 TTL 后仍传输真实 RDP；网络切换和 key epoch 轮换待补 |
 | 控制面 TLS 与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Schannel、缺证书/错误指纹 fail closed；公网 CA 双机验收待完成 |
 | 长期端点身份与本地撤销 | Verified core | `device_identity_tests`、`trusted_device_store_tests`、ADR-011 |
 | PAKE 评估与独立密码审计 | Not Started | 当前设备签名 + SAS 组合仍需外部评审和第二实现互操作 |

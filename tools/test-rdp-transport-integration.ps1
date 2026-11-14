@@ -13,6 +13,8 @@ param(
 	[switch]$FallbackAfterAckTimeout,
 	[ValidateRange(1024, 65535)]
 	[int]$ProxyPort = 39202,
+	[ValidateRange(0, 120)]
+	[int]$LeaseHoldSeconds = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateRange(1024, 65535)]
@@ -23,6 +25,11 @@ $ErrorActionPreference = "Stop"
 if ($WildcardDataListener -and -not $Kcp)
 {
 	throw "WildcardDataListener requires KCP."
+}
+if ($LeaseHoldSeconds -gt 0 -and (-not $Kcp -or $TransportMode -eq "tcp" -or $LeaseHoldSeconds -lt 14 -or
+	$WithholdClientReady -or $WithholdViewerReady -or $FallbackAfterKcpFailure -or $FallbackAfterAckTimeout))
+{
+	throw "Lease lifetime verification requires KCP, at least 14 seconds and no injected readiness fault."
 }
 if ($WithholdClientReady -and -not $Kcp)
 {
@@ -116,12 +123,17 @@ try
 	if ($Kcp)
 	{
 		$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "127.0.0.1:$DataPort",
+			"-data-public-address", "127.0.0.1:$DataPort",
 			"-tls-cert", $tlsMaterial.CertificatePath, "-tls-key", $tlsMaterial.PrivateKeyPath)
 		if ($WildcardDataListener)
 		{
 			$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "0.0.0.0:$DataPort",
 				"-data-public-address", "127.0.0.1:$DataPort", "-tls-cert", $tlsMaterial.CertificatePath,
 				"-tls-key", $tlsMaterial.PrivateKeyPath)
+		}
+		if ($LeaseHoldSeconds -gt 0)
+		{
+			$relayArguments += @("-data-route-ttl", "12s")
 		}
 		# Start-Process joins arguments into one command line; TLS paths may contain spaces.
 		$relayArguments = $relayArguments | ForEach-Object { '"' + $_ + '"' }
@@ -159,6 +171,10 @@ try
 	{
 		$serverArguments += "--fallback-ack=$ProxyPort"
 	}
+	if ($LeaseHoldSeconds -gt 0)
+	{
+		$serverArguments += "--lease-hold=$LeaseHoldSeconds"
+	}
 	$serverProcess = Start-Process `
 		-FilePath $probeExecutable `
 		-ArgumentList $serverArguments `
@@ -186,6 +202,10 @@ try
 	{
 		$clientArguments += "--fallback-ack=$ProxyPort"
 	}
+	if ($LeaseHoldSeconds -gt 0)
+	{
+		$clientArguments += "--lease-hold=$LeaseHoldSeconds"
+	}
 	$clientProcess = Start-Process `
 		-FilePath $probeExecutable `
 		-ArgumentList $clientArguments `
@@ -194,7 +214,7 @@ try
 		-RedirectStandardOutput $clientOutput `
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
-	if (-not $clientProcess.WaitForExit(45000))
+	if (-not $clientProcess.WaitForExit((45 + $LeaseHoldSeconds) * 1000))
 	{
 		throw "Client RDP transport probe did not exit within 45 seconds."
 	}
@@ -251,6 +271,16 @@ try
 			if ($FallbackAfterAckTimeout -and -not $probeLog.Contains("UDP DATA blackhole detected by ACK timeout"))
 			{
 				throw "The injected UDP blackhole did not trigger ACK timeout."
+			}
+		}
+	}
+	if ($LeaseHoldSeconds -gt 0)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			if (-not (Get-Content -LiteralPath $logPath -Raw).Contains("KCP lease renewed beyond original route expiration"))
+			{
+				throw "KCP did not survive its initial route lease."
 			}
 		}
 	}

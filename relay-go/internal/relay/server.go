@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -334,11 +335,14 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 			server.sendError(currentEndpoint, message.RequestID, "NOT_REGISTERED", "endpoint must register or connect first")
 			return nil
 		}
-		return currentEndpoint.send(server.config, protocol.Message{
+		if err := currentEndpoint.send(server.config, protocol.Message{
 			Type:      protocol.TypePong,
 			RequestID: message.RequestID,
 			SessionID: message.SessionID,
-		})
+		}); err != nil {
+			return err
+		}
+		return server.renewDataLease(currentEndpoint, message)
 	case protocol.TypeTunnelData:
 		return server.handleTunnelData(currentEndpoint, message)
 	case protocol.TypeTransportRestart:
@@ -724,6 +728,48 @@ func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message 
 	}
 	server.logger.Printf("restarted data transport for endpoint %d", clientEndpoint.id)
 	return nil
+}
+
+func (server *Server) renewDataLease(clientEndpoint *endpoint, heartbeat protocol.Message) error {
+	if clientEndpoint.serverRole || server.config.DataRegistry == nil {
+		return nil
+	}
+	clientEndpoint.routeMutex.Lock()
+	defer clientEndpoint.routeMutex.Unlock()
+	peerID, active := server.sessions.Peer(clientEndpoint.id, heartbeat.SessionID)
+	if !active {
+		return nil
+	}
+	peerValue, exists := server.endpoints.Load(peerID)
+	if !exists {
+		return nil
+	}
+	peerEndpoint := peerValue.(*endpoint)
+	if clientEndpoint.capabilities&peerEndpoint.capabilities&capabilityDataLease == 0 {
+		return nil
+	}
+	server.dataMutex.Lock()
+	routeID, exists := server.dataRoutes[heartbeat.SessionID]
+	server.dataMutex.Unlock()
+	if !exists {
+		return nil
+	}
+	generation, expiresAt, renewed := server.config.DataRegistry.Renew(routeID, server.config.DataRouteTTL)
+	if !renewed {
+		return nil
+	}
+	payload := make([]byte, 32)
+	copy(payload, routeID[:])
+	binary.BigEndian.PutUint64(payload[16:24], generation)
+	binary.BigEndian.PutUint64(payload[24:32], uint64(expiresAt))
+	lease := protocol.Message{
+		Type: protocol.TypeDataLease, RequestID: heartbeat.RequestID, SessionID: heartbeat.SessionID, Payload: payload,
+	}
+	if err := peerEndpoint.send(server.config, lease); err != nil {
+		clientEndpoint.close()
+		return err
+	}
+	return clientEndpoint.send(server.config, lease)
 }
 
 func (server *Server) closeParticipant(currentEndpoint *endpoint, message protocol.Message) error {

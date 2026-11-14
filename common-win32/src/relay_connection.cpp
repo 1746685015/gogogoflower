@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <cwctype>
 #include <iomanip>
 #include <limits>
@@ -402,6 +403,7 @@ private:
 	RDSTlsClientOptions m_tlsOptions;
 	RDSTlsClientStream m_tlsStream;
 	std::atomic<std::uint64_t> m_nextRequestId;
+	long m_heartbeatIntervalSeconds;
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
 	std::set<RDSRelaySessionId> m_pendingTlsSessions;
@@ -435,6 +437,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_tlsOptions()
 	, m_tlsStream()
 	, m_nextRequestId(1)
+	, m_heartbeatIntervalSeconds(HEARTBEAT_INTERVAL_SECONDS)
 	, m_paired(false)
 	, m_sessionId()
 	, m_pendingTlsSessions()
@@ -489,6 +492,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_maximumPayload.store(RELAY_DEFAULT_MAXIMUM_PAYLOAD);
 	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
+	m_heartbeatIntervalSeconds = HEARTBEAT_INTERVAL_SECONDS;
 	m_paired.store(false);
 	m_sessionId.fill(0);
 	m_pendingTlsSessions.clear();
@@ -1015,9 +1019,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 
 int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 {
-	std::chrono::steady_clock::time_point nextHeartbeat =
-		std::chrono::steady_clock::now()
-		+ std::chrono::seconds(HEARTBEAT_INTERVAL_SECONDS);
+	auto lastHeartbeat = std::chrono::steady_clock::now();
 	while (!m_stopRequested.load())
 	{
 		const SOCKET currentSocket = socketValue();
@@ -1050,7 +1052,7 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 				return result;
 		}
 
-		if (std::chrono::steady_clock::now() >= nextHeartbeat)
+		if (std::chrono::steady_clock::now() - lastHeartbeat >= std::chrono::seconds(m_heartbeatIntervalSeconds))
 		{
 			RDSRelayFrame heartbeat;
 			heartbeat.type = RDSRelayMessageType::PingRelayMessageType;
@@ -1059,8 +1061,7 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 			const int result = sendFrame(heartbeat);
 			if (result != ERROR_SUCCESS)
 				return result;
-			nextHeartbeat = std::chrono::steady_clock::now()
-				+ std::chrono::seconds(HEARTBEAT_INTERVAL_SECONDS);
+			lastHeartbeat = std::chrono::steady_clock::now();
 		}
 	}
 	return ERROR_SUCCESS;
@@ -1181,6 +1182,10 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		if (DecodeDataOffer(frame.payload, &offer)
 			!= RDSDataOfferResult::SuccessDataOfferResult)
 			return WSAEPROTONOSUPPORT;
+		const std::int64_t remainingSeconds = offer.expiresAtUnix - static_cast<std::int64_t>(std::time(nullptr));
+		const auto interval = (std::max)(std::int64_t{1}, remainingSeconds / 3);
+		m_heartbeatIntervalSeconds = static_cast<long>((std::min)(
+			static_cast<std::int64_t>(m_heartbeatIntervalSeconds), interval));
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_dataOfferObserver != nullptr)
 			m_dataOfferObserver->onRelayDataOffer(frame.sessionId, offer);
@@ -1245,6 +1250,7 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::TransportReadyRelayMessageType:
 	case RDSRelayMessageType::ViewerReadyRelayMessageType:
 	case RDSRelayMessageType::StreamingRelayMessageType:
+	case RDSRelayMessageType::DataLeaseRelayMessageType:
 	{
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)

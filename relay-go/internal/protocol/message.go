@@ -78,6 +78,7 @@ const (
 	TypeStreaming
 	TypeTransportRestart
 	TypeSessionReset
+	TypeDataLease
 )
 
 type Message struct {
@@ -88,7 +89,7 @@ type Message struct {
 }
 
 func (messageType MessageType) valid() bool {
-	return messageType >= TypeRegister && messageType <= TypeSessionReset
+	return messageType >= TypeRegister && messageType <= TypeDataLease
 }
 
 func Read(reader io.Reader, maximumPayload uint32) (Message, error) {

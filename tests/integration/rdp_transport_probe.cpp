@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -119,8 +120,10 @@ void RDSRdpRelayObserver::onRelayTaskMessage(
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if ((messageType != remote::RDSRelayMessageType::TransportReadyRelayMessageType
 			&& messageType != remote::RDSRelayMessageType::ViewerReadyRelayMessageType
-			&& messageType != remote::RDSRelayMessageType::StreamingRelayMessageType)
-		|| requestId != remote::TRANSPORT_READY_REQUEST_ID || sessionId != m_sessionId)
+			&& messageType != remote::RDSRelayMessageType::StreamingRelayMessageType
+			&& messageType != remote::RDSRelayMessageType::DataLeaseRelayMessageType)
+		|| (messageType != remote::RDSRelayMessageType::DataLeaseRelayMessageType
+			&& requestId != remote::TRANSPORT_READY_REQUEST_ID) || sessionId != m_sessionId)
 	{
 		m_failed.store(true);
 		return;
@@ -374,7 +377,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	if (argumentCount != 5 && argumentCount != 6)
 	{
 		std::wcerr << L"Usage: rdp_transport_probe <server|client> <host> <port> <test-key> "
-			L"[--withhold-ready|--withhold-viewer-ready|--fallback-ready|--fallback-ack=proxy-port]\n";
+			L"[--withhold-ready|--withhold-viewer-ready|--fallback-ready|--fallback-ack=proxy-port|--lease-hold=seconds]\n";
 		return 1;
 	}
 	const bool withholdReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-ready";
@@ -383,10 +386,15 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	const std::wstring option = argumentCount == 6 ? arguments[5] : L"";
 	const std::wstring ackPrefix = L"--fallback-ack=";
 	const bool fallbackAck = option.compare(0, ackPrefix.size(), ackPrefix) == 0;
+	const std::wstring leasePrefix = L"--lease-hold=";
+	const bool testLease = option.compare(0, leasePrefix.size(), leasePrefix) == 0;
+	std::uint16_t leaseHoldSeconds = 0;
+	if (testLease && (!ParsePort(option.c_str() + leasePrefix.size(), &leaseHoldSeconds) || leaseHoldSeconds > 120))
+		return 1;
 	std::uint16_t proxyPort = 0;
 	if (fallbackAck && !ParsePort(option.c_str() + ackPrefix.size(), &proxyPort))
 		return 1;
-	if (argumentCount == 6 && !withholdReady && !withholdViewerReady && !fallbackReady && !fallbackAck)
+	if (argumentCount == 6 && !withholdReady && !withholdViewerReady && !fallbackReady && !fallbackAck && !testLease)
 		return 1;
 
 	remote::RDSRelayRole role;
@@ -442,6 +450,29 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		const bool suppressReady = withholdReady || (fallbackReady && role == remote::RDSRelayRole::ClientRelayRole);
 		bool transportReady = StartTestKcpTransport(
 			&connection, &observer, offer, suppressReady, &readiness, &kcpSession);
+		if (transportReady && testLease)
+		{
+			bool renewed = false;
+			bool leaseFailed = false;
+			const auto holdDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(leaseHoldSeconds);
+			if (!WaitWithMessages([&]() {
+				const auto lease = observer.readyMessage(remote::RDSRelayMessageType::DataLeaseRelayMessageType);
+				if (!lease.empty())
+				{
+					leaseFailed = kcpSession.renewLease(lease) != ERROR_SUCCESS;
+					renewed = !leaseFailed;
+				}
+				return std::chrono::steady_clock::now() >= holdDeadline && renewed && !leaseFailed;
+			}, [&]() {
+				return leaseFailed || observer.hasFailed()
+					|| kcpSession.state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState;
+			}, std::chrono::seconds(leaseHoldSeconds + 2))
+				|| static_cast<std::int64_t>(std::time(nullptr)) < offer.expiresAtUnix)
+			{
+				return 17;
+			}
+			std::wcerr << L"KCP lease renewed beyond original route expiration.\n";
+		}
 		if (transportReady && fallbackAck)
 		{
 			const std::array<std::uint8_t, 8> unacknowledgedData = {1, 2, 3, 4, 5, 6, 7, 8};

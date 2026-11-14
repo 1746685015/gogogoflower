@@ -443,6 +443,52 @@ bool TestBlockedBindingTimesOut()
 	return server.lastError() == WSAETIMEDOUT;
 }
 
+bool TestLeaseRenewal()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	serverOffer.expiresAtUnix = static_cast<std::int64_t>(std::time(nullptr)) + 3;
+	clientOffer.expiresAtUnix = serverOffer.expiresAtUnix;
+	RDSFakeKturn relay;
+	if (relay.start(&serverOffer, &clientOffer) != ERROR_SUCCESS)
+		return false;
+	remote::RDSKcpUdpSession server;
+	remote::RDSKcpUdpSession client;
+	if (server.start(serverOffer) != ERROR_SUCCESS || client.start(clientOffer) != ERROR_SUCCESS
+		|| !WaitForActive(&server, &client))
+	{
+		return false;
+	}
+	std::vector<std::uint8_t> lease(serverOffer.routeId.begin(), serverOffer.routeId.end());
+	const auto renewedExpiration = static_cast<std::uint64_t>(serverOffer.expiresAtUnix + 60);
+	for (const auto field : {serverOffer.generation, renewedExpiration})
+	{
+		for (int shift = 56; shift >= 0; shift -= 8)
+			lease.push_back(static_cast<std::uint8_t>(field >> shift));
+	}
+	for (const std::size_t offset : {0U, 16U, 24U})
+	{
+		auto corrupted = lease;
+		corrupted[offset] ^= 0x80;
+		if (server.renewLease(corrupted) == ERROR_SUCCESS)
+			return false;
+	}
+	auto truncated = lease;
+	truncated.pop_back();
+	if (server.renewLease(truncated) == ERROR_SUCCESS || server.renewLease(lease) != ERROR_SUCCESS
+		|| client.renewLease(lease) != ERROR_SUCCESS || server.renewLease(lease) != ERROR_SUCCESS)
+	{
+		return false;
+	}
+	while (static_cast<std::int64_t>(std::time(nullptr)) <= serverOffer.expiresAtUnix)
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	const std::vector<std::uint8_t> message = {4, 3, 2, 1};
+	const bool survived = server.write(message.data(), message.size()) == ERROR_SUCCESS
+		&& ReceiveExact(&client, message);
+	server.stop();
+	return survived && server.renewLease(lease) == ERROR_INVALID_STATE;
+}
+
 bool TestIdleAndAcknowledgementTimeout()
 {
 	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
@@ -452,6 +498,7 @@ bool TestIdleAndAcknowledgementTimeout()
 		return false;
 	remote::RDSKcpUdpSessionConfiguration configuration;
 	configuration.acknowledgementTimeoutMilliseconds = 300;
+	configuration.keepaliveIntervalMilliseconds = 50;
 	remote::RDSKcpUdpSession server(configuration);
 	remote::RDSKcpUdpSession client(configuration);
 	remote::RDSAeadKeyMaterial serverKeys;
@@ -463,9 +510,10 @@ bool TestIdleAndAcknowledgementTimeout()
 	{
 		return false;
 	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	std::this_thread::sleep_for(std::chrono::milliseconds(700));
 	if (server.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
-		|| client.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+		|| client.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		|| server.metrics().sentDatagrams < 3 || client.metrics().receivedDatagrams < 3)
 	{
 		return false;
 	}
@@ -489,7 +537,8 @@ bool TestIdleAndAcknowledgementTimeout()
 
 int main()
 {
-	if (!TestRealUdpKcpStream() || !TestBlockedBindingTimesOut() || !TestIdleAndAcknowledgementTimeout())
+	if (!TestRealUdpKcpStream() || !TestBlockedBindingTimesOut()
+		|| !TestIdleAndAcknowledgementTimeout() || !TestLeaseRenewal())
 	{
 		std::cerr << "Real UDP/KCP session test failed.\n";
 		return 1;

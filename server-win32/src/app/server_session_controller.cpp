@@ -775,6 +775,20 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	if (connection == nullptr || connection != m_connection || status == nullptr
 		|| requestId == 0)
 		return E_INVALIDARG;
+	if (messageType == RDSRelayMessageType::DataLeaseRelayMessageType)
+	{
+		RDSKcpUdpSession *session = nullptr;
+		const auto participant = m_participants.find(sessionId);
+		const auto pending = m_pendingTransports.find(sessionId);
+		if (participant != m_participants.end())
+			session = participant->second.kcpSession.get();
+		else if (pending != m_pendingTransports.end())
+			session = pending->second.session.get();
+		if (session == nullptr)
+			return E_PENDING;
+		const int result = session->renewLease(payload);
+		return result == ERROR_SUCCESS ? S_FALSE : HRESULT_FROM_WIN32(result);
+	}
 	if (IsKeyExchangeMessage(messageType))
 		return handleKeyExchangeMessage(
 			connection,

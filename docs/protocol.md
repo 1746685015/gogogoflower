@@ -72,6 +72,7 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 52 | STREAMING | Server → Relay → Client | 52 字节；确认该 attendee 已获 VIEW，magic=`RSS2` |
 | 53 | TRANSPORT_RESTART | Endpoint → Relay | 4 字节：version=1、TLS/TCP=1、reason=1..4、reserved=0；头部为旧 session |
 | 54 | SESSION_RESET | Relay → 两端 | restart 的 4 字节 + 新 session ID 16 字节；随后发送新 `PAIR_OK` |
+| 55 | DATA_LEASE | Relay → 两端 | 32 字节，route ID 16、generation BE64、到期 Unix 秒 BE64，关联当前 session |
 
 错误 JSON 当前包含 `Code` 和 `Message`。错误内容不得回显 token、invitation 或 tunnel payload。
 
@@ -95,6 +96,7 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 7 | `TRANSPORT_READY` | 双方确认 KCP 就绪后才能启动 RDP；支持单 session 关闭 |
 | 8 | `STREAM_STARTUP` | Viewer 实际认证与 Server 观看权限确认屏障 |
 | 9 | `TRANSPORT_RESTART` | 撤销旧 KCP route，以新 session 重建 TLS/TCP RDP |
+| 10 | `DATA_LEASE` | 控制心跳续租当前 KCP route，双方更新有效期 |
 
 端点必须至少提供 bits 2、3、4、7、8，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
 registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有的 `TLS_TCP_FALLBACK`；无共同 transport
@@ -109,6 +111,13 @@ registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有�
 之前发送 `SESSION_RESET`。同一 Viewer 的转发与重建串行，其他 Viewer 独立。旧 session 消息全部拒绝。
 两端清理旧权限/任务，新 Viewer 重新经过认证和 `VIEWER_READY/STREAMING`，控制权必须重新批准。
 恢复等待有 15 秒上限；强制 KCP 或协商拒绝则关闭该 Viewer。此过程会重建桌面会话，不保证无感迁移。
+
+双方提供 `DATA_LEASE` 时，Client 的当前 session 心跳可在半个 TTL 后续租已激活 route。
+心跳间隔按初始 TTL 的三分之一计算，范围为 1–30 秒。Relay 向双方发送同一 route/generation 的
+新期限。端点拒绝错误上下文、过期值和已停止 worker 的续租。UDP 数据不能续租，控制连接断开仍撤销 route。
+续租保持现有数据密钥，独立的 key epoch 轮换仍待实现。
+KCP worker 默认每 15 秒重发当前认证 HELLO，为已绑定来源维持 NAT 映射。READY 保活响应不会重置
+发送侧 ACK 进展计时。来源地址变化仍会被拒绝，后续需要单独实现重绑定协议。
 
 ### DATA_OFFER v1 payload
 
