@@ -451,6 +451,15 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
 	if (observer.getDataOffer(&offer))
 	{
+		wchar_t testProxy[16] = {};
+		if (role == remote::RDSRelayRole::ClientRelayRole
+			&& GetEnvironmentVariableW(L"RDS_TEST_UDP_PROXY", testProxy, 16) != 0)
+		{
+			std::uint16_t testPort = 0;
+			if (!ParsePort(testProxy, &testPort))
+				return 9;
+			offer.address = "127.0.0.1:" + std::to_string(testPort);
+		}
 		if (fallbackAck && role == remote::RDSRelayRole::ClientRelayRole)
 			offer.address = "127.0.0.1:" + std::to_string(proxyPort);
 		const bool suppressReady = withholdReady || (fallbackReady && role == remote::RDSRelayRole::ClientRelayRole);

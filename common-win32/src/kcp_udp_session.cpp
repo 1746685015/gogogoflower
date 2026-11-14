@@ -160,7 +160,7 @@ RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	, pollIntervalMilliseconds(10)
 	, bindingTimeoutMilliseconds(15000)
 	, acknowledgementTimeoutMilliseconds(15000)
-	, keepaliveIntervalMilliseconds(15000)
+	, keepaliveIntervalMilliseconds(5000)
 {
 }
 
@@ -720,6 +720,24 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::receivePackets(
 		std::vector<std::uint8_t> packet(
 			buffer.begin(),
 			buffer.begin() + received);
+		RDSUdpEnvelope envelope;
+		if (DecodeUdpEnvelope(packet, &envelope) == RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
+			&& envelope.type == RDSUdpPacketType::RebindChallengeUdpPacketType)
+		{
+			std::vector<std::uint8_t> proof;
+			if (BuildDataRebindProof(m_offer, envelope, &proof)
+				== RDSDataPlaneAuthResult::SuccessDataPlaneAuthResult)
+			{
+				const int result = sendPacket(socketValue, proof);
+				if (result != ERROR_SUCCESS)
+					return result;
+			}
+			else
+			{
+				m_rejectedDatagrams.fetch_add(1);
+			}
+			continue;
+		}
 		if (channel->inputPacket(packet)
 			!= RDSKcpChannelResult::SuccessKcpChannelResult)
 		{

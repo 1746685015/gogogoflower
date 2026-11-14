@@ -5,7 +5,7 @@
 - 当前 transport 依赖 Windows 10+ 的 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`；Windows 7 兼容路径尚未实现。
 - Relay 已支持一个 Server 多 Client；当前自动验收上限为两个 Viewer，尚未执行更大规模压力测试。
 - Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；KCP 建立失败或 worker 错误可受控重建
-  TLS/TCP 会话，绑定和持续无 ACK 默认 15 秒超时；控制连接自身的自动重连和 NAT 恢复尚未实现。
+  TLS/TCP 会话，绑定和持续无 ACK 默认 15 秒超时；UDP 映射变化已支持认证重绑定，控制连接自动重连仍待实现。
 - Relay/kturn 已有单进程全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证失败和单 UDP Route
   令牌桶限制；同一 NAT 用户会共享 IP 配额，且尚无跨实例共享配额、可信代理来源传递、设备维度限速和
   真实公网容量曲线。

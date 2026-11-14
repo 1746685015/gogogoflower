@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,19 +29,41 @@ func loopbackAddress(value string) (*net.UDPAddr, error) {
 	return address, nil
 }
 
-func runProxy(ctx context.Context, front *net.UDPConn, back *net.UDPConn, dropData bool) error {
+func runProxy(ctx context.Context, front *net.UDPConn, back *net.UDPConn, dropData bool, rebindAfter time.Duration) error {
 	defer front.Close()
 	defer back.Close()
-	stop := context.AfterFunc(ctx, func() {
+	var alternate *net.UDPConn
+	if rebindAfter > 0 {
+		var err error
+		alternate, err = net.DialUDP("udp", nil, back.RemoteAddr().(*net.UDPAddr))
+		if err != nil {
+			return err
+		}
+		defer alternate.Close()
+	}
+	closeSockets := func() {
 		_ = front.Close()
 		_ = back.Close()
+		if alternate != nil {
+			_ = alternate.Close()
+		}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		closeSockets()
 	})
 	defer stop()
 	var mutex sync.Mutex
 	var client *net.UDPAddr
-	results := make(chan error, 2)
-	for _, upstream := range []bool{false, true} {
-		go func(upstream bool) {
+	var rebound atomic.Bool
+	started := time.Now()
+	readers := []*net.UDPConn{front, back}
+	if alternate != nil {
+		readers = append(readers, alternate)
+	}
+	results := make(chan error, len(readers))
+	for _, reader := range readers {
+		go func(reader *net.UDPConn) {
+			upstream := reader == front
 			buffer := make([]byte, dataplane.MaximumDatagramSize+1)
 			for {
 				var count int
@@ -49,7 +72,7 @@ func runProxy(ctx context.Context, front *net.UDPConn, back *net.UDPConn, dropDa
 				if upstream {
 					count, source, err = front.ReadFromUDP(buffer)
 				} else {
-					count, err = back.Read(buffer)
+					count, err = reader.Read(buffer)
 				}
 				if err != nil {
 					results <- err
@@ -73,8 +96,18 @@ func runProxy(ctx context.Context, front *net.UDPConn, back *net.UDPConn, dropDa
 					continue
 				}
 				if upstream {
-					_, err = back.Write(buffer[:count])
+					if alternate != nil && time.Since(started) >= rebindAfter && rebound.CompareAndSwap(false, true) {
+						fmt.Println("Test UDP proxy rebound")
+					}
+					writer := back
+					if rebound.Load() {
+						writer = alternate
+					}
+					_, err = writer.Write(buffer[:count])
 				} else {
+					if (reader == alternate) != rebound.Load() {
+						continue
+					}
 					_, err = front.WriteToUDP(buffer[:count], destination)
 				}
 				if err != nil {
@@ -82,12 +115,13 @@ func runProxy(ctx context.Context, front *net.UDPConn, back *net.UDPConn, dropDa
 					return
 				}
 			}
-		}(upstream)
+		}(reader)
 	}
 	firstError := <-results
-	_ = front.Close()
-	_ = back.Close()
-	<-results
+	closeSockets()
+	for index := 1; index < len(readers); index++ {
+		<-results
+	}
 	if ctx.Err() != nil || errors.Is(firstError, net.ErrClosed) {
 		return nil
 	}
@@ -98,6 +132,7 @@ func main() {
 	listen := flag.String("address", "127.0.0.1:39202", "loopback UDP listener")
 	target := flag.String("target", "127.0.0.1:39201", "loopback kturn UDP listener")
 	dropData := flag.Bool("drop-data", false, "drop DATA while forwarding authenticated HELLO/READY")
+	rebindAfter := flag.Duration("rebind-after", 0, "change the upstream NAT mapping after this duration")
 	flag.Parse()
 	frontAddress, err := loopbackAddress(*listen)
 	if err != nil {
@@ -121,7 +156,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	fmt.Println("Test UDP proxy ready")
-	if err := runProxy(ctx, front, back, *dropData); err != nil {
+	if err := runProxy(ctx, front, back, *dropData, *rebindAfter); err != nil {
 		log.Fatal(err)
 	}
 }

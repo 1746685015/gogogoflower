@@ -166,4 +166,35 @@ RDSDataPlaneAuthResult VerifyDataReady(
 		: RDSDataPlaneAuthResult::AuthenticationFailedDataPlaneAuthResult;
 }
 
+RDSDataPlaneAuthResult BuildDataRebindProof(
+	const RDSDataOffer &offer,
+	const RDSUdpEnvelope &challenge,
+	std::vector<std::uint8_t> *packet)
+{
+	if (packet == nullptr)
+		return RDSDataPlaneAuthResult::InvalidArgumentDataPlaneAuthResult;
+	packet->clear();
+	if (challenge.type != RDSUdpPacketType::RebindChallengeUdpPacketType
+		|| challenge.flags != 0 || challenge.routeId != offer.routeId
+		|| challenge.generation != offer.generation || challenge.sequence == 0
+		|| challenge.payload.size() != DATA_HELLO_PAYLOAD_SIZE
+		|| challenge.payload[0] != static_cast<std::uint8_t>(offer.role)
+		|| IsAllZero(challenge.payload.data() + 1, DATA_PLANE_NONCE_SIZE))
+	{
+		return RDSDataPlaneAuthResult::InvalidPacketDataPlaneAuthResult;
+	}
+	std::vector<std::uint8_t> expected;
+	const auto result = BuildAuthenticatedPacket(offer, RDSUdpPacketType::RebindChallengeUdpPacketType,
+		challenge.payload.data(), DATA_HELLO_PREFIX_SIZE, challenge.sequence, &expected);
+	if (result != RDSDataPlaneAuthResult::SuccessDataPlaneAuthResult)
+		return result;
+	if (!ConstantTimeEqual(expected.data() + UDP_ENVELOPE_HEADER_SIZE + DATA_HELLO_PREFIX_SIZE,
+		challenge.payload.data() + DATA_HELLO_PREFIX_SIZE, DATA_PLANE_MAC_SIZE))
+	{
+		return RDSDataPlaneAuthResult::AuthenticationFailedDataPlaneAuthResult;
+	}
+	return BuildAuthenticatedPacket(offer, RDSUdpPacketType::RebindProofUdpPacketType,
+		challenge.payload.data(), DATA_HELLO_PREFIX_SIZE, challenge.sequence, packet);
+}
+
 } // namespace remote

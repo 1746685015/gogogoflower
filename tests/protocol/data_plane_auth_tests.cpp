@@ -92,6 +92,34 @@ bool TestReadyAuthentication()
 		== remote::RDSDataPlaneAuthResult::AuthenticationFailedDataPlaneAuthResult;
 }
 
+bool TestRebindAuthentication()
+{
+	// Independently generated with Python hmac/struct and shared with the Go implementation.
+	const auto packet = DecodeHex("5244553201040000002c0031000102030405060708090a0b0c0d0e0f"
+		"01020304050607080000000000000009020102030405060708090a0b0c0d0e0f10"
+		"8b93400acbec45504ff8b8512302ab6aed3a74ba4f0b77b152de2af1d559f018");
+	const auto expected = DecodeHex("5244553201050000002c0031000102030405060708090a0b0c0d0e0f"
+		"01020304050607080000000000000009020102030405060708090a0b0c0d0e0f10"
+		"f575cc96bbce9affc9489b51d30a237cb91dff554414a62d8e4ca1f9e17c7533");
+	remote::RDSUdpEnvelope challenge;
+	std::vector<std::uint8_t> proof;
+	if (remote::DecodeUdpEnvelope(packet, &challenge) != remote::RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
+		|| remote::BuildDataRebindProof(TestOffer(), challenge, &proof)
+			!= remote::RDSDataPlaneAuthResult::SuccessDataPlaneAuthResult || proof != expected)
+	{
+		return false;
+	}
+	challenge.payload[1] ^= 1;
+	if (remote::BuildDataRebindProof(TestOffer(), challenge, &proof)
+		!= remote::RDSDataPlaneAuthResult::AuthenticationFailedDataPlaneAuthResult || !proof.empty())
+	{
+		return false;
+	}
+	challenge.generation++;
+	return remote::BuildDataRebindProof(TestOffer(), challenge, &proof)
+		== remote::RDSDataPlaneAuthResult::InvalidPacketDataPlaneAuthResult;
+}
+
 } // namespace
 
 int main()
@@ -104,6 +132,11 @@ int main()
 	if (!TestReadyAuthentication())
 	{
 		std::cerr << "Data-plane ready authentication test failed.\n";
+		return 1;
+	}
+	if (!TestRebindAuthentication())
+	{
+		std::cerr << "Data-plane rebind authentication test failed.\n";
 		return 1;
 	}
 	std::cout << "Data-plane authentication tests passed.\n";

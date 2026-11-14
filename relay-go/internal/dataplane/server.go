@@ -99,6 +99,15 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 	switch envelope.Type {
 	case TypeDataHello:
 		state, err := server.registry.Bind(envelope, source)
+		if errors.Is(err, ErrAddressMismatch) {
+			if server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+				if challenge, challengeErr := server.registry.BeginRebind(envelope, source); challengeErr == nil {
+					_, _ = connection.WriteToUDP(challenge, source)
+				}
+			}
+			server.dropped.Add(1)
+			return
+		}
 		if err != nil {
 			server.dropped.Add(1)
 			return
@@ -112,6 +121,14 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 		if state == ActiveRouteState {
 			server.sendReady(connection, envelope.RouteID, envelope.Sequence)
 		}
+	case TypeRebindProof:
+		if server.registry.CompleteRebind(envelope, source) != nil ||
+			!server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+			server.dropped.Add(1)
+			return
+		}
+		server.bound.Add(1)
+		server.sendReady(connection, envelope.RouteID, envelope.Sequence)
 	case TypeData:
 		peer, err := server.registry.Peer(envelope, source)
 		if err != nil {

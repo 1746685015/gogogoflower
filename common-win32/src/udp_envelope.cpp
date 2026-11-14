@@ -53,7 +53,7 @@ bool IsKnownPacketType(remote::RDSUdpPacketType type)
 	return numericType >= static_cast<std::uint8_t>(
 		remote::RDSUdpPacketType::DataHelloUdpPacketType)
 		&& numericType <= static_cast<std::uint8_t>(
-			remote::RDSUdpPacketType::DataUdpPacketType);
+			remote::RDSUdpPacketType::RebindProofUdpPacketType);
 }
 }
 

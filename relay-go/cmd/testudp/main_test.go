@@ -36,7 +36,7 @@ func TestProxyForwardsHandshakeAndDropsData(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
-			go func() { done <- runProxy(ctx, front, back, drop) }()
+			go func() { done <- runProxy(ctx, front, back, drop, 0) }()
 			defer func() {
 				cancel()
 				select {

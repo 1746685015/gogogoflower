@@ -11,6 +11,7 @@ param(
 	[switch]$WithholdViewerReady,
 	[switch]$FallbackAfterKcpFailure,
 	[switch]$FallbackAfterAckTimeout,
+	[switch]$RebindDataPort,
 	[ValidateRange(1024, 65535)]
 	[int]$ProxyPort = 39202,
 	[ValidateRange(0, 120)]
@@ -24,6 +25,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($RebindDataPort -and (-not $Kcp -or $LeaseHoldSeconds -lt 14 -or $FallbackAfterAckTimeout -or
+	$ProxyPort -eq $DataPort))
+{
+	throw "NAT rebinding requires KCP, a distinct proxy port and a lease hold of at least 14 seconds."
+}
 if ($WildcardDataListener -and -not $Kcp)
 {
 	throw "WildcardDataListener requires KCP."
@@ -93,7 +99,7 @@ try
 	{
 		throw "Go Relay build failed with exit code $LASTEXITCODE."
 	}
-	if ($FallbackAfterAckTimeout)
+	if ($FallbackAfterAckTimeout -or $RebindDataPort)
 	{
 		& $goCommand.Source build -o $proxyExecutable ./cmd/testudp
 		if ($LASTEXITCODE -ne 0)
@@ -116,6 +122,7 @@ $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
 $previousTransportMode = $env:RDS_TRANSPORT_MODE
 $previousRdpBackend = $env:RDS_RDP_BACKEND
+$previousTestProxy = $env:RDS_TEST_UDP_PROXY
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
@@ -123,6 +130,10 @@ try
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 	$env:RDS_TRANSPORT_MODE = $TransportMode
 	$env:RDS_RDP_BACKEND = $Backend
+	if ($RebindDataPort)
+	{
+		$env:RDS_TEST_UDP_PROXY = $ProxyPort.ToString()
+	}
 	$relayArguments = @("-address", "127.0.0.1:$Port", "-pair-timeout", "30s")
 	if ($Kcp)
 	{
@@ -154,10 +165,13 @@ try
 	{
 		throw "Go Relay exited before the RDP transport test started."
 	}
-	if ($FallbackAfterAckTimeout)
+	if ($FallbackAfterAckTimeout -or $RebindDataPort)
 	{
+		$proxyArguments = @("-address", "127.0.0.1:$ProxyPort", "-target", "127.0.0.1:$DataPort")
+		if ($RebindDataPort) { $proxyArguments += @("-rebind-after", "3s") }
+		else { $proxyArguments += "-drop-data" }
 		$proxyProcess = Start-Process -FilePath $proxyExecutable `
-			-ArgumentList @("-address", "127.0.0.1:$ProxyPort", "-target", "127.0.0.1:$DataPort", "-drop-data") `
+			-ArgumentList $proxyArguments `
 			-PassThru -WindowStyle Hidden -RedirectStandardOutput $proxyOutput -RedirectStandardError $proxyError
 		Start-Sleep -Milliseconds 300
 		if ($proxyProcess.HasExited)
@@ -288,11 +302,16 @@ try
 			}
 		}
 	}
+	if ($RebindDataPort -and -not (Get-Content -LiteralPath $proxyOutput -Raw).Contains("Test UDP proxy rebound"))
+	{
+		throw "The NAT mapping change was not injected."
+	}
 	$transport = if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
 finally
 {
+	$env:RDS_TEST_UDP_PROXY = $previousTestProxy
 	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
 	{
 		Stop-Process -Id $proxyProcess.Id -Force

@@ -43,6 +43,10 @@ RDSDataPlaneAuthResult BuildDataReady(
 RDSDataPlaneAuthResult VerifyDataReady(
 	const RDSDataOffer &offer,
 	const RDSUdpEnvelope &envelope);
+RDSDataPlaneAuthResult BuildDataRebindProof(
+	const RDSDataOffer &offer,
+	const RDSUdpEnvelope &challenge,
+	std::vector<std::uint8_t> *packet);
 
 } // namespace remote
 

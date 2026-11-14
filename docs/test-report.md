@@ -93,6 +93,7 @@
 | Control admission limits | PASS | 全局/单 IP 同时连接、新连接令牌桶、失败窗口、指数退避、跟踪表硬上限 |
 | Session capacity limits | PASS | 全局/单 Server/单 Client IP session 上限、`CAPACITY_LIMIT`、断开后恢复 |
 | UDP per-route rate limits | PASS | 包/字节双令牌桶、Route 隔离、状态上限、超额丢弃统计 |
+| Authenticated NAT rebinding | PASS | Go/C++ 与 Python HMAC 向量一致，证明包必须来自被挑战地址；旧来源/重放/过期/撤销拒绝。真实 UDP 代理换端口后仍通过原 KCP session 完成 RDP 认证 |
 
 ## 结果解释
 

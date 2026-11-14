@@ -76,6 +76,7 @@ type ReadyTarget struct {
 type endpointBinding struct {
 	key     [32]byte
 	address *net.UDPAddr
+	rebind  rebindChallenge
 }
 
 func NewRegistry() *Registry {
@@ -408,7 +409,7 @@ func (registry *Registry) newRouteID() ([16]byte, error) {
 }
 
 func verifyHello(envelope Envelope, currentRoute *route) (EndpointRole, error) {
-	if len(envelope.Payload) != helloPayloadSize || envelope.Sequence == 0 {
+	if len(envelope.Payload) != helloPayloadSize || envelope.Sequence == 0 || envelope.Flags != 0 {
 		return 0, ErrInvalidHello
 	}
 	role := EndpointRole(envelope.Payload[0])
