@@ -95,6 +95,18 @@ target_compile_options(transport_policy_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(transport_policy_tests PRIVATE remote_relay)
 add_test(NAME transport_policy_tests COMMAND transport_policy_tests)
 
+add_executable(invitation_xml_tests tests/protocol/invitation_xml_tests.cpp)
+target_compile_definitions(invitation_xml_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(invitation_xml_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(invitation_xml_tests PRIVATE remote_relay remote_common)
+add_test(NAME invitation_xml_tests COMMAND invitation_xml_tests)
+
+add_executable(loopback_bridge_tests tests/protocol/loopback_bridge_tests.cpp)
+target_compile_definitions(loopback_bridge_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(loopback_bridge_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(loopback_bridge_tests PRIVATE remote_relay)
+add_test(NAME loopback_bridge_tests COMMAND loopback_bridge_tests)
+
 add_executable(rdp_viewer_events_tests tests/protocol/rdp_viewer_events_tests.cpp)
 target_compile_definitions(rdp_viewer_events_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(rdp_viewer_events_tests PRIVATE /W4 /permissive- /utf-8)

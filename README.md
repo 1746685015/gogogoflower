@@ -81,6 +81,10 @@ Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝�
 Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 KCP 时不允许 TCP 降级。
 降级会重建 RDP 会话，并重新申请控制授权。绑定失败或持续无 ACK 默认 15 秒超时，网络切换恢复尚待完成。
 
+`RDS_RDP_BACKEND=direct|loopback` 选择本机 RDP 接入方式，默认 `direct`。Loopback 使用临时回环端口、
+进程归属校验和受限 XML DOM，复现老师的本地 TCP 桥接流程。两种后端共用 TLS/KCP、认证和权限状态机。
+可运行 `tools/test-rdp-transport-integration.ps1 -Backend loopback [-Kcp]` 验证。
+
 ## 构建 Windows 原型
 
 要求 Visual Studio 2022 C++ 桌面工具、Windows SDK 与 CMake 3.23+：

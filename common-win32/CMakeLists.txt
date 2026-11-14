@@ -23,10 +23,12 @@ add_library(remote_relay STATIC
 	src/file_transfer.cpp
 	src/hello_negotiation.cpp
 	src/hkdf_sha256.cpp
+	src/invitation_xml.cpp
 	src/key_exchange.cpp
 	src/kcp_adapter.cpp
 	src/kcp_channel.cpp
 	src/kcp_udp_session.cpp
+	src/loopback_bridge.cpp
 	src/pairing_token.cpp
 	src/rdp_transport_stream.cpp
 	src/remote_file_browser.cpp
@@ -47,7 +49,7 @@ target_include_directories(remote_relay
 
 target_compile_definitions(remote_relay PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Ncrypt Secur32 Ws2_32 PRIVATE kcp_vendor)
+target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Iphlpapi Ncrypt Ole32 OleAut32 Secur32 Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
 	src/file_task_controller.cpp

@@ -98,8 +98,10 @@ private:
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_pendingReads;
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_readyReads;
 	std::deque<RDSWriteRequest> m_pendingWrites;
+	std::size_t m_pendingWriteBytes;
 	std::thread m_worker;
 	bool m_open;
+	bool m_acceptingData;
 	bool m_shutdown;
 	std::atomic<std::uint64_t> m_bytesSent;
 	std::atomic<std::uint64_t> m_bytesReceived;

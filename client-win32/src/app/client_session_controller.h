@@ -21,6 +21,7 @@
 #include "remote/file_task_controller.h"
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
+#include "remote/loopback_bridge.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
 #include "remote/transport_readiness.h"
@@ -101,6 +102,8 @@ private:
 	RDSRelayConnection *m_connection;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
+	bool m_loopback;
+	std::unique_ptr<RDSLoopbackBridge> m_bridge;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;
 	RDSKcpUdpSessionState m_reportedKcpState;
 	RDSTransportReadiness m_transportReadiness;

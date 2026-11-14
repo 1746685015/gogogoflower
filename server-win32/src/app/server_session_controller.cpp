@@ -8,6 +8,8 @@
 
 #include "app/server_session_controller.h"
 
+#include "remote/invitation_xml.h"
+
 #include <windows.h>
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -228,6 +230,7 @@ RDSServerSessionController::RDSServerSessionController()
 	: m_sessionHost(nullptr)
 	, m_connection(nullptr)
 	, m_sharing()
+	, m_loopback(false)
 	, m_participants()
 	, m_pendingSecureSessions()
 	, m_pendingTransports()
@@ -264,6 +267,8 @@ RDSServerSessionController::~RDSServerSessionController()
 HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 {
 	if (sessionHost == nullptr)
+		return E_INVALIDARG;
+	if (!LoadLoopbackBackend(&m_loopback))
 		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
 	HRESULT result = m_sharing.init();
@@ -326,6 +331,10 @@ HRESULT RDSServerSessionController::openParticipant(
 	std::vector<std::uint8_t> invitation;
 	const std::wstring participantName = ParticipantName(sessionId);
 	result = m_sharing.createInvitation(participantName, &connectionString);
+	std::uint16_t localPort = 0;
+	std::wstring localAddress;
+	if (SUCCEEDED(result) && m_loopback)
+		result = GetInvitationTcpEndpoint(connectionString, &localAddress, &localPort);
 	if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
 		result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	ClearSensitiveString(&connectionString);
@@ -354,10 +363,16 @@ HRESULT RDSServerSessionController::openParticipant(
 		result = E_OUTOFMEMORY;
 	if (SUCCEEDED(result))
 	{
-		result = m_sharing.connectUsingTransportStream(
-			participant.stream.Get(),
-			participant.name,
-			participant.name);
+		if (m_loopback)
+		{
+			participant.bridge = std::make_unique<RDSLoopbackBridge>();
+			result = participant.bridge->connect(participant.stream.Get(), localAddress, localPort);
+		}
+		else
+		{
+			result = m_sharing.connectUsingTransportStream(
+				participant.stream.Get(), participant.name, participant.name);
+		}
 	}
 	if (SUCCEEDED(result))
 	{
@@ -642,6 +657,8 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	if (participant == m_participants.end())
 		return false;
 	const bool controllerDisconnected = m_controllerSessionId == sessionId;
+	if (participant->second.bridge)
+		participant->second.bridge->stop();
 	if (participant->second.stream)
 	{
 		participant->second.stream->abort(
@@ -1460,6 +1477,11 @@ void RDSServerSessionController::stop()
 	m_commandCanReply.store(false);
 	if (m_commandWorker.joinable())
 		m_commandWorker.join();
+	for (auto &participant : m_participants)
+	{
+		if (participant.second.bridge)
+			participant.second.bridge->stop();
+	}
 	m_sharing.close();
 	for (auto &participant : m_participants)
 	{
@@ -1615,6 +1637,15 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 		for (auto &participant : m_participants)
 		{
+			if (participant.second.bridge && FAILED(participant.second.bridge->result()))
+			{
+				const RDSRelaySessionId sessionId = participant.first;
+				m_connection->closeSession(sessionId);
+				onParticipantDisconnected(sessionId);
+				*status = ParticipantName(sessionId) + L" [Loopback Failed] Local RDP bridge closed.";
+				*nextButtonLabel = L"Approve request";
+				return S_OK;
+			}
 			if (participant.second.kcpSession
 				&& participant.second.kcpSession->state() == RDSKcpUdpSessionState::FailedKcpUdpSessionState)
 			{

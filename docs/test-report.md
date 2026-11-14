@@ -25,10 +25,10 @@
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Release build | PASS | probes、协议/连接库、Client/Server UI |
-| x64 Debug CTest | PASS | 25/25；含 Viewer 事件和 transport/restart 上下文校验 |
-| x86 Debug CTest | PASS | 25/25；与 x64 相同测试集合 |
-| x64 Release CTest | PASS | 25/25；与 Debug 相同测试集合 |
-| x86 Release CTest | PASS | 25/25；与 Debug 相同测试集合 |
+| x64 Debug CTest | PASS | 27/27；含 Viewer 事件和 transport/restart 上下文校验 |
+| x86 Debug CTest | PASS | 27/27；与 x64 相同测试集合 |
+| x64 Release CTest | PASS | 27/27；与 Debug 相同测试集合 |
+| x86 Release CTest | PASS | 27/27；与 Debug 相同测试集合 |
 | x64 Viewer COM probe | PASS | exit 0 |
 | x64 Sharing/Open/invitation probe | PASS | exit 0，未输出 invitation |
 | x64 loopback Viewer Connect probe | PASS | exit 0 |
@@ -55,6 +55,8 @@
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
 | Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |
 | RDP transport unit | PASS | buffer、待定/缓冲读取、异步完成和关闭契约 |
+| Loopback backend | PASS | XML/DTD/端口校验、拒绝其他进程抢连、150 KiB 桥接、幂等关闭；真实 RDP 的 TLS/TCP、KCP、无 ACK 降级 |
+| RDP resource limits | PASS | 1 MiB 单 buffer、2 MiB 接收/待发队列、32 个待处理请求，超额拒绝或关闭对应 stream |
 | Relay invitation authorization | PASS | Server 转发；Client 伪造返回 `NOT_AUTHORIZED` |
 | RDP transport integration | PASS | 独立进程双向交换真实 RDP 会话字节并优雅关闭 |
 | Client/Server RDP UI integration | PASS | Viewer ActiveX、参与者、授权/暂停、连续三轮重连 |

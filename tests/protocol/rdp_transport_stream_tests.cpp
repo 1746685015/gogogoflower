@@ -174,9 +174,46 @@ bool TestValidation()
 	IRDPSRAPITransportStreamBuffer *buffer = nullptr;
 	return stream
 		&& stream->AllocBuffer(0, &buffer) == E_INVALIDARG
+		&& stream->AllocBuffer(1024 * 1024 + 1, &buffer) == E_INVALIDARG
 		&& stream->AllocBuffer(8, nullptr) == E_POINTER
 		&& stream->ReadBuffer(nullptr) == E_POINTER
 		&& stream->Open(nullptr) == E_POINTER;
+}
+
+bool TestQueueLimits()
+{
+	auto stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(nullptr, remote::RDSRelaySessionId());
+	auto events = Microsoft::WRL::Make<RDSStreamEvents>();
+	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> buffer;
+	if (!stream || !events || FAILED(stream->Open(events.Get()))
+		|| FAILED(stream->AllocBuffer(8, buffer.GetAddressOf())))
+	{
+		return false;
+	}
+	for (int index = 0; index < 32; ++index)
+	{
+		if (FAILED(stream->ReadBuffer(buffer.Get())))
+			return false;
+	}
+	if (stream->ReadBuffer(buffer.Get()) != HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW))
+		return false;
+	stream->Close();
+	if (FAILED(stream->Open(events.Get())))
+		return false;
+	stream->onRelayData(std::vector<std::uint8_t>(2 * 1024 * 1024, 42));
+	stream->onRelayData({1});
+	if (events->closeCount() != 1
+		|| stream->ReadBuffer(buffer.Get()) != HRESULT_FROM_WIN32(ERROR_INVALID_STATE))
+	{
+		return false;
+	}
+	// Closed streams discard late relay data and can be explicitly opened with fresh queues.
+	stream->onRelayData({2});
+	if (FAILED(stream->Open(events.Get())) || FAILED(stream->ReadBuffer(buffer.Get())))
+		return false;
+	stream->onRelayData({3});
+	return events->waitForRead(std::chrono::seconds(2))
+		&& events->receivedData() == std::vector<std::uint8_t>({3}) && events->closeCount() == 1;
 }
 }
 
@@ -196,6 +233,11 @@ int main()
 	{
 		std::cerr << "RDP transport validation test failed.\n";
 		return 3;
+	}
+	if (!TestQueueLimits())
+	{
+		std::cerr << "RDP transport queue limit test failed.\n";
+		return 4;
 	}
 	std::cout << "RDP transport stream tests passed.\n";
 	return 0;

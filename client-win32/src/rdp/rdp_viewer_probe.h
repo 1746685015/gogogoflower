@@ -29,6 +29,7 @@ public:
 	HRESULT init();
 	HRESULT initHosted(HWND parentWindow);
 	HRESULT connect(const std::wstring &connectionString);
+	HRESULT connect(const std::wstring &connectionString, const std::wstring &viewerName);
 	HRESULT setTransportStream(IRDPSRAPITransportStream *stream);
 	HRESULT connectUsingTransportStream(
 		IRDPSRAPITransportStream *stream,

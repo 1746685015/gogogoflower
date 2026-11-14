@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "remote/backup_archive.h"
+#include "remote/invitation_xml.h"
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
 #include "remote/trusted_device_store.h"
@@ -151,6 +152,8 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_connection(nullptr)
 	, m_sessionId()
 	, m_viewer()
+	, m_loopback(false)
+	, m_bridge()
 	, m_kcpSession()
 	, m_reportedKcpState(RDSKcpUdpSessionState::StoppedKcpUdpSessionState)
 	, m_transportReadiness()
@@ -182,6 +185,8 @@ RDSClientSessionController::~RDSClientSessionController()
 HRESULT RDSClientSessionController::initialize(HWND sessionHost)
 {
 	if (sessionHost == nullptr)
+		return E_INVALIDARG;
+	if (!LoadLoopbackBackend(&m_loopback))
 		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
 	return S_OK;
@@ -441,10 +446,22 @@ HRESULT RDSClientSessionController::onInvitation(
 	HRESULT result = m_viewer.initHosted(m_sessionHost);
 	if (SUCCEEDED(result))
 	{
-		result = m_viewer.connectUsingTransportStream(
-			m_stream.Get(),
-			connectionString,
-			ParticipantName(m_sessionId));
+		if (m_loopback)
+		{
+			m_bridge = std::make_unique<RDSLoopbackBridge>();
+			result = m_bridge->listen(m_stream.Get());
+			std::wstring localInvitation;
+			if (SUCCEEDED(result))
+				result = RewriteInvitationForLoopback(connectionString, m_bridge->port(), &localInvitation);
+			if (SUCCEEDED(result))
+				result = m_viewer.connect(localInvitation, ParticipantName(m_sessionId));
+			ClearSensitiveString(&localInvitation);
+		}
+		else
+		{
+			result = m_viewer.connectUsingTransportStream(
+				m_stream.Get(), connectionString, ParticipantName(m_sessionId));
+		}
 	}
 	ClearSensitiveString(&connectionString);
 	return SUCCEEDED(result) ? S_FALSE : result;
@@ -730,6 +747,9 @@ void RDSClientSessionController::stop()
 {
 	m_fileTasks.stop();
 	m_viewer.disconnect();
+	if (m_bridge)
+		m_bridge->stop();
+	m_bridge.reset();
 	if (m_stream)
 	{
 		m_stream->Close();
@@ -855,6 +875,7 @@ HRESULT RDSClientSessionController::updateControlLease(
 	}
 	const RDSViewerConnectionState viewerState = m_viewer.connectionState();
 	if (m_connection != nullptr && (m_transportReadiness.hasExpired(std::chrono::steady_clock::now())
+		|| (m_bridge && FAILED(m_bridge->result()))
 		|| viewerState == RDSViewerConnectionState::FailedViewerConnectionState
 		|| viewerState == RDSViewerConnectionState::ClosedViewerConnectionState))
 	{

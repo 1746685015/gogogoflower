@@ -167,13 +167,18 @@ HRESULT RDSViewerProbe::subscribeEvents()
 
 HRESULT RDSViewerProbe::connect(const std::wstring &connectionString)
 {
+	return connect(connectionString, L"M0Viewer");
+}
+
+HRESULT RDSViewerProbe::connect(const std::wstring &connectionString, const std::wstring &viewerNameText)
+{
 	if (!m_viewer)
 		return CO_E_NOTINITIALIZED;
-	if (connectionString.empty())
+	if (connectionString.empty() || viewerNameText.empty())
 		return E_INVALIDARG;
 
 	RDSScopedBStr invitation(connectionString.c_str());
-	RDSScopedBStr viewerName(L"M0Viewer");
+	RDSScopedBStr viewerName(viewerNameText.c_str());
 	RDSScopedBStr password(L"");
 	if (!invitation.isValid() || !viewerName.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;

@@ -29,6 +29,7 @@
 #include "remote/file_task_controller.h"
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
+#include "remote/loopback_bridge.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
 #include "remote/transport_readiness.h"
@@ -97,6 +98,7 @@ private:
 	{
 		std::wstring name;
 		std::unique_ptr<RDSKcpUdpSession> kcpSession;
+		std::unique_ptr<RDSLoopbackBridge> bridge;
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
 		std::unique_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
@@ -153,6 +155,7 @@ private:
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
 	RDSSharingProbe m_sharing;
+	bool m_loopback;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;

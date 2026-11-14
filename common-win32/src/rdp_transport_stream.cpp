@@ -31,6 +31,10 @@
 
 namespace
 {
+constexpr long MAXIMUM_BUFFER_BYTES = 1024 * 1024;
+constexpr std::size_t MAXIMUM_QUEUED_BYTES = 2 * 1024 * 1024;
+constexpr std::size_t MAXIMUM_QUEUED_REQUESTS = 32;
+
 bool IsTpktPacket(const BYTE *storage, long start, long payloadSize)
 {
 	if (storage == nullptr || start < 0 || payloadSize < 4)
@@ -219,8 +223,10 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 	, m_pendingReads()
 	, m_readyReads()
 	, m_pendingWrites()
+	, m_pendingWriteBytes(0)
 	, m_worker()
 	, m_open(false)
+	, m_acceptingData(true)
 	, m_shutdown(false)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
@@ -240,8 +246,10 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
 	, m_pendingReads()
 	, m_readyReads()
 	, m_pendingWrites()
+	, m_pendingWriteBytes(0)
 	, m_worker()
 	, m_open(false)
+	, m_acceptingData(true)
 	, m_shutdown(false)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
@@ -269,7 +277,7 @@ HRESULT RDSRdpTransportStream::AllocBuffer(
 	if (buffer == nullptr)
 		return E_POINTER;
 	*buffer = nullptr;
-	if (maximumPayload <= 0)
+	if (maximumPayload <= 0 || maximumPayload > MAXIMUM_BUFFER_BYTES)
 		return E_INVALIDARG;
 
 	Microsoft::WRL::ComPtr<RDSRdpTransportBuffer> transportBuffer =
@@ -301,7 +309,7 @@ HRESULT RDSRdpTransportStream::WriteBuffer(IRDPSRAPITransportStreamBuffer *buffe
 		&payloadSize);
 	if (FAILED(result))
 		return result;
-	if (payloadSize == 0)
+	if (payloadSize == 0 || payloadSize > MAXIMUM_BUFFER_BYTES)
 		return E_INVALIDARG;
 
 	RDSWriteRequest request;
@@ -339,6 +347,12 @@ HRESULT RDSRdpTransportStream::WriteBuffer(IRDPSRAPITransportStreamBuffer *buffe
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_open)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		if (m_pendingWrites.size() >= MAXIMUM_QUEUED_REQUESTS
+			|| request.data.size() > MAXIMUM_QUEUED_BYTES - m_pendingWriteBytes)
+		{
+			return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+		}
+		m_pendingWriteBytes += request.data.size();
 		m_pendingWrites.push_back(std::move(request));
 	}
 	m_workAvailable.notify_one();
@@ -354,6 +368,8 @@ HRESULT RDSRdpTransportStream::ReadBuffer(IRDPSRAPITransportStreamBuffer *buffer
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_open || !m_callbacks)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		if (m_pendingReads.size() + m_readyReads.size() >= MAXIMUM_QUEUED_REQUESTS)
+			return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
 		m_pendingReads.emplace_back(buffer);
 		scheduleReadLocked();
 	}
@@ -381,6 +397,7 @@ HRESULT RDSRdpTransportStream::Open(IRDPSRAPITransportStreamEvents *callbacks)
 	}
 	m_callbacks = callbacks;
 	m_open = true;
+	m_acceptingData = true;
 	return S_OK;
 }
 
@@ -388,10 +405,12 @@ HRESULT RDSRdpTransportStream::Close()
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_open = false;
+	m_acceptingData = false;
 	m_callbacks.Reset();
 	m_pendingReads.clear();
 	m_readyReads.clear();
 	m_pendingWrites.clear();
+	m_pendingWriteBytes = 0;
 	m_incomingData.clear();
 	m_workAvailable.notify_all();
 	return S_OK;
@@ -402,11 +421,20 @@ void RDSRdpTransportStream::onRelayData(const std::vector<std::uint8_t> &data)
 	if (data.empty())
 		return;
 
+	bool overflow = false;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		m_incomingData.insert(m_incomingData.end(), data.begin(), data.end());
-		scheduleReadLocked();
+		if (!m_acceptingData)
+			return;
+		overflow = data.size() > MAXIMUM_QUEUED_BYTES - m_incomingData.size();
+		if (!overflow)
+		{
+			m_incomingData.insert(m_incomingData.end(), data.begin(), data.end());
+			scheduleReadLocked();
+		}
 	}
+	if (overflow)
+		closeWithResult(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
 	m_workAvailable.notify_one();
 }
 
@@ -462,6 +490,8 @@ HRESULT RDSRdpTransportStream::completeRead(
 		&payloadSize);
 	if (FAILED(result))
 		return result;
+	if (storageSize == 0)
+		return E_INVALIDARG;
 
 	std::size_t copied = 0;
 	{
@@ -553,6 +583,7 @@ void RDSRdpTransportStream::runWorker()
 			{
 				writeRequest = std::move(m_pendingWrites.front());
 				m_pendingWrites.pop_front();
+				m_pendingWriteBytes -= writeRequest.data.size();
 				hasWriteRequest = true;
 			}
 			else if (m_open && m_kcpSession != nullptr
@@ -610,6 +641,14 @@ void RDSRdpTransportStream::runWorker()
 					&& attempt < 1000;
 				++attempt)
 			{
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					if (!m_open || m_shutdown)
+					{
+						sendResult = ERROR_OPERATION_ABORTED;
+						break;
+					}
+				}
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				sendResult = writeRequest.kcpSession->write(
 					writeRequest.data.data(),
@@ -673,14 +712,14 @@ void RDSRdpTransportStream::closeWithResult(HRESULT result)
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> callbacks;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (!m_open)
-			return;
 		m_open = false;
+		m_acceptingData = false;
 		callbacks = m_callbacks;
 		m_callbacks.Reset();
 		m_pendingReads.clear();
 		m_readyReads.clear();
 		m_pendingWrites.clear();
+		m_pendingWriteBytes = 0;
 		m_incomingData.clear();
 	}
 	m_workAvailable.notify_all();

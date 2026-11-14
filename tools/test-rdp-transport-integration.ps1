@@ -17,6 +17,8 @@ param(
 	[int]$LeaseHoldSeconds = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
+	[ValidateSet("direct", "loopback")]
+	[string]$Backend = "direct",
 	[ValidateRange(1024, 65535)]
 	[int]$DataPort = 39201
 )
@@ -113,12 +115,14 @@ $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
 $previousTransportMode = $env:RDS_TRANSPORT_MODE
+$previousRdpBackend = $env:RDS_RDP_BACKEND
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
 	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 	$env:RDS_TRANSPORT_MODE = $TransportMode
+	$env:RDS_RDP_BACKEND = $Backend
 	$relayArguments = @("-address", "127.0.0.1:$Port", "-pair-timeout", "30s")
 	if ($Kcp)
 	{
@@ -309,4 +313,5 @@ finally
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
 	Restore-RDSEnvironmentVariable -Name "RDS_RELAY_CERT_SHA256" -Value $previousRelayFingerprint
 	Restore-RDSEnvironmentVariable -Name "RDS_TRANSPORT_MODE" -Value $previousTransportMode
+	Restore-RDSEnvironmentVariable -Name "RDS_RDP_BACKEND" -Value $previousRdpBackend
 }

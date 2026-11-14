@@ -27,7 +27,9 @@
 #include "rdp/rdp_sharing_probe.h"
 #include "rdp/rdp_viewer_probe.h"
 #include "remote/com_apartment.h"
+#include "remote/invitation_xml.h"
 #include "remote/kcp_udp_session.h"
+#include "remote/loopback_bridge.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_connection.h"
 #include "remote/transport_readiness.h"
@@ -411,6 +413,9 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 3;
 
 	remote::RDSComApartment apartment(COINIT_APARTMENTTHREADED);
+	bool loopback = false;
+	if (!remote::LoadLoopbackBackend(&loopback))
+		return 1;
 	if (!apartment.isInitialized())
 	{
 		PrintFailure(L"CoInitializeEx", apartment.result());
@@ -442,6 +447,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		kcpConfiguration.acknowledgementTimeoutMilliseconds = 1000;
 	remote::RDSKcpUdpSession kcpSession(kcpConfiguration);
 	remote::RDSTransportReadiness readiness;
+	remote::RDSLoopbackBridge bridge;
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
 	if (observer.getDataOffer(&offer))
 	{
@@ -588,11 +594,15 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 
 	std::wstring connectionString;
+	std::uint16_t localRdpPort = 0;
+	std::wstring localRdpAddress;
 	if (!readiness.beginViewerStartup())
 		return 14;
 	if (role == remote::RDSRelayRole::ServerRelayRole)
 	{
 		result = sharingProbe.createInvitation(&connectionString);
+		if (SUCCEEDED(result) && loopback)
+			result = remote::GetInvitationTcpEndpoint(connectionString, &localRdpAddress, &localRdpPort);
 		std::vector<std::uint8_t> encodedInvitation;
 		if (FAILED(result) || !WideToUtf8(connectionString, &encodedInvitation))
 		{
@@ -632,17 +642,25 @@ int wmain(int argumentCount, wchar_t *arguments[])
 
 	if (role == remote::RDSRelayRole::ServerRelayRole)
 	{
-		result = sharingProbe.connectUsingTransportStream(
-			stream.Get(),
-			L"RelayViewers",
-			L"RelayViewer");
+		result = loopback ? bridge.connect(stream.Get(), localRdpAddress, localRdpPort)
+			: sharingProbe.connectUsingTransportStream(stream.Get(), L"RelayViewers", L"RelayViewer");
 	}
 	else
 	{
-		result = viewerProbe.connectUsingTransportStream(
-			stream.Get(),
-			connectionString,
-			L"RelayViewer");
+		if (loopback)
+		{
+			result = bridge.listen(stream.Get());
+			std::wstring localInvitation;
+			if (SUCCEEDED(result))
+				result = remote::RewriteInvitationForLoopback(connectionString, bridge.port(), &localInvitation);
+			if (SUCCEEDED(result))
+				result = viewerProbe.connect(localInvitation, L"RelayViewer");
+			ClearSensitiveString(&localInvitation);
+		}
+		else
+		{
+			result = viewerProbe.connectUsingTransportStream(stream.Get(), connectionString, L"RelayViewer");
+		}
 	}
 	ClearSensitiveString(&connectionString);
 	if (FAILED(result))
@@ -653,6 +671,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 10;
 	}
 	std::wcerr << L"RDP custom transport accepted.\n";
+	if (loopback)
+		std::wcerr << L"Loopback RDP backend active with process-owned local endpoints.\n";
 
 	bool startupFailed = false;
 	const bool exchangedRdpBytes = WaitWithMessages(
@@ -695,6 +715,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 
 	std::wcerr << L"Disconnecting RDP objects.\n";
 	viewerProbe.disconnect();
+	bridge.stop();
 	std::wcerr << L"Viewer disconnected.\n";
 	if (viewerParent != nullptr)
 		DestroyWindow(viewerParent);
