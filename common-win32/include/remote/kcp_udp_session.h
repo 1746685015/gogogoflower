@@ -13,6 +13,7 @@
 
 #include "remote/aead_codec.h"
 #include "remote/data_offer.h"
+#include "remote/kcp_adapter.h"
 
 namespace remote
 {
@@ -34,6 +35,8 @@ struct RDSKcpUdpSessionConfiguration
 	std::size_t maximumPendingReadBytes;
 	std::uint32_t helloIntervalMilliseconds;
 	std::uint32_t pollIntervalMilliseconds;
+	std::uint32_t bindingTimeoutMilliseconds;
+	std::uint32_t acknowledgementTimeoutMilliseconds;
 };
 
 struct RDSKcpUdpSessionMetrics
@@ -50,6 +53,7 @@ struct RDSKcpUdpSessionMetrics
 	std::uint64_t receivedBytes;
 	std::size_t pendingWriteBytes;
 	std::size_t pendingReadBytes;
+	RDSKcpMetrics kcp;
 };
 
 class RDSKcpUdpSession final

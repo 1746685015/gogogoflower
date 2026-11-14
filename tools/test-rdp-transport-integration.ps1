@@ -6,9 +6,13 @@ param(
 	[ValidateRange(1024, 65535)]
 	[int]$Port = 39200,
 	[switch]$Kcp,
+	[switch]$WildcardDataListener,
 	[switch]$WithholdClientReady,
 	[switch]$WithholdViewerReady,
 	[switch]$FallbackAfterKcpFailure,
+	[switch]$FallbackAfterAckTimeout,
+	[ValidateRange(1024, 65535)]
+	[int]$ProxyPort = 39202,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateRange(1024, 65535)]
@@ -16,6 +20,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($WildcardDataListener -and -not $Kcp)
+{
+	throw "WildcardDataListener requires KCP."
+}
 if ($WithholdClientReady -and -not $Kcp)
 {
 	throw "WithholdClientReady requires the KCP transport."
@@ -27,6 +35,11 @@ if ($WithholdClientReady -and $WithholdViewerReady)
 if ($FallbackAfterKcpFailure -and (-not $Kcp -or $WithholdClientReady -or $WithholdViewerReady -or $TransportMode -ne "auto"))
 {
 	throw "FallbackAfterKcpFailure requires KCP and cannot be combined with another readiness fault."
+}
+if ($FallbackAfterAckTimeout -and (-not $Kcp -or $WithholdClientReady -or $WithholdViewerReady -or
+	$FallbackAfterKcpFailure -or $TransportMode -ne "auto" -or $ProxyPort -eq $DataPort))
+{
+	throw "ACK timeout injection requires automatic KCP, a distinct proxy port and no other fault."
 }
 . (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
@@ -47,6 +60,9 @@ $clientOutput = Join-Path $resultDirectory "client-output.log"
 $clientError = Join-Path $resultDirectory "client-error.log"
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
+$proxyExecutable = Join-Path $resultDirectory "testudp.exe"
+$proxyOutput = Join-Path $resultDirectory "proxy-output.log"
+$proxyError = Join-Path $resultDirectory "proxy-error.log"
 $testKey = "2031425364758697a8b9cadbecfd0e1f2031425364758697a8b9cadbecfd0e1f"
 
 if (-not (Test-Path -LiteralPath $probeExecutable))
@@ -68,6 +84,14 @@ try
 	{
 		throw "Go Relay build failed with exit code $LASTEXITCODE."
 	}
+	if ($FallbackAfterAckTimeout)
+	{
+		& $goCommand.Source build -o $proxyExecutable ./cmd/testudp
+		if ($LASTEXITCODE -ne 0)
+		{
+			throw "UDP fault proxy build failed."
+		}
+	}
 }
 finally
 {
@@ -77,6 +101,7 @@ finally
 $relayProcess = $null
 $serverProcess = $null
 $clientProcess = $null
+$proxyProcess = $null
 $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
@@ -92,6 +117,12 @@ try
 	{
 		$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "127.0.0.1:$DataPort",
 			"-tls-cert", $tlsMaterial.CertificatePath, "-tls-key", $tlsMaterial.PrivateKeyPath)
+		if ($WildcardDataListener)
+		{
+			$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "0.0.0.0:$DataPort",
+				"-data-public-address", "127.0.0.1:$DataPort", "-tls-cert", $tlsMaterial.CertificatePath,
+				"-tls-key", $tlsMaterial.PrivateKeyPath)
+		}
 		# Start-Process joins arguments into one command line; TLS paths may contain spaces.
 		$relayArguments = $relayArguments | ForEach-Object { '"' + $_ + '"' }
 	}
@@ -107,11 +138,26 @@ try
 	{
 		throw "Go Relay exited before the RDP transport test started."
 	}
+	if ($FallbackAfterAckTimeout)
+	{
+		$proxyProcess = Start-Process -FilePath $proxyExecutable `
+			-ArgumentList @("-address", "127.0.0.1:$ProxyPort", "-target", "127.0.0.1:$DataPort", "-drop-data") `
+			-PassThru -WindowStyle Hidden -RedirectStandardOutput $proxyOutput -RedirectStandardError $proxyError
+		Start-Sleep -Milliseconds 300
+		if ($proxyProcess.HasExited)
+		{
+			throw "UDP fault proxy exited before the test."
+		}
+	}
 
 	$serverArguments = @("server", "127.0.0.1", $Port.ToString(), $testKey)
 	if ($FallbackAfterKcpFailure)
 	{
 		$serverArguments += "--fallback-ready"
+	}
+	if ($FallbackAfterAckTimeout)
+	{
+		$serverArguments += "--fallback-ack=$ProxyPort"
 	}
 	$serverProcess = Start-Process `
 		-FilePath $probeExecutable `
@@ -135,6 +181,10 @@ try
 	if ($FallbackAfterKcpFailure)
 	{
 		$clientArguments += "--fallback-ready"
+	}
+	if ($FallbackAfterAckTimeout)
+	{
+		$clientArguments += "--fallback-ack=$ProxyPort"
 	}
 	$clientProcess = Start-Process `
 		-FilePath $probeExecutable `
@@ -188,7 +238,7 @@ try
 		return
 	}
 
-	if ($FallbackAfterKcpFailure)
+	if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout)
 	{
 		foreach ($logPath in @($serverError, $clientError))
 		{
@@ -198,13 +248,21 @@ try
 			{
 				throw "TLS fallback did not replace the session and authenticate the new Viewer."
 			}
+			if ($FallbackAfterAckTimeout -and -not $probeLog.Contains("UDP DATA blackhole detected by ACK timeout"))
+			{
+				throw "The injected UDP blackhole did not trigger ACK timeout."
+			}
 		}
 	}
-	$transport = if ($FallbackAfterKcpFailure) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
+	$transport = if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
 finally
 {
+	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
+	{
+		Stop-Process -Id $proxyProcess.Id -Force
+	}
 	if ($clientProcess -ne $null -and -not $clientProcess.HasExited)
 	{
 		Stop-Process -Id $clientProcess.Id -Force

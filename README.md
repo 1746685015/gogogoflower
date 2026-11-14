@@ -79,7 +79,7 @@ Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝�
 设备维度限流和生产容量数据。
 
 Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 KCP 时不允许 TCP 降级。
-降级会重建 RDP 会话，并重新申请控制授权。持续无 ACK 和网络切换恢复尚待完成。
+降级会重建 RDP 会话，并重新申请控制授权。绑定失败或持续无 ACK 默认 15 秒超时，网络切换恢复尚待完成。
 
 ## 构建 Windows 原型
 

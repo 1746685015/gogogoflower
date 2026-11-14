@@ -55,6 +55,11 @@ func main() {
 		envString("KTURN_DATA_ADDRESS", defaultDataAddress),
 		"UDP data address to listen on",
 	)
+	dataPublicAddress := flag.String(
+		"data-public-address",
+		envString("KTURN_DATA_PUBLIC_ADDRESS", ""),
+		"UDP host:port advertised to endpoints, defaults to a non-wildcard data listener",
+	)
 	maximumPayload := flag.Uint(
 		"max-payload",
 		envUint("KTURN_MAX_PAYLOAD", defaultMaximumPayload),
@@ -183,6 +188,10 @@ func main() {
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "kturn ", log.Ldate|log.Ltime|log.LUTC)
+	advertisedAddress, err := advertisedDataAddress(*dataAddress, *dataPublicAddress)
+	if err != nil {
+		logger.Fatalf("UDP address configuration error: %v", err)
+	}
 	tlsConfig, err := securetransport.LoadServerConfig(
 		*tlsCertificate,
 		*tlsPrivateKey,
@@ -212,7 +221,7 @@ func main() {
 		PairTimeout:                    *pairTimeout,
 		IdleTimeout:                    *idleTimeout,
 		WriteTimeout:                   defaultWriteTimeout,
-		DataAddress:                    *dataAddress,
+		DataAddress:                    advertisedAddress,
 		DataRouteTTL:                   *dataRouteTTL,
 		DataRegistry:                   registry,
 		TLSConfig:                      tlsConfig,

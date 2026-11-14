@@ -374,13 +374,19 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	if (argumentCount != 5 && argumentCount != 6)
 	{
 		std::wcerr << L"Usage: rdp_transport_probe <server|client> <host> <port> <test-key> "
-			L"[--withhold-ready|--withhold-viewer-ready|--fallback-ready]\n";
+			L"[--withhold-ready|--withhold-viewer-ready|--fallback-ready|--fallback-ack=proxy-port]\n";
 		return 1;
 	}
 	const bool withholdReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-ready";
 	const bool withholdViewerReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--withhold-viewer-ready";
 	const bool fallbackReady = argumentCount == 6 && std::wstring(arguments[5]) == L"--fallback-ready";
-	if (argumentCount == 6 && !withholdReady && !withholdViewerReady && !fallbackReady)
+	const std::wstring option = argumentCount == 6 ? arguments[5] : L"";
+	const std::wstring ackPrefix = L"--fallback-ack=";
+	const bool fallbackAck = option.compare(0, ackPrefix.size(), ackPrefix) == 0;
+	std::uint16_t proxyPort = 0;
+	if (fallbackAck && !ParsePort(option.c_str() + ackPrefix.size(), &proxyPort))
+		return 1;
+	if (argumentCount == 6 && !withholdReady && !withholdViewerReady && !fallbackReady && !fallbackAck)
 		return 1;
 
 	remote::RDSRelayRole role;
@@ -423,16 +429,38 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 	remote::RDSRelaySessionId sessionId = observer.sessionId();
 	remote::RDSDataOffer offer;
-	remote::RDSKcpUdpSession kcpSession;
+	remote::RDSKcpUdpSessionConfiguration kcpConfiguration;
+	if (fallbackAck)
+		kcpConfiguration.acknowledgementTimeoutMilliseconds = 1000;
+	remote::RDSKcpUdpSession kcpSession(kcpConfiguration);
 	remote::RDSTransportReadiness readiness;
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
 	if (observer.getDataOffer(&offer))
 	{
+		if (fallbackAck && role == remote::RDSRelayRole::ClientRelayRole)
+			offer.address = "127.0.0.1:" + std::to_string(proxyPort);
 		const bool suppressReady = withholdReady || (fallbackReady && role == remote::RDSRelayRole::ClientRelayRole);
-		if (!StartTestKcpTransport(&connection, &observer, offer, suppressReady, &readiness, &kcpSession))
+		bool transportReady = StartTestKcpTransport(
+			&connection, &observer, offer, suppressReady, &readiness, &kcpSession);
+		if (transportReady && fallbackAck)
+		{
+			const std::array<std::uint8_t, 8> unacknowledgedData = {1, 2, 3, 4, 5, 6, 7, 8};
+			if (kcpSession.write(unacknowledgedData.data(), unacknowledgedData.size()) != ERROR_SUCCESS
+				|| !WaitWithMessages([&]() {
+					return kcpSession.state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState;
+				}, [&]() { return observer.hasFailed(); }, std::chrono::seconds(5))
+				|| kcpSession.lastError() != WSAETIMEDOUT
+				|| kcpSession.metrics().kcp.pendingSendSegments == 0)
+			{
+				return 16;
+			}
+			std::wcerr << L"UDP DATA blackhole detected by ACK timeout.\n";
+			transportReady = false;
+		}
+		if (!transportReady)
 		{
 			kcpSession.stop();
-			if (!fallbackReady)
+			if (!fallbackReady && !fallbackAck)
 			{
 				connection.closeSession(sessionId);
 				connection.stop();

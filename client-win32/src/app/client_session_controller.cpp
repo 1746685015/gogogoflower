@@ -135,7 +135,11 @@ std::wstring KcpStateStatus(const remote::RDSKcpUdpSessionMetrics &metrics)
 		<< L", rx_packets=" << metrics.receivedDatagrams
 		<< L", rejected=" << metrics.rejectedDatagrams
 		<< L", tx_bytes=" << metrics.sentBytes
-		<< L", rx_bytes=" << metrics.receivedBytes << L".";
+		<< L", rx_bytes=" << metrics.receivedBytes
+		<< L", rtt_ms=" << metrics.kcp.smoothedRttMilliseconds
+		<< L", rto_ms=" << metrics.kcp.retransmissionTimeoutMilliseconds
+		<< L", unacked_segments=" << metrics.kcp.pendingSendSegments
+		<< L", timeout_retransmits=" << metrics.kcp.timeoutRetransmissions << L".";
 	return status.str();
 }
 }

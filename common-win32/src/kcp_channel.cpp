@@ -87,6 +87,7 @@ public:
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
+	RDSKcpMetrics metrics() const;
 
 private:
 	bool matchesRoute(const RDSUdpEnvelope &envelope) const;
@@ -335,6 +336,16 @@ RDSKcpChannel::RDSKcpChannel(
 }
 
 RDSKcpChannel::~RDSKcpChannel() = default;
+
+RDSKcpMetrics RDSKcpChannel::RDSKcpChannelData::metrics() const
+{
+	return m_adapter.metrics();
+}
+
+RDSKcpMetrics RDSKcpChannel::metrics() const
+{
+	return m_data->metrics();
+}
 
 RDSKcpChannelState RDSKcpChannel::state() const
 {

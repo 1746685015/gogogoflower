@@ -74,6 +74,7 @@ public:
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
+	RDSKcpMetrics metrics() const;
 
 private:
 	class RDSKcpChannelData;

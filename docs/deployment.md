@@ -29,6 +29,11 @@ Relay/kturn 缺少 TLS 材料时默认拒绝启动。`-allow-insecure-plaintext`
 不会降级连接，生产部署不得设置该选项。kturn 对应环境变量为 `KTURN_CONTROL_TLS_CERT` 和
 `KTURN_CONTROL_TLS_KEY`。
 
+kturn 的 `-data-address` 是 UDP 监听地址，`-data-public-address`（或 `KTURN_DATA_PUBLIC_ADDRESS`）
+是发送给端点的可达 `host:port`。监听 `0.0.0.0` 或 `[::]` 时必须配置后者，例如监听
+`0.0.0.0:50033`，对外填写 `relay.example.com:50033`。端口映射后填写映射的外部端口。
+本机默认仍可使用 `127.0.0.1:50033`。系统会在启动时拒绝通配对外地址和无效端口。
+
 默认未配对等待时间与 Win32 token 默认寿命均为 5 分钟；若调整 `*_PAIR_TIMEOUT` 或
 `RDS_PAIRING_TOKEN_TTL_SECONDS`，未配对等待时间不应短于 token 寿命，否则连接会先于 token 到期关闭。
 

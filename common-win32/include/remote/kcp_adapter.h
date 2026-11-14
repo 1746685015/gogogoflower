@@ -39,6 +39,19 @@ struct RDSKcpConfiguration
 	bool disableCongestionControl;
 };
 
+struct RDSKcpMetrics
+{
+	RDSKcpMetrics();
+
+	std::uint64_t acknowledgedSegments;
+	std::uint32_t timeoutRetransmissions;
+	std::uint32_t congestionWindow;
+	std::uint32_t remoteWindow;
+	int smoothedRttMilliseconds;
+	int retransmissionTimeoutMilliseconds;
+	int pendingSendSegments;
+};
+
 enum class RDSKcpAdapterResult
 {
 	SuccessKcpAdapterResult = 0,
@@ -77,6 +90,7 @@ public:
 	std::size_t pendingOutputDatagramCount() const;
 	std::size_t pendingOutputByteCount() const;
 	int pendingSendSegmentCount() const;
+	RDSKcpMetrics metrics() const;
 
 private:
 	class RDSKcpAdapterData;

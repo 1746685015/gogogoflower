@@ -76,6 +76,17 @@ RDSKcpConfiguration::RDSKcpConfiguration()
 {
 }
 
+RDSKcpMetrics::RDSKcpMetrics()
+	: acknowledgedSegments(0)
+	, timeoutRetransmissions(0)
+	, congestionWindow(0)
+	, remoteWindow(0)
+	, smoothedRttMilliseconds(0)
+	, retransmissionTimeoutMilliseconds(0)
+	, pendingSendSegments(0)
+{
+}
+
 class RDSKcpAdapter::RDSKcpAdapterData
 {
 public:
@@ -99,6 +110,7 @@ public:
 	std::size_t pendingOutputDatagramCount() const;
 	std::size_t pendingOutputByteCount() const;
 	int pendingSendSegmentCount() const;
+	RDSKcpMetrics metrics() const;
 
 	static int Output(
 		const char *buffer,
@@ -113,6 +125,7 @@ public:
 	std::deque<std::vector<std::uint8_t>> m_outputDatagrams;
 	std::size_t m_outputBytes;
 	bool m_outputOverflow;
+	std::uint64_t m_acknowledgedSegments;
 	std::vector<std::uint8_t> m_readBuffer;
 	std::size_t m_readOffset;
 };
@@ -126,6 +139,7 @@ RDSKcpAdapter::RDSKcpAdapterData::RDSKcpAdapterData(
 	, m_controlBlock(nullptr)
 	, m_outputBytes(0)
 	, m_outputOverflow(false)
+	, m_acknowledgedSegments(0)
 	, m_readOffset(0)
 {
 	if (conversationId == 0 || !IsConfigurationValid(configuration))
@@ -256,10 +270,13 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::inputDatagram(
 		|| length > static_cast<std::size_t>(std::numeric_limits<long>::max()))
 		return RDSKcpAdapterResult::InvalidArgumentKcpAdapterResult;
 
-	return ikcp_input(
+	const std::uint32_t oldUnacknowledgedSequence = m_controlBlock->snd_una;
+	const int result = ikcp_input(
 		m_controlBlock.get(),
 		reinterpret_cast<const char *>(data),
-		static_cast<long>(length)) == 0
+		static_cast<long>(length));
+	m_acknowledgedSegments += static_cast<std::uint32_t>(m_controlBlock->snd_una - oldUnacknowledgedSequence);
+	return result == 0
 		? RDSKcpAdapterResult::SuccessKcpAdapterResult
 		: RDSKcpAdapterResult::ProtocolErrorKcpAdapterResult;
 }
@@ -274,6 +291,8 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::update(
 
 	m_outputOverflow = false;
 	ikcp_update(m_controlBlock.get(), currentMilliseconds);
+	if (m_controlBlock->state == static_cast<IUINT32>(-1))
+		return RDSKcpAdapterResult::ProtocolErrorKcpAdapterResult;
 	return m_outputOverflow
 		? RDSKcpAdapterResult::OutputQueueFullKcpAdapterResult
 		: RDSKcpAdapterResult::SuccessKcpAdapterResult;
@@ -312,6 +331,21 @@ std::size_t RDSKcpAdapter::RDSKcpAdapterData::pendingOutputByteCount() const
 int RDSKcpAdapter::RDSKcpAdapterData::pendingSendSegmentCount() const
 {
 	return isOwnerThread() && isReady() ? ikcp_waitsnd(m_controlBlock.get()) : 0;
+}
+
+RDSKcpMetrics RDSKcpAdapter::RDSKcpAdapterData::metrics() const
+{
+	RDSKcpMetrics snapshot;
+	if (!isOwnerThread() || !isReady())
+		return snapshot;
+	snapshot.acknowledgedSegments = m_acknowledgedSegments;
+	snapshot.timeoutRetransmissions = m_controlBlock->xmit;
+	snapshot.congestionWindow = m_controlBlock->cwnd;
+	snapshot.remoteWindow = m_controlBlock->rmt_wnd;
+	snapshot.smoothedRttMilliseconds = m_controlBlock->rx_srtt;
+	snapshot.retransmissionTimeoutMilliseconds = m_controlBlock->rx_rto;
+	snapshot.pendingSendSegments = ikcp_waitsnd(m_controlBlock.get());
+	return snapshot;
 }
 
 int RDSKcpAdapter::RDSKcpAdapterData::Output(
@@ -412,6 +446,11 @@ std::size_t RDSKcpAdapter::pendingOutputByteCount() const
 int RDSKcpAdapter::pendingSendSegmentCount() const
 {
 	return m_data->pendingSendSegmentCount();
+}
+
+RDSKcpMetrics RDSKcpAdapter::metrics() const
+{
+	return m_data->metrics();
 }
 
 } // namespace remote

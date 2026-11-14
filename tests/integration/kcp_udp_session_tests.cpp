@@ -42,6 +42,8 @@ public:
 	RDSFakeKturn()
 		: m_socket(INVALID_SOCKET)
 		, m_stopRequested(false)
+		, m_dropAll(false)
+		, m_dropData(false)
 		, m_hasServer(false)
 		, m_hasClient(false)
 		, m_dataPacketNumber(0)
@@ -110,6 +112,12 @@ public:
 		return ERROR_SUCCESS;
 	}
 
+	void setBlackhole(bool allPackets)
+	{
+		m_dropAll.store(allPackets);
+		m_dropData.store(true);
+	}
+
 	void stop()
 	{
 		m_stopRequested.store(true);
@@ -161,6 +169,8 @@ private:
 		const std::vector<std::uint8_t> &packet,
 		const SOCKADDR_IN &source)
 	{
+		if (m_dropAll.load())
+			return;
 		remote::RDSUdpEnvelope envelope;
 		if (remote::DecodeUdpEnvelope(packet, &envelope)
 			!= remote::RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
@@ -192,7 +202,7 @@ private:
 			return;
 
 		++m_dataPacketNumber;
-		if ((m_dataPacketNumber % 9U) == 0U)
+		if (m_dropData.load() || (m_dataPacketNumber % 9U) == 0U)
 			return;
 		const SOCKADDR_IN *destination = nullptr;
 		if (SameAddress(source, m_serverAddress))
@@ -236,6 +246,8 @@ private:
 
 	SOCKET m_socket;
 	std::atomic<bool> m_stopRequested;
+	std::atomic<bool> m_dropAll;
+	std::atomic<bool> m_dropData;
 	std::thread m_worker;
 	remote::RDSDataOffer m_serverOffer;
 	remote::RDSDataOffer m_clientOffer;
@@ -404,14 +416,80 @@ bool TestRealUdpKcpStream()
 		&& clientMetrics.sentDatagrams > 0
 		&& clientMetrics.receivedDatagrams > 0
 		&& serverMetrics.sentBytes > 0
-		&& clientMetrics.receivedBytes > 0;
+		&& clientMetrics.receivedBytes > 0
+		&& serverMetrics.kcp.acknowledgedSegments > 0
+		&& serverMetrics.kcp.retransmissionTimeoutMilliseconds > 0;
+}
+
+bool TestBlockedBindingTimesOut()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	RDSFakeKturn relay;
+	relay.setBlackhole(true);
+	if (relay.start(&serverOffer, &clientOffer) != ERROR_SUCCESS)
+		return false;
+	remote::RDSKcpUdpSessionConfiguration configuration;
+	configuration.bindingTimeoutMilliseconds = 350;
+	remote::RDSKcpUdpSession server(configuration);
+	if (server.start(serverOffer) != ERROR_SUCCESS)
+		return false;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (server.state() != remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState
+		&& std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	return server.lastError() == WSAETIMEDOUT;
+}
+
+bool TestIdleAndAcknowledgementTimeout()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	RDSFakeKturn relay;
+	if (relay.start(&serverOffer, &clientOffer) != ERROR_SUCCESS)
+		return false;
+	remote::RDSKcpUdpSessionConfiguration configuration;
+	configuration.acknowledgementTimeoutMilliseconds = 300;
+	remote::RDSKcpUdpSession server(configuration);
+	remote::RDSKcpUdpSession client(configuration);
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeys(serverOffer, &serverKeys, &clientKeys)
+		|| server.start(serverOffer, std::move(serverKeys)) != ERROR_SUCCESS
+		|| client.start(clientOffer, std::move(clientKeys)) != ERROR_SUCCESS
+		|| !WaitForActive(&server, &client))
+	{
+		return false;
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(500));
+	if (server.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		|| client.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+	{
+		return false;
+	}
+	relay.setBlackhole(false);
+	const std::array<std::uint8_t, 8> message = {1, 2, 3, 4, 5, 6, 7, 8};
+	if (server.write(message.data(), message.size()) != ERROR_SUCCESS)
+		return false;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (server.state() != remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState
+		&& std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	const auto snapshot = server.metrics();
+	return server.lastError() == WSAETIMEDOUT && snapshot.kcp.pendingSendSegments > 0
+		&& snapshot.kcp.acknowledgedSegments == 0
+		&& client.state() == remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState;
 }
 
 } // namespace
 
 int main()
 {
-	if (!TestRealUdpKcpStream())
+	if (!TestRealUdpKcpStream() || !TestBlockedBindingTimesOut() || !TestIdleAndAcknowledgementTimeout())
 	{
 		std::cerr << "Real UDP/KCP session test failed.\n";
 		return 1;

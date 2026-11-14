@@ -35,6 +35,7 @@ namespace
 
 constexpr std::size_t KCP_WORKER_READ_CHUNK_SIZE = 16U * 1024U;
 constexpr std::size_t KCP_WORKER_WRITE_CHUNK_SIZE = 64U * 1024U;
+constexpr std::size_t KCP_MAXIMUM_RECEIVE_BATCH = 64;
 
 struct RDSAddressInfoDeleter
 {
@@ -157,6 +158,8 @@ RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	, maximumPendingReadBytes(1024U * 1024U)
 	, helloIntervalMilliseconds(500)
 	, pollIntervalMilliseconds(10)
+	, bindingTimeoutMilliseconds(15000)
+	, acknowledgementTimeoutMilliseconds(15000)
 {
 }
 
@@ -171,6 +174,7 @@ RDSKcpUdpSessionMetrics::RDSKcpUdpSessionMetrics()
 	, receivedBytes(0)
 	, pendingWriteBytes(0)
 	, pendingReadBytes(0)
+	, kcp()
 {
 }
 
@@ -233,6 +237,7 @@ private:
 	std::deque<std::vector<std::uint8_t>> m_pendingReads;
 	std::size_t m_pendingReadOffset;
 	std::size_t m_pendingReadBytes;
+	RDSKcpMetrics m_kcpMetrics;
 };
 
 RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
@@ -252,6 +257,7 @@ RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
 	, m_pendingWriteBytes(0)
 	, m_pendingReadOffset(0)
 	, m_pendingReadBytes(0)
+	, m_kcpMetrics()
 {
 }
 
@@ -281,7 +287,10 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
 	if (m_configuration.maximumPendingWriteBytes == 0
 		|| m_configuration.maximumPendingReadBytes == 0
 		|| m_configuration.helloIntervalMilliseconds == 0
-		|| m_configuration.pollIntervalMilliseconds == 0)
+		|| m_configuration.pollIntervalMilliseconds == 0
+		|| m_configuration.pollIntervalMilliseconds > 1000
+		|| m_configuration.bindingTimeoutMilliseconds == 0
+		|| m_configuration.acknowledgementTimeoutMilliseconds == 0)
 		return ERROR_INVALID_PARAMETER;
 	std::vector<std::uint8_t> encodedOffer;
 	if (EncodeDataOffer(offer, &encodedOffer)
@@ -305,6 +314,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::startInternal(
 		m_pendingReads.clear();
 		m_pendingReadOffset = 0;
 		m_pendingReadBytes = 0;
+		m_kcpMetrics = RDSKcpMetrics();
 	}
 	m_stopRequested.store(false);
 	m_startedMilliseconds.store(MonotonicMilliseconds64());
@@ -461,6 +471,7 @@ RDSKcpUdpSessionMetrics RDSKcpUdpSession::RDSKcpUdpSessionData::metrics() const
 		std::lock_guard<std::mutex> lock(m_mutex);
 		snapshot.pendingWriteBytes = m_pendingWriteBytes;
 		snapshot.pendingReadBytes = m_pendingReadBytes;
+		snapshot.kcp = m_kcpMetrics;
 	}
 	return snapshot;
 }
@@ -564,11 +575,17 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		return WSAEINVAL;
 
 	auto nextHello = std::chrono::steady_clock::time_point::min();
+	const auto bindingDeadline = std::chrono::steady_clock::now()
+		+ std::chrono::milliseconds(m_configuration.bindingTimeoutMilliseconds);
+	auto progressAt = std::chrono::steady_clock::now();
+	std::uint64_t acknowledgedSegments = 0;
 	while (!m_stopRequested.load())
 	{
 		if (offerExpired())
 			return WSAETIMEDOUT;
 		const auto now = std::chrono::steady_clock::now();
+		if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState && now >= bindingDeadline)
+			return WSAETIMEDOUT;
 		if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
 			&& now >= nextHello)
 		{
@@ -583,8 +600,9 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		FD_ZERO(&readSet);
 		FD_SET(socketValue, &readSet);
 		timeval timeout = {};
+		timeout.tv_sec = static_cast<long>(m_configuration.pollIntervalMilliseconds / 1000U);
 		timeout.tv_usec = static_cast<long>(
-			m_configuration.pollIntervalMilliseconds * 1000U);
+			(m_configuration.pollIntervalMilliseconds % 1000U) * 1000U);
 		const int selection = select(0, &readSet, nullptr, nullptr, &timeout);
 		if (selection == SOCKET_ERROR)
 			return WSAGetLastError();
@@ -598,7 +616,10 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		if (channel->state() != RDSKcpChannelState::ActiveKcpChannelState)
 			continue;
 		if (state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+		{
 			setState(RDSKcpUdpSessionState::ActiveKcpUdpSessionState, ERROR_SUCCESS);
+			progressAt = now;
+		}
 
 		RDSKcpChannelResult channelResult = pushWrites(channel.get());
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
@@ -621,6 +642,21 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
 			&& channelResult != RDSKcpChannelResult::NoDataKcpChannelResult)
 			return WSAEPROTONOSUPPORT;
+		const RDSKcpMetrics metrics = channel->metrics();
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_kcpMetrics = metrics;
+		}
+		// Inbound traffic cannot keep a stalled sender alive without ACK progress.
+		if (metrics.pendingSendSegments == 0 || metrics.acknowledgedSegments != acknowledgedSegments)
+		{
+			progressAt = now;
+			acknowledgedSegments = metrics.acknowledgedSegments;
+		}
+		else if (now - progressAt >= std::chrono::milliseconds(m_configuration.acknowledgementTimeoutMilliseconds))
+		{
+			return WSAETIMEDOUT;
+		}
 	}
 	return ERROR_SUCCESS;
 }
@@ -653,7 +689,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::receivePackets(
 	RDSKcpChannel *channel)
 {
 	std::array<std::uint8_t, UDP_ENVELOPE_MAXIMUM_DATAGRAM_SIZE + 1U> buffer{};
-	for (;;)
+	for (std::size_t packetIndex = 0; packetIndex < KCP_MAXIMUM_RECEIVE_BATCH; ++packetIndex)
 	{
 		const int received = recv(
 			socketValue,
@@ -683,6 +719,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::receivePackets(
 			m_rejectedDatagrams.fetch_add(1);
 		}
 	}
+	return ERROR_SUCCESS;
 }
 
 RDSKcpChannelResult RDSKcpUdpSession::RDSKcpUdpSessionData::pushWrites(
