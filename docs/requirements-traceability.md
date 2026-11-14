@@ -30,7 +30,7 @@
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
 | C4 | 差环境 | Not Started | compatibility tests | 至少一种受限环境 |
-| C5 | 弱网 | Not Started | weak-network tests | 参数和结果报告 |
+| C5 | 弱网 | In Progress | `test-kcp-weak-network.ps1` | 本机 KCP 延迟/丢包矩阵已有数据，RDP 交互与 TCP A/B 待验收 |
 | C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
 | C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED、Win32 UI | Relay 连接错误和状态在 UI 可见；后续功能错误待补 |
 | C8 | 中转规模 | In Progress | Relay | 单/多隔离逻辑已有；缺压力数据 |

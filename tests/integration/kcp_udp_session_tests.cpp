@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -47,6 +48,11 @@ public:
 		, m_hasServer(false)
 		, m_hasClient(false)
 		, m_dataPacketNumber(0)
+		, m_dropEvery(9)
+		, m_delayMilliseconds(0)
+		, m_queuedBytes(0)
+		, m_delayedPackets()
+		, m_droppedDatagrams(0)
 	{
 		m_serverAddress = {};
 		m_clientAddress = {};
@@ -118,6 +124,17 @@ public:
 		m_dropData.store(true);
 	}
 
+	void setNetwork(unsigned int delayMilliseconds, unsigned int dropEvery)
+	{
+		m_delayMilliseconds = delayMilliseconds;
+		m_dropEvery = dropEvery;
+	}
+
+	std::uint64_t droppedDatagrams() const
+	{
+		return m_droppedDatagrams.load();
+	}
+
 	void stop()
 	{
 		m_stopRequested.store(true);
@@ -132,10 +149,32 @@ public:
 	}
 
 private:
+	struct RDSPendingDatagram
+	{
+		std::vector<std::uint8_t> packet;
+		SOCKADDR_IN destination = {};
+		std::chrono::steady_clock::time_point due = {};
+	};
+
+	void flushDelayedPackets()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		while (!m_delayedPackets.empty() && m_delayedPackets.front().due <= now)
+		{
+			const auto &datagram = m_delayedPackets.front();
+			sendto(m_socket, reinterpret_cast<const char *>(datagram.packet.data()),
+				static_cast<int>(datagram.packet.size()), 0,
+				reinterpret_cast<const SOCKADDR *>(&datagram.destination), sizeof(datagram.destination));
+			m_queuedBytes -= datagram.packet.size();
+			m_delayedPackets.pop_front();
+		}
+	}
+
 	void run()
 	{
 		while (!m_stopRequested.load())
 		{
+			flushDelayedPackets();
 			fd_set readSet;
 			FD_ZERO(&readSet);
 			FD_SET(m_socket, &readSet);
@@ -202,8 +241,11 @@ private:
 			return;
 
 		++m_dataPacketNumber;
-		if (m_dropData.load() || (m_dataPacketNumber % 9U) == 0U)
+		if (m_dropData.load() || (m_dropEvery != 0 && (m_dataPacketNumber % m_dropEvery) == 0U))
+		{
+			m_droppedDatagrams.fetch_add(1);
 			return;
+		}
 		const SOCKADDR_IN *destination = nullptr;
 		if (SameAddress(source, m_serverAddress))
 			destination = &m_clientAddress;
@@ -211,6 +253,21 @@ private:
 			destination = &m_serverAddress;
 		if (destination != nullptr)
 		{
+			if (m_delayMilliseconds != 0)
+			{
+				if (m_delayedPackets.size() >= 512 || m_queuedBytes + packet.size() > 2U * 1024U * 1024U)
+				{
+					m_droppedDatagrams.fetch_add(1);
+					return;
+				}
+				RDSPendingDatagram datagram;
+				datagram.packet = packet;
+				datagram.destination = *destination;
+				datagram.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_delayMilliseconds);
+				m_queuedBytes += packet.size();
+				m_delayedPackets.push_back(std::move(datagram));
+				return;
+			}
 			sendto(
 				m_socket,
 				reinterpret_cast<const char *>(packet.data()),
@@ -256,6 +313,11 @@ private:
 	bool m_hasServer;
 	bool m_hasClient;
 	std::uint64_t m_dataPacketNumber;
+	unsigned int m_dropEvery;
+	unsigned int m_delayMilliseconds;
+	std::size_t m_queuedBytes;
+	std::deque<RDSPendingDatagram> m_delayedPackets;
+	std::atomic<std::uint64_t> m_droppedDatagrams;
 };
 
 remote::RDSDataOffer TestOffer(remote::RDSDataEndpointRole role)
@@ -345,7 +407,7 @@ bool ReceiveExact(
 {
 	std::vector<std::uint8_t> received;
 	std::array<std::uint8_t, 4096> buffer{};
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 	while (received.size() < expected.size()
 		&& std::chrono::steady_clock::now() < deadline)
 	{
@@ -364,13 +426,14 @@ bool ReceiveExact(
 	return received == expected;
 }
 
-bool TestRealUdpKcpStream()
+bool TestRealUdpKcpStream(unsigned int delayMilliseconds, unsigned int dropEvery, bool printMetrics)
 {
 	remote::RDSDataOffer serverOffer =
 		TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
 	remote::RDSDataOffer clientOffer =
 		TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
 	RDSFakeKturn relay;
+	relay.setNetwork(delayMilliseconds, dropEvery);
 	if (relay.start(&serverOffer, &clientOffer) != ERROR_SUCCESS)
 		return false;
 
@@ -391,6 +454,7 @@ bool TestRealUdpKcpStream()
 	std::vector<std::uint8_t> request(128U * 1024U);
 	for (std::size_t index = 0; index < request.size(); ++index)
 		request[index] = static_cast<std::uint8_t>((index * 17U) & 0xFFU);
+	const auto started = std::chrono::steady_clock::now();
 	if (server.write(request.data(), request.size()) != ERROR_SUCCESS
 		|| !ReceiveExact(&client, request))
 		return false;
@@ -405,20 +469,24 @@ bool TestRealUdpKcpStream()
 	}
 	const remote::RDSKcpUdpSessionMetrics serverMetrics = server.metrics();
 	const remote::RDSKcpUdpSessionMetrics clientMetrics = client.metrics();
-	return serverMetrics.state
-			== remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
-		&& clientMetrics.state
-			== remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
-		&& serverMetrics.elapsedMilliseconds > 0
-		&& clientMetrics.elapsedMilliseconds > 0
-		&& serverMetrics.sentDatagrams > 0
-		&& serverMetrics.receivedDatagrams > 0
-		&& clientMetrics.sentDatagrams > 0
-		&& clientMetrics.receivedDatagrams > 0
-		&& serverMetrics.sentBytes > 0
-		&& clientMetrics.receivedBytes > 0
+	const bool success = serverMetrics.state == remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		&& clientMetrics.state == remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		&& serverMetrics.elapsedMilliseconds > 0 && clientMetrics.elapsedMilliseconds > 0
+		&& serverMetrics.sentDatagrams > 0 && serverMetrics.receivedDatagrams > 0
+		&& clientMetrics.sentDatagrams > 0 && clientMetrics.receivedDatagrams > 0
+		&& serverMetrics.sentBytes > 0 && clientMetrics.receivedBytes > 0
 		&& serverMetrics.kcp.acknowledgedSegments > 0
 		&& serverMetrics.kcp.retransmissionTimeoutMilliseconds > 0;
+	if (printMetrics)
+	{
+		const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - started).count();
+		std::cout << delayMilliseconds << ',' << dropEvery << ',' << request.size() << ',' << elapsed << ','
+			<< serverMetrics.kcp.smoothedRttMilliseconds << ',' << serverMetrics.kcp.retransmissionTimeoutMilliseconds
+			<< ',' << serverMetrics.kcp.timeoutRetransmissions << ',' << relay.droppedDatagrams() << ','
+			<< serverMetrics.sentDatagrams + clientMetrics.sentDatagrams << (success ? ",PASS" : ",FAIL") << std::endl;
+	}
+	return success;
 }
 
 bool TestBlockedBindingTimesOut()
@@ -535,9 +603,32 @@ bool TestIdleAndAcknowledgementTimeout()
 
 } // namespace
 
-int main()
+int main(int argumentCount, char *arguments[])
 {
-	if (!TestRealUdpKcpStream() || !TestBlockedBindingTimesOut()
+	if (argumentCount == 2 && std::string(arguments[1]) == "--weak-network")
+	{
+		std::cout << "one_way_delay_ms,drop_every,verified_bytes,elapsed_ms,rtt_ms,rto_ms,timeout_retransmissions,"
+			"dropped_datagrams,sent_datagrams,result\n";
+		const std::array<std::array<unsigned int, 2>, 8> cases = {{
+			{0, 0}, {25, 0}, {50, 100}, {100, 20}, {150, 10}, {0, 100}, {0, 20}, {0, 10}
+		}};
+		for (const auto &testCase : cases)
+		{
+			for (int iteration = 0; iteration < 3; ++iteration)
+			{
+				if (!TestRealUdpKcpStream(testCase[0], testCase[1], true))
+				{
+					std::cerr << "Weak-network sample failed, delay=" << testCase[0]
+						<< ", drop_every=" << testCase[1] << ", iteration=" << iteration << '\n';
+					return 2;
+				}
+			}
+		}
+		return 0;
+	}
+	if (argumentCount != 1)
+		return 3;
+	if (!TestRealUdpKcpStream(0, 9, false) || !TestBlockedBindingTimesOut()
 		|| !TestIdleAndAcknowledgementTimeout() || !TestLeaseRenewal())
 	{
 		std::cerr << "Real UDP/KCP session test failed.\n";

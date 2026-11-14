@@ -48,6 +48,7 @@
 | KCP ACK timeout / UDP fault proxy | PASS | 四构型覆盖绑定超时、空闲保持、无 ACK 超时与指标；x64 Debug/x86 Release 真实 kturn DATA 丢弃后降级并完成 RDP 认证 |
 | kturn public UDP address | PASS | IPv4/IPv6/DNS 配置与通配/无效端口拒绝；0.0.0.0 监听配合独立对外地址完成 ACK 故障与 RDP 降级 |
 | Active route lease | PASS | 四构型覆盖续租、空闲保活及超时；x64 Debug/x86 Release 12 秒 route 持续 26 秒后完成真实 RDP；拒绝跨 session/伪造/过期/撤销后的续租 |
+| KCP weak-network matrix | PASS | x64/x86 Release 各 24 个样本，8 个 DATA 延迟/周期丢包组合各 3 次，128 KiB 逐字节校验与反向回复 |
 | Restart/token isolation | PASS | 拒绝不兼容配对不耗 token；重建旧 route 撤销、旧数据/旧 CLOSE 拒绝、第二 Viewer 保持、强制 KCP/畸形/伪造 reset 拒绝 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
@@ -91,6 +92,10 @@
 
 ## 结果解释
 
+弱网原始测量保存在 [x64 CSV](evidence/kcp-weak-network-x64-release.csv) 和
+[x86 CSV](evidence/kcp-weak-network-x86-release.csv)。可用 `tools/test-kcp-weak-network.ps1` 重现。
+延迟仅施加于 DATA，丢包采用固定周期。每个组合有三次采样，当前覆盖 KCP 字节流，RDP 交互和 TCP A/B 仍待验证。
+
 M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能经 Go Relay 同时完成 RDP 认证。Server 保证最多一个 attendee 为 `INTERACTIVE`，任务授权与键鼠授权相互独立。M5 另外以真实 Relay 验证双向文件和命令结果；文件失败只取消对应 task，不关闭 RDP session。由于没有人工视觉录像和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
 
 ## 未执行
@@ -98,7 +103,8 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - Windows 7/其他机器。
 - GUI Viewer 的人工画面持续性与真实键鼠事件。
 - 三个以上 Viewer 和长时间多人压力。
-- Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、压力、fuzz、弱网和故障注入。
+- Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、规模压力和长时 fuzz。
+- 真实 RDP 交互弱网、TCP/KCP A/B，以及网络切换和 Relay 重启等完整故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
 - 生产 CA 公网证书/续期、密码协议独立审计、第二实现互操作和集中设备恢复/撤销。
 - 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
