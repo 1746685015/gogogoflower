@@ -39,6 +39,7 @@
 | Relay concurrent session isolation | PASS | 非目标 session 无数据 |
 | Relay TCP half-close | PASS | 对端收到 CLOSE |
 | Relay repeated lifecycle | PASS | 连续 20 轮 |
+| Relay 1,000 pair/close cycles | PASS | `go test ./internal/relay -run '^TestRepeatedPairAndClose$' -count=50`，测试 HELLO 缓存按轮清理 |
 | C++ Relay protocol unit tests | PASS | 正常帧、错误 magic/version/type/length、截断帧 |
 | HELLO application v2 negotiation | PASS | 首帧/角色、版本、能力、nonce、request/session 关联、动态最大帧和严格 JSON 拒绝 |
 | Connection/KCP observability | PASS | 结构化阶段顺序、耗时/错误码、匿名 session 前缀及 UDP 包/字节/拒绝计数 |
@@ -70,6 +71,7 @@
 | Authorized command UI | PASS | Client 提交、Server 显式测试批准、输出与 exit 0 回传 |
 | File transfer state machine | PASS | 空/小/200 KB、重复块、错误偏移、resume、元数据隔离、损坏、取消、目标路径不可用 |
 | Bidirectional Relay file task | PASS | Client→Server 1.5 MiB、Server→Client 空文件，SHA-256 相同 |
+| Large bidirectional TLS file task | PASS | x64 Release 每方向 100 MiB，67.6 秒、峰值工作集 13.3 MiB。x86 Release 每方向 1 GiB，693.7 秒、峰值工作集 12.3 MiB。完成后独立复算 SHA-256 |
 | Task audit | PASS | JSONL 记录角色/session/request/result，不记录命令或文件内容 |
 | Interactive terminal core | PASS | 持续 shell 输入、分块输出、exit 0、超时/中断基础设施 |
 | Backup archive | PASS | 两文件/嵌套目录流式归档，文件数与字节结构复核 |
@@ -107,7 +109,7 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - 真实 RDP 交互弱网、TCP/KCP A/B，以及网络切换和 Relay 重启等完整故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
 - 生产 CA 公网证书/续期、密码协议独立审计、第二实现互操作和集中设备恢复/撤销。
-- 100 MiB/1 GiB 文件、真实磁盘满、跨连接断网续传与弱网并行 RDP 压力。
+- 真实磁盘满、跨连接断网续传与大文件并行 RDP 弱网压力。
 - 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
 - Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。
 

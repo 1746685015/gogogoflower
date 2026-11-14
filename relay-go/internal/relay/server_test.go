@@ -1084,6 +1084,7 @@ func sendTestHelloWithCapabilities(t *testing.T, connection net.Conn, role strin
 	if _, loaded := testHelloConnections.LoadOrStore(connection, struct{}{}); loaded {
 		return
 	}
+	t.Cleanup(func() { testHelloConnections.Delete(connection) })
 	payload, err := json.Marshal(helloRequest{
 		ProtocolVersion: applicationProtocolVersion,
 		BuildVersion:    "test-0.1.0",

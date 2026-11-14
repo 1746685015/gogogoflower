@@ -55,7 +55,7 @@
 | 心跳、配对/空闲超时 | Verified | PING/PONG、PAIR_TIMEOUT、IDLE_TIMEOUT |
 | EOF、半关闭和重复清理 | Verified | CloseWrite 与 20 轮生命周期测试 |
 | Race 检查 | Verified | CI run 40699132150 |
-| 长稳与 1,000 轮资源增长 | Not Started | 后续专项压力报告 |
+| 长稳与 1,000 轮资源增长 | In Progress | 1,000 轮配对/关闭通过，长期资源增长曲线待验收 |
 
 ## M2 追踪
 
@@ -103,7 +103,7 @@
 | 任务审计 | Verified on this machine | `%LOCALAPPDATA%/RemoteDesktopCourseProject/task-audit.jsonl`；不含任务内容 |
 | 文件消息与方向权限 | Verified | Go Relay 方向测试、C++ payload round-trip |
 | 分块、偏移、重复块与损坏拒绝 | Verified on this machine | `file_transfer_tests` |
-| 双向 Relay 文件传输 | Verified on this machine | `test-task-channel-integration.ps1`；1.5 MiB 与空文件 |
+| 双向 Relay 文件传输 | Verified on this machine | `test-task-channel-integration.ps1`，覆盖空文件、1.5 MiB、100 MiB 与 x86 每方向 1 GiB |
 | SHA-256 完整性 | Verified on this machine | 双向 probe 对源文件和接收文件重新计算摘要 |
 | 断点续传与取消 | Verified on this machine | `.rds.part` resume 单元测试；取消清理/保留测试 |
 | 文件覆盖授权 | Implemented | 交互式 `GetSaveFileName` + `OFN_OVERWRITEPROMPT` |

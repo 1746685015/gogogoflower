@@ -4,7 +4,10 @@ param(
 	[ValidateSet("Debug", "Release")]
 	[string]$Configuration = "Debug",
 	[ValidateRange(1024, 65535)]
-	[int]$Port = 39230
+	[int]$Port = 39230,
+	[ValidateRange(0, 1024)]
+	[int]$PayloadMiB = 0,
+	[switch]$KeepPayload
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,6 +18,10 @@ $relayDirectory = Join-Path $repositoryRoot "relay-go"
 $relayExecutable = Join-Path $relayDirectory "relay.exe"
 $probeExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\$Configuration\task_channel_probe.exe"
 $resultDirectory = Join-Path $repositoryRoot "out\test-results\task-channel-$Architecture-$Configuration"
+if ($PayloadMiB -gt 0)
+{
+	$resultDirectory += "-$PayloadMiB-MiB"
+}
 $relayOutput = Join-Path $resultDirectory "relay-output.log"
 $relayError = Join-Path $resultDirectory "relay-error.log"
 $testKey = "30415263748596a7b8c9daebfc0d1e2f30415263748596a7b8c9daebfc0d1e2f"
@@ -64,12 +71,24 @@ try
 	{
 		throw "Go Relay exited before the task integration test started."
 	}
-	& $probeExecutable 127.0.0.1 $Port $testKey $resultDirectory
+	$probeArguments = @("127.0.0.1", $Port, $testKey, $resultDirectory)
+	if ($PayloadMiB -gt 0)
+	{
+		$probeArguments += $PayloadMiB
+	}
+	& $probeExecutable @probeArguments | Tee-Object -FilePath (Join-Path $resultDirectory "probe-output.log")
 	if ($LASTEXITCODE -ne 0)
 	{
 		throw "Task channel probe failed with exit code $LASTEXITCODE."
 	}
 	Write-Host "Task channel integration passed for windows-$Architecture $Configuration."
+	if ($PayloadMiB -gt 0 -and -not $KeepPayload)
+	{
+		foreach ($fileName in @("client-source.bin", "server-source.bin", "received-client-source.bin", "received-server-source.bin"))
+		{
+			Remove-Item -LiteralPath (Join-Path $resultDirectory $fileName)
+		}
+	}
 }
 finally
 {

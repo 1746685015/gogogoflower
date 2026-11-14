@@ -7,12 +7,16 @@
  */
 
 #include <windows.h>
+#include <psapi.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -31,6 +35,7 @@ class RDSTaskProbeEndpoint final
 public:
 	RDSTaskProbeEndpoint(const std::wstring &role, bool serverSide)
 		: m_mutex()
+		, m_filesMutex()
 		, m_condition()
 		, m_connection(nullptr)
 		, m_paired(false)
@@ -58,10 +63,12 @@ public:
 		if (event.type == remote::RDSRelayEventType::PairedRelayEventType)
 		{
 			m_sessionId = event.sessionId;
+			std::lock_guard<std::mutex> fileLock(m_filesMutex);
 			m_files.initialize(nullptr, m_connection, event.sessionId);
 			m_paired = true;
 		}
-		else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
+		else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType
+			|| event.type == remote::RDSRelayEventType::DisconnectedRelayEventType)
 			m_failed = true;
 		m_condition.notify_all();
 	}
@@ -80,11 +87,11 @@ public:
 			return;
 		}
 		std::wstring status;
-		const HRESULT result = m_files.handleMessage(
-			messageType,
-			requestId,
-			payload,
-			&status);
+		HRESULT result = S_OK;
+		{
+			std::lock_guard<std::mutex> fileLock(m_filesMutex);
+			result = m_files.handleMessage(messageType, requestId, payload, &status);
+		}
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (FAILED(result))
 			m_failed = true;
@@ -103,7 +110,7 @@ public:
 		return m_paired && !m_failed;
 	}
 
-	bool offerAndWait(const std::wstring &path)
+	bool offerAndWait(const std::wstring &path, std::chrono::seconds timeout)
 	{
 		std::size_t expectedCount = 0;
 		{
@@ -111,10 +118,14 @@ public:
 			expectedCount = m_verifiedCount + 1U;
 		}
 		std::wstring status;
-		if (FAILED(m_files.offerFile(path, &status)))
-			return false;
+		{
+			// Match the application's serialized UI calls while this probe receives on a worker.
+			std::lock_guard<std::mutex> fileLock(m_filesMutex);
+			if (FAILED(m_files.offerFile(path, &status)))
+				return false;
+		}
 		std::unique_lock<std::mutex> lock(m_mutex);
-		m_condition.wait_for(lock, std::chrono::seconds(30), [this, expectedCount]() {
+		m_condition.wait_for(lock, timeout, [this, expectedCount]() {
 			return m_verifiedCount >= expectedCount || m_failed;
 		});
 		return m_verifiedCount >= expectedCount && !m_failed;
@@ -122,6 +133,7 @@ public:
 
 	void stop()
 	{
+		std::lock_guard<std::mutex> fileLock(m_filesMutex);
 		m_files.stop();
 	}
 
@@ -130,6 +142,7 @@ private:
 	RDSTaskProbeEndpoint &operator=(const RDSTaskProbeEndpoint &) = delete;
 
 	std::mutex m_mutex;
+	std::mutex m_filesMutex;
 	std::condition_variable m_condition;
 	remote::RDSRelayConnection *m_connection;
 	bool m_paired;
@@ -139,7 +152,7 @@ private:
 	remote::RDSFileTaskController m_files;
 };
 
-bool WritePattern(const std::wstring &path, std::size_t size, std::uint8_t seed)
+bool WritePattern(const std::wstring &path, std::uint64_t size, std::uint8_t seed)
 {
 	HANDLE file = CreateFileW(
 		path.c_str(),
@@ -151,17 +164,22 @@ bool WritePattern(const std::wstring &path, std::size_t size, std::uint8_t seed)
 		nullptr);
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
-	std::vector<std::uint8_t> data(size);
+	std::array<std::uint8_t, 64U * 1024U> data = {};
 	for (std::size_t index = 0; index < data.size(); ++index)
 		data[index] = static_cast<std::uint8_t>((seed + index * 17U) & 0xFFU);
-	DWORD bytesWritten = 0;
-	const bool success = WriteFile(
-		file,
-		data.data(),
-		static_cast<DWORD>(data.size()),
-		&bytesWritten,
-		nullptr) != FALSE
-		&& bytesWritten == data.size();
+	bool success = true;
+	std::uint64_t remaining = size;
+	while (remaining != 0)
+	{
+		const DWORD requested = static_cast<DWORD>((std::min)(remaining, static_cast<std::uint64_t>(data.size())));
+		DWORD bytesWritten = 0;
+		if (!WriteFile(file, data.data(), requested, &bytesWritten, nullptr) || bytesWritten != requested)
+		{
+			success = false;
+			break;
+		}
+		remaining -= bytesWritten;
+	}
 	CloseHandle(file);
 	return success;
 }
@@ -178,37 +196,46 @@ bool SameHash(const std::wstring &source, const std::wstring &received)
 		&& sourceHash == receivedHash;
 }
 
-bool ParsePort(const wchar_t *text, std::uint16_t *port)
+bool ParsePositiveNumber(const wchar_t *text, std::uint16_t maximum, std::uint16_t *value)
 {
 	wchar_t *end = nullptr;
 	const unsigned long parsed = std::wcstoul(text, &end, 10);
-	if (end == text || *end != L'\0' || parsed == 0 || parsed > 65535)
+	if (end == text || *end != L'\0' || parsed == 0 || parsed > maximum)
 		return false;
-	*port = static_cast<std::uint16_t>(parsed);
+	*value = static_cast<std::uint16_t>(parsed);
 	return true;
 }
 }
 
 int wmain(int argumentCount, wchar_t *arguments[])
 {
-	if (argumentCount != 5)
+	if (argumentCount != 5 && argumentCount != 6)
 	{
-		std::wcerr << L"Usage: task_channel_probe <host> <port> <key> <result-directory>\n";
+		std::wcerr << L"Usage: task_channel_probe <host> <port> <key> <result-directory> [payload-MiB]\n";
 		return 1;
 	}
 	std::uint16_t port = 0;
-	if (!ParsePort(arguments[2], &port))
+	if (!ParsePositiveNumber(arguments[2], 65535, &port))
 		return 2;
+	std::uint64_t payloadBytes = 1536U * 1024U;
+	if (argumentCount == 6)
+	{
+		std::uint16_t payloadMiB = 0;
+		if (!ParsePositiveNumber(arguments[5], 1024, &payloadMiB))
+			return 2;
+		payloadBytes = static_cast<std::uint64_t>(payloadMiB) * 1024U * 1024U;
+	}
 	const std::wstring resultDirectory(arguments[4]);
 	if (!CreateDirectoryW(resultDirectory.c_str(), nullptr)
 		&& GetLastError() != ERROR_ALREADY_EXISTS)
 		return 3;
 	SetEnvironmentVariableW(L"RDS_TASK_AUTO_APPROVE", L"1");
 	SetEnvironmentVariableW(L"RDS_TASK_RECEIVE_DIRECTORY", resultDirectory.c_str());
-	const std::wstring clientSource = resultDirectory + L"\\client-source.bin";
-	const std::wstring serverSource = resultDirectory + L"\\server-source.bin";
-	if (!WritePattern(clientSource, 1536U * 1024U, 0x31)
-		|| !WritePattern(serverSource, 0, 0))
+	const std::filesystem::path resultPath(resultDirectory);
+	const std::wstring clientSource = (resultPath / L"client-source.bin").wstring();
+	const std::wstring serverSource = (resultPath / L"server-source.bin").wstring();
+	if (!WritePattern(clientSource, payloadBytes, 0x31)
+		|| !WritePattern(serverSource, argumentCount == 6 ? payloadBytes : 0, 0x64))
 		return 4;
 
 	RDSTaskProbeEndpoint serverObserver(L"probe-server", true);
@@ -226,16 +253,26 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 6;
 	if (!serverObserver.waitForPair() || !clientObserver.waitForPair())
 		return 7;
-	const bool clientToServer = clientObserver.offerAndWait(clientSource);
-	const bool serverToClient = serverObserver.offerAndWait(serverSource);
+	const auto started = std::chrono::steady_clock::now();
+	const auto timeout = std::chrono::seconds(argumentCount == 6 ? 600 : 30);
+	std::wcout << L"Transferring Client file, bytes=" << payloadBytes << std::endl;
+	const bool clientToServer = clientObserver.offerAndWait(clientSource, timeout);
+	std::wcout << L"Client-to-Server verified=" << clientToServer << std::endl;
+	const bool serverToClient = serverObserver.offerAndWait(serverSource, timeout);
 	serverObserver.stop();
 	clientObserver.stop();
 	client.stop();
 	server.stop();
 	if (!clientToServer || !serverToClient
-		|| !SameHash(clientSource, resultDirectory + L"\\received-client-source.bin")
-		|| !SameHash(serverSource, resultDirectory + L"\\received-server-source.bin"))
+		|| !SameHash(clientSource, (resultPath / L"received-client-source.bin").wstring())
+		|| !SameHash(serverSource, (resultPath / L"received-server-source.bin").wstring()))
 		return 8;
+	PROCESS_MEMORY_COUNTERS memory = {};
+	if (GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)))
+		std::wcout << L"Peak working set KiB=" << memory.PeakWorkingSetSize / 1024U << L"\n";
+	std::wcout << L"Transfer and independent hash verification elapsed_ms="
+		<< std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()
+		<< L"\n";
 	std::wcout << L"Bidirectional Relay file task probe passed with SHA-256 verification.\n";
 	return 0;
 }
