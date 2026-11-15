@@ -242,6 +242,13 @@ bool BuildAuthenticatedHeader(
 	return true;
 }
 
+bool IsProtectedPacket(remote::RDSUdpPacketType type)
+{
+	return type == remote::RDSUdpPacketType::DataUdpPacketType
+		|| type == remote::RDSUdpPacketType::KeyUpdateUdpPacketType
+		|| type == remote::RDSUdpPacketType::KeyUpdateAckUdpPacketType;
+}
+
 } // namespace
 
 namespace remote
@@ -568,7 +575,7 @@ RDSAeadResult RDSAeadCodec::RDSAeadCodecData::encrypt(
 {
 	if (!isInitialized())
 		return RDSAeadResult::NotInitializedAeadResult;
-	if (envelope == nullptr || envelope->type != RDSUdpPacketType::DataUdpPacketType
+	if (envelope == nullptr || !IsProtectedPacket(envelope->type)
 		|| envelope->sequence == 0 || envelope->payload.empty()
 		|| envelope->payload.size() > UDP_ENVELOPE_MAXIMUM_PAYLOAD_SIZE - AEAD_TAG_SIZE
 		|| envelope->payload.size() > (std::numeric_limits<ULONG>::max)())
@@ -626,7 +633,7 @@ RDSAeadResult RDSAeadCodec::RDSAeadCodecData::decrypt(
 {
 	if (!isInitialized())
 		return RDSAeadResult::NotInitializedAeadResult;
-	if (envelope == nullptr || envelope->type != RDSUdpPacketType::DataUdpPacketType
+	if (envelope == nullptr || !IsProtectedPacket(envelope->type)
 		|| envelope->sequence == 0 || envelope->payload.size() <= AEAD_TAG_SIZE
 		|| envelope->payload.size() > UDP_ENVELOPE_MAXIMUM_PAYLOAD_SIZE)
 		return RDSAeadResult::InvalidArgumentAeadResult;
@@ -671,7 +678,10 @@ RDSAeadResult RDSAeadCodec::RDSAeadCodecData::decrypt(
 		&decryptedLength,
 		0);
 	if (!BCRYPT_SUCCESS(status) || decryptedLength != plaintext.size())
+	{
+		ClearSensitiveBytes(plaintext.data(), plaintext.size());
 		return RDSAeadResult::AuthenticationFailedAeadResult;
+	}
 
 	m_replayWindow.accept(envelope->sequence);
 	envelope->flags = 0;

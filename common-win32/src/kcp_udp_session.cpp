@@ -161,6 +161,8 @@ RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	, bindingTimeoutMilliseconds(15000)
 	, acknowledgementTimeoutMilliseconds(15000)
 	, keepaliveIntervalMilliseconds(5000)
+	, keyUpdateIntervalMilliseconds(30U * 60U * 1000U)
+	, keyUpdateByteLimit(1024ULL * 1024ULL * 1024ULL)
 {
 }
 
@@ -568,8 +570,11 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		|| !GenerateRandomBytes(nonce.data(), nonce.size()))
 		return ERROR_GEN_FAILURE;
 	std::unique_ptr<RDSKcpChannel> channel;
+	RDSKcpConfiguration channelConfiguration;
+	channelConfiguration.keyUpdateIntervalMilliseconds = m_configuration.keyUpdateIntervalMilliseconds;
+	channelConfiguration.keyUpdateByteLimit = m_configuration.keyUpdateByteLimit;
 	if (m_useAead)
-		channel = std::make_unique<RDSKcpChannel>(m_offer, packetSequence, m_keyMaterial);
+		channel = std::make_unique<RDSKcpChannel>(m_offer, packetSequence, m_keyMaterial, channelConfiguration);
 	else
 		channel = std::make_unique<RDSKcpChannel>(m_offer, packetSequence);
 	m_keyMaterial.clear();

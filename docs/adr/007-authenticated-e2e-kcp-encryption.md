@@ -66,3 +66,17 @@ Windows Vista SP1/Server 2008，但当前只在仓库记录的 Windows 10 x64/x8
 - 经真实本机 UDP Relay、每 9 个 DATA 包丢 1 个包的 128 KiB 双向加密 KCP 字节流。
 - Go Relay 对四种握手消息的双向不透明转发测试。
 
+# 会话内 traffic-key 更新补充
+
+`KEY_ROTATION` 经 HELLO 双向协商后写入 DATA_OFFER 的 flags bit 0，并纳入 ECDH commitment 上下文。
+UDP 6/7 为 AEAD 保护的 update/ack，payload 为两字节目标 epoch。发送端收到匹配 ACK 后更新自己的方向密钥，
+接收端只准备相邻 epoch，首个新 epoch 包通过认证后提交。包序号跨 epoch 单调递增。
+
+HKDF-SHA-256 以当前方向 key 为 IKM、nonce prefix 为 salt，info 为
+`gogogoflower-kcp-traffic-update-v1 || route || generation_be64 || epoch_be16`，输出 32 字节 key 与 4 字节 prefix。
+每 30 分钟、1 GiB 或 2²⁰ 包触发更新，每 250 ms 重试，15 秒失败终止该数据通道。旧接收 key 最多保留三秒，
+只保留一个旧 epoch；发送旧 key 在切换后销毁。初始密钥仍来自设备签名的 ECDH 握手。
+
+设计参考 traffic-secret 更新和数据报过渡原则，项目协议仍需独立评审。
+[RFC 8446 §7.2](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.2)，
+[RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6)。

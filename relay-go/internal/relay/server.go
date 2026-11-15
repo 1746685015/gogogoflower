@@ -868,12 +868,13 @@ func (server *Server) offerDataRoute(
 	server.dataMutex.Unlock()
 
 	expiresAt := time.Now().Add(server.config.DataRouteTTL).Unix()
-	serverOffer, err := server.encodeDataOffer(serverCredential, expiresAt)
+	keyRotation := serverEndpoint.capabilities&clientEndpoint.capabilities&capabilityKeyRotation != 0
+	serverOffer, err := server.encodeDataOffer(serverCredential, expiresAt, keyRotation)
 	if err != nil {
 		server.revokeDataRoute(sessionID)
 		return err
 	}
-	clientOffer, err := server.encodeDataOffer(clientCredential, expiresAt)
+	clientOffer, err := server.encodeDataOffer(clientCredential, expiresAt, keyRotation)
 	if err != nil {
 		server.revokeDataRoute(sessionID)
 		return err
@@ -897,7 +898,7 @@ func (server *Server) offerDataRoute(
 	return nil
 }
 
-func (server *Server) encodeDataOffer(credential dataplane.BindingCredential, expiresAt int64) ([]byte, error) {
+func (server *Server) encodeDataOffer(credential dataplane.BindingCredential, expiresAt int64, keyRotation bool) ([]byte, error) {
 	return dataplane.EncodeOffer(dataplane.Offer{
 		Address:         server.config.DataAddress,
 		RouteID:         credential.RouteID,
@@ -907,6 +908,7 @@ func (server *Server) encodeDataOffer(credential dataplane.BindingCredential, ex
 		BindingKey:      credential.BindingKey,
 		ExpiresAtUnix:   expiresAt,
 		MaximumDatagram: dataplane.MaximumDatagramSize,
+		KeyRotation:     keyRotation,
 	})
 }
 

@@ -5,6 +5,7 @@
  */
 
 #include "remote/aead_codec.h"
+#include "remote/rotating_aead_codec.h"
 
 #include <array>
 #include <cstddef>
@@ -217,6 +218,77 @@ bool TestIndependentAesGcmVector()
 		&& envelope.flags == 0x1234U && envelope.payload == expected;
 }
 
+bool TestRotationTransition(const RDSTestKeyPair &keys)
+{
+	remote::RDSRotatingAeadCodec server;
+	remote::RDSRotatingAeadCodec client;
+	const auto fixture = TestEnvelope(1);
+	if (server.init(keys.server, fixture.routeId, fixture.generation) != remote::RDSAeadResult::SuccessAeadResult
+		|| client.init(keys.client, fixture.routeId, fixture.generation) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto first = TestEnvelope(1);
+	auto late = TestEnvelope(2);
+	auto expired = TestEnvelope(3);
+	if (server.encrypt(&first) != remote::RDSAeadResult::SuccessAeadResult
+		|| server.encrypt(&late) != remote::RDSAeadResult::SuccessAeadResult
+		|| server.encrypt(&expired) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto replay = first;
+	if (client.decrypt(&first, 1) != remote::RDSAeadResult::SuccessAeadResult
+		|| server.advanceTransmitEpoch(9) != remote::RDSAeadResult::WrongKeyEpochAeadResult
+		|| server.advanceTransmitEpoch(8) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto next = TestEnvelope(4);
+	if (server.encrypt(&next) != remote::RDSAeadResult::SuccessAeadResult || next.flags != 8
+		|| client.decrypt(&next, 2) != remote::RDSAeadResult::WrongKeyEpochAeadResult
+		|| client.prepareReceiveEpoch(8) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto forged = next;
+	forged.payload.back() ^= 1;
+	if (client.decrypt(&forged, 3) != remote::RDSAeadResult::AuthenticationFailedAeadResult
+		|| client.receiveEpoch() != 7 || client.decrypt(&next, 4) != remote::RDSAeadResult::SuccessAeadResult
+		|| client.receiveEpoch() != 8 || client.decrypt(&replay, 5) != remote::RDSAeadResult::ReplayRejectedAeadResult
+		|| client.decrypt(&late, 100) != remote::RDSAeadResult::SuccessAeadResult
+		|| client.prepareReceiveEpoch(9) != remote::RDSAeadResult::WrongKeyEpochAeadResult
+		|| client.decrypt(&expired, 3004) != remote::RDSAeadResult::WrongKeyEpochAeadResult
+		|| client.prepareReceiveEpoch(9) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto reused = TestEnvelope(3);
+	return server.encrypt(&reused) == remote::RDSAeadResult::NonceReuseRejectedAeadResult;
+}
+
+bool TestIndependentRotationVector()
+{
+	remote::RDSAeadKey key{};
+	for (std::size_t index = 0; index < key.size(); ++index)
+		key[index] = static_cast<std::uint8_t>(index);
+	remote::RDSAeadKeyMaterial material;
+	material.set(0x1234, key, {0xA0, 0xA1, 0xA2, 0xA3}, {}, {});
+	remote::RDSUdpEnvelope envelope;
+	for (std::size_t index = 0; index < envelope.routeId.size(); ++index)
+		envelope.routeId[index] = static_cast<std::uint8_t>(index);
+	envelope.generation = 0x0102030405060708ULL;
+	envelope.sequence = 0x1112131415161718ULL;
+	envelope.payload = {0xDE, 0xAD, 0xBE, 0xEF, 0x01};
+	const std::vector<std::uint8_t> expected = {0xFE, 0xD0, 0x84, 0xAF, 0xE6, 0xAE, 0x37,
+		0x87, 0x1A, 0x45, 0xDB, 0xBC, 0xE0, 0xA9, 0x58, 0xC9, 0x41, 0x8A, 0x69, 0x5B, 0x28};
+	remote::RDSRotatingAeadCodec codec;
+	return codec.init(material, envelope.routeId, envelope.generation) == remote::RDSAeadResult::SuccessAeadResult
+		&& codec.advanceTransmitEpoch(0x1235) == remote::RDSAeadResult::SuccessAeadResult
+		&& codec.encrypt(&envelope) == remote::RDSAeadResult::SuccessAeadResult
+		&& envelope.flags == 0x1235 && envelope.payload == expected;
+}
+
 } // namespace
 
 int main()
@@ -256,6 +328,11 @@ int main()
 	{
 		std::cerr << "Independent AES-GCM vector test failed.\n";
 		return 7;
+	}
+	if (!TestRotationTransition(keys) || !TestIndependentRotationVector())
+	{
+		std::cerr << "AEAD epoch rotation test failed.\n";
+		return 8;
 	}
 	std::cout << "AEAD codec tests passed.\n";
 	return 0;

@@ -29,6 +29,7 @@ type Offer struct {
 	BindingKey      [32]byte
 	ExpiresAtUnix   int64
 	MaximumDatagram uint16
+	KeyRotation     bool
 }
 
 func EncodeOffer(offer Offer) ([]byte, error) {
@@ -42,6 +43,9 @@ func EncodeOffer(offer Offer) ([]byte, error) {
 	payload[5] = byte(offer.Role)
 	binary.BigEndian.PutUint16(payload[6:8], uint16(len(address)))
 	binary.BigEndian.PutUint16(payload[8:10], offer.MaximumDatagram)
+	if offer.KeyRotation {
+		binary.BigEndian.PutUint16(payload[10:12], 1)
+	}
 	binary.BigEndian.PutUint32(payload[12:16], offer.ConversationID)
 	binary.BigEndian.PutUint64(payload[16:24], offer.Generation)
 	binary.BigEndian.PutUint64(payload[24:32], uint64(offer.ExpiresAtUnix))
@@ -59,7 +63,7 @@ func DecodeOffer(payload []byte) (Offer, error) {
 	if addressLength == 0 || addressLength > MaximumOfferAddressSize || len(payload) != OfferHeaderSize+addressLength {
 		return Offer{}, ErrInvalidOffer
 	}
-	if payload[10] != 0 || payload[11] != 0 {
+	if payload[10] != 0 || payload[11] > 1 {
 		return Offer{}, ErrInvalidOffer
 	}
 
@@ -70,6 +74,7 @@ func DecodeOffer(payload []byte) (Offer, error) {
 		Role:            EndpointRole(payload[5]),
 		ExpiresAtUnix:   int64(binary.BigEndian.Uint64(payload[24:32])),
 		MaximumDatagram: binary.BigEndian.Uint16(payload[8:10]),
+		KeyRotation:     payload[11] == 1,
 	}
 	copy(offer.RouteID[:], payload[32:48])
 	copy(offer.BindingKey[:], payload[48:80])

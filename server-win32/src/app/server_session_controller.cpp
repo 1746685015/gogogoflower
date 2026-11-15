@@ -8,8 +8,6 @@
 
 #include "app/server_session_controller.h"
 
-#include "remote/invitation_xml.h"
-
 #include <windows.h>
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -30,6 +28,7 @@
 
 #include "remote/backup_archive.h"
 #include "remote/diagnostics.h"
+#include "remote/invitation_xml.h"
 #include "remote/remote_file_browser.h"
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
@@ -149,7 +148,8 @@ std::wstring KcpStateStatus(
 		status << L"[KCP Stopped] Data path is inactive";
 		break;
 	}
-	status << L"; elapsed_ms=" << metrics.elapsedMilliseconds
+	status << L"; key_epoch=" << metrics.kcp.transmitKeyEpoch << L"/" << metrics.kcp.receiveKeyEpoch
+		<< L"; elapsed_ms=" << metrics.elapsedMilliseconds
 		<< L", tx_packets=" << metrics.sentDatagrams
 		<< L", rx_packets=" << metrics.receivedDatagrams
 		<< L", rejected=" << metrics.rejectedDatagrams

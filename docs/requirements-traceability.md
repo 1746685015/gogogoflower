@@ -136,6 +136,7 @@
 | KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败及无 ACK 后重建；网络切换待补 |
 | KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，在线 route 跨过初始 TTL 后仍传输真实 RDP；网络切换和 key epoch 轮换待补 |
 | UDP NAT 重绑定 | Verified core | 五秒 MAC 挑战/应答、来源/nonce/上下文/过期/重放拒绝；本机代理切换映射后真实 KCP/RDP 保持原 session |
+| 会话内 key epoch 轮换 | Verified core | 双向 HKDF 更新、AEAD 确认、三秒过渡、时间/字节/包数上限；CNG/Python/Go 独立向量，真实 RDP 连同续租与 NAT 重绑定通过 |
 | 控制面 TLS 与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Schannel、缺证书/错误指纹 fail closed；公网 CA 双机验收待完成 |
 | 长期端点身份与本地撤销 | Verified core | `device_identity_tests`、`trusted_device_store_tests`、ADR-011 |
 | PAKE 评估与独立密码审计 | Not Started | 当前设备签名 + SAS 组合仍需外部评审和第二实现互操作 |

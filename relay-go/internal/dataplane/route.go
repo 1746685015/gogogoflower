@@ -252,7 +252,8 @@ func (registry *Registry) Bind(envelope Envelope, address *net.UDPAddr) (RouteSt
 }
 
 func (registry *Registry) Peer(envelope Envelope, source *net.UDPAddr) (*net.UDPAddr, error) {
-	if envelope.Type != TypeData || source == nil || len(envelope.Payload) == 0 {
+	if (envelope.Type != TypeData && envelope.Type != TypeKeyUpdate && envelope.Type != TypeKeyUpdateAck) ||
+		source == nil || len(envelope.Payload) == 0 {
 		return nil, ErrInvalidLength
 	}
 

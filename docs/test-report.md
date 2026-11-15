@@ -94,6 +94,7 @@
 | Session capacity limits | PASS | 全局/单 Server/单 Client IP session 上限、`CAPACITY_LIMIT`、断开后恢复 |
 | UDP per-route rate limits | PASS | 包/字节双令牌桶、Route 隔离、状态上限、超额丢弃统计 |
 | Authenticated NAT rebinding | PASS | Go/C++ 与 Python HMAC 向量一致，证明包必须来自被挑战地址；旧来源/重放/过期/撤销拒绝。真实 UDP 代理换端口后仍通过原 KCP session 完成 RDP 认证 |
+| In-session key rotation | PASS | CNG/Python/Go 更新向量一致；时间/字节阈值、确认丢失重试、超时、epoch 跳跃/回退/伪造/重放拒绝、三秒旧 key 过渡、协商兼容与防降级。真实 KCP/RDP 经多次双向轮换、续租和代理换端口后通过 |
 
 ## 结果解释
 

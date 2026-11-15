@@ -157,6 +157,7 @@ RDSDataOffer::RDSDataOffer()
 	, bindingKey()
 	, expiresAtUnix(0)
 	, maximumDatagram(0)
+	, keyRotation(false)
 {
 }
 
@@ -176,6 +177,7 @@ RDSDataOfferResult EncodeDataOffer(
 	(*payload)[5] = static_cast<std::uint8_t>(offer.role);
 	WriteUint16(static_cast<std::uint16_t>(offer.address.size()), payload->data() + 6);
 	WriteUint16(offer.maximumDatagram, payload->data() + 8);
+	WriteUint16(offer.keyRotation ? 1 : 0, payload->data() + 10);
 	WriteUint32(offer.conversationId, payload->data() + 12);
 	WriteUint64(offer.generation, payload->data() + 16);
 	WriteUint64(static_cast<std::uint64_t>(offer.expiresAtUnix), payload->data() + 24);
@@ -197,7 +199,7 @@ RDSDataOfferResult DecodeDataOffer(
 		return RDSDataOfferResult::InvalidMagicDataOfferResult;
 	if (payload[4] != DATA_OFFER_VERSION)
 		return RDSDataOfferResult::InvalidVersionDataOfferResult;
-	if (payload[10] != 0 || payload[11] != 0)
+	if (payload[10] != 0 || payload[11] > 1)
 		return RDSDataOfferResult::InvalidFieldDataOfferResult;
 
 	const std::size_t addressLength = ReadUint16(payload.data() + 6);
@@ -219,6 +221,7 @@ RDSDataOfferResult DecodeDataOffer(
 	decoded.role = static_cast<RDSDataEndpointRole>(payload[5]);
 	decoded.expiresAtUnix = static_cast<std::int64_t>(expiresAtUnix);
 	decoded.maximumDatagram = ReadUint16(payload.data() + 8);
+	decoded.keyRotation = payload[11] == 1;
 	std::copy_n(payload.begin() + 32, decoded.routeId.size(), decoded.routeId.begin());
 	std::copy_n(payload.begin() + 48, decoded.bindingKey.size(), decoded.bindingKey.begin());
 	const RDSDataOfferResult validation = ValidateOffer(decoded);

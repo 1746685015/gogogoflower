@@ -29,7 +29,9 @@ enum class RDSUdpPacketType : std::uint8_t
 	DataReadyUdpPacketType,
 	DataUdpPacketType,
 	RebindChallengeUdpPacketType,
-	RebindProofUdpPacketType
+	RebindProofUdpPacketType,
+	KeyUpdateUdpPacketType,
+	KeyUpdateAckUdpPacketType
 };
 
 enum class RDSUdpEnvelopeResult

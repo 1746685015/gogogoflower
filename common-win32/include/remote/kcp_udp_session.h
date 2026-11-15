@@ -39,6 +39,8 @@ struct RDSKcpUdpSessionConfiguration
 	std::uint32_t bindingTimeoutMilliseconds;
 	std::uint32_t acknowledgementTimeoutMilliseconds;
 	std::uint32_t keepaliveIntervalMilliseconds;
+	std::uint32_t keyUpdateIntervalMilliseconds;
+	std::uint64_t keyUpdateByteLimit;
 };
 
 struct RDSKcpUdpSessionMetrics

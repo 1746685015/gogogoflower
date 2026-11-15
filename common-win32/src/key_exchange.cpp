@@ -203,6 +203,11 @@ std::vector<std::uint8_t> BuildProtocolContext(
 	std::array<std::uint8_t, sizeof(keyEpoch)> epoch{};
 	WriteUint16(keyEpoch, epoch.data());
 	context.insert(context.end(), epoch.begin(), epoch.end());
+	if (offer.keyRotation)
+	{
+		context.push_back(0);
+		context.push_back(1);
+	}
 	return context;
 }
 

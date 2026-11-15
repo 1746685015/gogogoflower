@@ -131,7 +131,8 @@ std::wstring KcpStateStatus(const remote::RDSKcpUdpSessionMetrics &metrics)
 		status << L"[KCP Stopped] Data path is inactive";
 		break;
 	}
-	status << L"; elapsed_ms=" << metrics.elapsedMilliseconds
+	status << L"; key_epoch=" << metrics.kcp.transmitKeyEpoch << L"/" << metrics.kcp.receiveKeyEpoch
+		<< L"; elapsed_ms=" << metrics.elapsedMilliseconds
 		<< L", tx_packets=" << metrics.sentDatagrams
 		<< L", rx_packets=" << metrics.receivedDatagrams
 		<< L", rejected=" << metrics.rejectedDatagrams

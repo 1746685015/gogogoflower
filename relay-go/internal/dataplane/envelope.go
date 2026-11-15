@@ -29,6 +29,8 @@ const (
 	TypeData
 	TypeRebindChallenge
 	TypeRebindProof
+	TypeKeyUpdate
+	TypeKeyUpdateAck
 )
 
 type Envelope struct {
@@ -41,7 +43,7 @@ type Envelope struct {
 }
 
 func (packetType PacketType) valid() bool {
-	return packetType >= TypeDataHello && packetType <= TypeRebindProof
+	return packetType >= TypeDataHello && packetType <= TypeKeyUpdateAck
 }
 
 func Encode(envelope Envelope) ([]byte, error) {

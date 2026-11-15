@@ -14,6 +14,7 @@ target_link_libraries(remote_common PUBLIC Ole32 OleAut32)
 
 add_library(remote_relay STATIC
 	src/aead_codec.cpp
+	src/rotating_aead_codec.cpp
 	src/backup_archive.cpp
 	src/crypto_hash.cpp
 	src/data_offer.cpp

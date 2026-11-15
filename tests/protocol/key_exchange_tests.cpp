@@ -347,6 +347,28 @@ bool TestUserRejection()
 		&& server.state() == remote::RDSKeyExchangeState::RejectedKeyExchangeState;
 }
 
+bool TestRotationFeatureBoundToCommitment()
+{
+	remote::RDSKeyExchange server;
+	remote::RDSKeyExchange client;
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	serverOffer.keyRotation = true;
+	std::vector<std::uint8_t> serverCommit;
+	std::vector<std::uint8_t> clientCommit;
+	std::vector<std::uint8_t> serverReveal;
+	std::vector<std::uint8_t> clientReveal;
+	std::wstring authenticationCode;
+	return server.initialize(TestSessionId(), serverOffer, 1, &serverCommit)
+			== remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		&& client.initialize(TestSessionId(), clientOffer, 1, &clientCommit)
+			== remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		&& server.receiveCommit(clientCommit, &serverReveal) == remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		&& client.receiveCommit(serverCommit, &clientReveal) == remote::RDSKeyExchangeResult::SuccessKeyExchangeResult
+		&& server.receiveReveal(clientReveal, &authenticationCode)
+			== remote::RDSKeyExchangeResult::CommitmentMismatchKeyExchangeResult;
+}
+
 } // namespace
 
 int main()
@@ -380,6 +402,11 @@ int main()
 	{
 		std::cerr << "Recommitted device identity substitution test failed.\n";
 		return 5;
+	}
+	if (!TestRotationFeatureBoundToCommitment())
+	{
+		std::cerr << "Key rotation feature downgrade was accepted.\n";
+		return 7;
 	}
 	std::cout << "Key exchange tests passed.\n";
 	return 0;

@@ -86,6 +86,10 @@ Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 
 进程归属校验和受限 XML DOM，复现老师的本地 TCP 桥接流程。两种后端共用 TLS/KCP、认证和权限状态机。
 可运行 `tools/test-rdp-transport-integration.ps1 -Backend loopback [-Kcp]` 验证。
 
+双方支持 `KEY_ROTATION` 时，KCP 方向密钥每 30 分钟、1 GiB 或 2²⁰ 包触发 HKDF 更新，认证 ACK 后切换。
+旧接收 epoch 最多保留 3 秒，15 秒确认失败进入传输恢复。可用 `-Kcp -RotateKeys -RebindDataPort
+-LeaseHoldSeconds 20` 同时验证续租、换密钥和 NAT 映射变化。
+
 ## 构建 Windows 原型
 
 要求 Visual Studio 2022 C++ 桌面工具、Windows SDK 与 CMake 3.23+：

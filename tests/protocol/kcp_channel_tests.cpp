@@ -260,6 +260,136 @@ bool TestEncryptedChannelRejectsReplay()
 		&& std::equal(expected.begin(), expected.end(), received.begin());
 }
 
+bool TestKeyRotationWithLostControlPackets()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	serverOffer.keyRotation = true;
+	clientOffer.keyRotation = true;
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeyPair(serverOffer, &serverKeys, &clientKeys))
+		return false;
+	remote::RDSKcpConfiguration configuration;
+	configuration.keyUpdateIntervalMilliseconds = 5000;
+	remote::RDSKcpChannel server(serverOffer, 100, serverKeys, configuration);
+	remote::RDSKcpChannel client(clientOffer, 500, clientKeys, configuration);
+	if (!Activate(&server, serverOffer) || !Activate(&client, clientOffer))
+		return false;
+	bool droppedUpdate = false;
+	bool droppedAck = false;
+	auto forward = [&](remote::RDSKcpChannel *source, remote::RDSKcpChannel *destination)
+	{
+		std::vector<std::uint8_t> packet;
+		while (source->takeOutputPacket(&packet))
+		{
+			remote::RDSUdpEnvelope envelope;
+			if (remote::DecodeUdpEnvelope(packet, &envelope) != remote::RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult)
+				return false;
+			if (envelope.type == remote::RDSUdpPacketType::KeyUpdateUdpPacketType && !droppedUpdate)
+			{
+				droppedUpdate = true;
+				continue;
+			}
+			if (envelope.type == remote::RDSUdpPacketType::KeyUpdateAckUdpPacketType && !droppedAck)
+			{
+				droppedAck = true;
+				continue;
+			}
+			if (destination->inputPacket(packet) != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+				return false;
+		}
+		return true;
+	};
+	std::vector<std::uint8_t> sent;
+	std::vector<std::uint8_t> received;
+	std::array<std::uint8_t, 1024> storage{};
+	for (std::uint32_t now = 0; now <= 17000; now += 10)
+	{
+		if (now % 1000 == 0)
+		{
+			const std::array<std::uint8_t, 2> payload = {42, static_cast<std::uint8_t>(now / 1000)};
+			if (server.write(payload.data(), payload.size()) != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+				return false;
+			sent.insert(sent.end(), payload.begin(), payload.end());
+		}
+		if (server.update(now) != remote::RDSKcpChannelResult::SuccessKcpChannelResult || !forward(&server, &client)
+			|| client.update(now) != remote::RDSKcpChannelResult::SuccessKcpChannelResult || !forward(&client, &server))
+		{
+			return false;
+		}
+		std::size_t count = 0;
+		const auto read = client.read(storage.data(), storage.size(), &count);
+		if (read == remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+			received.insert(received.end(), storage.begin(), storage.begin() + count);
+		else if (read != remote::RDSKcpChannelResult::NoDataKcpChannelResult)
+			return false;
+	}
+	return droppedUpdate && droppedAck && received == sent && server.metrics().transmitKeyEpoch >= 6
+		&& client.metrics().receiveKeyEpoch == server.metrics().transmitKeyEpoch;
+}
+
+bool TestKeyRotationByteLimitAndTimeout()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	serverOffer.keyRotation = true;
+	clientOffer.keyRotation = true;
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeyPair(serverOffer, &serverKeys, &clientKeys))
+		return false;
+	remote::RDSKcpConfiguration configuration;
+	configuration.keyUpdateByteLimit = 1;
+	remote::RDSKcpChannel server(serverOffer, 100, serverKeys, configuration);
+	remote::RDSKcpChannel client(clientOffer, 500, clientKeys, configuration);
+	remote::RDSKcpChannel isolated(serverOffer, 1000, serverKeys, configuration);
+	if (!Activate(&server, serverOffer) || !Activate(&client, clientOffer) || !Activate(&isolated, serverOffer))
+		return false;
+	const std::array<std::uint8_t, 2> message = {1, 2};
+	if (server.write(message.data(), message.size()) != remote::RDSKcpChannelResult::SuccessKcpChannelResult
+		|| isolated.write(message.data(), message.size()) != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+	{
+		return false;
+	}
+	std::uint64_t serverSequence = 99;
+	std::uint64_t clientSequence = 499;
+	std::size_t maximumPacket = 0;
+	for (std::uint32_t now = 0; now < 200; now += 10)
+	{
+		if (server.update(now) != remote::RDSKcpChannelResult::SuccessKcpChannelResult
+			|| !Forward(&server, &client, &serverSequence, &maximumPacket)
+			|| client.update(now) != remote::RDSKcpChannelResult::SuccessKcpChannelResult
+			|| !Forward(&client, &server, &clientSequence, &maximumPacket))
+		{
+			return false;
+		}
+		if (server.metrics().transmitKeyEpoch > 3)
+			break;
+	}
+	if (server.metrics().transmitKeyEpoch != 4)
+	{
+		std::cerr << "Byte-limit epoch = " << server.metrics().transmitKeyEpoch << '\n';
+		return false;
+	}
+	// Keep draining output while withholding every peer acknowledgement.
+	for (std::uint32_t now = 0; now <= 15100; now += 10)
+	{
+		const auto result = isolated.update(now);
+		if (result == remote::RDSKcpChannelResult::ProtocolErrorKcpChannelResult)
+		{
+			return now >= 15000 && isolated.state() == remote::RDSKcpChannelState::FailedKcpChannelState;
+		}
+		if (result != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+			return false;
+		std::vector<std::uint8_t> ignored;
+		while (isolated.takeOutputPacket(&ignored))
+		{
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 int main()
@@ -277,6 +407,16 @@ int main()
 	if (!TestEncryptedChannelRejectsReplay())
 	{
 		std::cerr << "Encrypted KCP channel replay test failed.\n";
+		return 1;
+	}
+	if (!TestKeyRotationWithLostControlPackets())
+	{
+		std::cerr << "KCP key rotation with loss failed.\n";
+		return 1;
+	}
+	if (!TestKeyRotationByteLimitAndTimeout())
+	{
+		std::cerr << "KCP key rotation byte limit or timeout failed.\n";
 		return 1;
 	}
 	std::cout << "KCP channel tests passed.\n";

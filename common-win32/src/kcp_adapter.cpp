@@ -73,6 +73,8 @@ RDSKcpConfiguration::RDSKcpConfiguration()
 	, fastResend(2)
 	, noDelay(true)
 	, disableCongestionControl(false)
+	, keyUpdateIntervalMilliseconds(30U * 60U * 1000U)
+	, keyUpdateByteLimit(1024ULL * 1024ULL * 1024ULL)
 {
 }
 
@@ -84,6 +86,8 @@ RDSKcpMetrics::RDSKcpMetrics()
 	, smoothedRttMilliseconds(0)
 	, retransmissionTimeoutMilliseconds(0)
 	, pendingSendSegments(0)
+	, transmitKeyEpoch(0)
+	, receiveKeyEpoch(0)
 {
 }
 

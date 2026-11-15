@@ -91,3 +91,20 @@ func TestOfferRejectsInvalidAddress(t *testing.T) {
 		t.Fatalf("EncodeOffer error = %v, want ErrInvalidOfferAddress", err)
 	}
 }
+
+func TestOfferKeyRotationFeature(t *testing.T) {
+	offer := testOffer()
+	offer.KeyRotation = true
+	payload, err := EncodeOffer(offer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeOffer(payload)
+	if err != nil || !decoded.KeyRotation {
+		t.Fatalf("key rotation offer rejected %v", err)
+	}
+	payload[11] = 2
+	if _, err := DecodeOffer(payload); err == nil {
+		t.Fatal("unknown offer feature accepted")
+	}
+}

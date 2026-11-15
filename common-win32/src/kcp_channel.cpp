@@ -10,6 +10,8 @@
 #include <limits>
 #include <utility>
 
+#include "remote/rotating_aead_codec.h"
+
 namespace
 {
 
@@ -92,15 +94,26 @@ public:
 private:
 	bool matchesRoute(const RDSUdpEnvelope &envelope) const;
 	RDSKcpChannelResult collectOutput();
+	RDSKcpChannelResult queuePacket(RDSUdpPacketType type, std::vector<std::uint8_t> payload);
+	RDSKcpChannelResult updateKeys(std::uint32_t now);
+	RDSKcpChannelResult receiveKeyUpdate(const RDSUdpEnvelope &envelope);
 
 	RDSDataOffer m_offer;
 	RDSKcpConfiguration m_configuration;
 	RDSKcpAdapter m_adapter;
-	std::unique_ptr<RDSAeadCodec> m_aeadCodec;
+	std::unique_ptr<RDSRotatingAeadCodec> m_aeadCodec;
 	RDSKcpChannelState m_state;
 	std::uint64_t m_nextPacketSequence;
 	std::deque<std::vector<std::uint8_t>> m_outputPackets;
 	std::size_t m_outputBytes;
+	std::uint32_t m_now;
+	std::uint32_t m_lastRotation;
+	std::uint32_t m_updateStarted;
+	std::uint32_t m_updateLastSent;
+	std::uint16_t m_pendingEpoch;
+	std::uint64_t m_epochBytes;
+	std::uint64_t m_epochPackets;
+	bool m_clockInitialized;
 };
 
 RDSKcpChannel::RDSKcpChannelData::RDSKcpChannelData(
@@ -114,13 +127,27 @@ RDSKcpChannel::RDSKcpChannelData::RDSKcpChannelData(
 	, m_aeadCodec()
 	, m_state(RDSKcpChannelState::InvalidKcpChannelState)
 	, m_nextPacketSequence(initialPacketSequence)
+	, m_outputPackets()
 	, m_outputBytes(0)
+	, m_now(0)
+	, m_lastRotation(0)
+	, m_updateStarted(0)
+	, m_updateLastSent(0)
+	, m_pendingEpoch(0)
+	, m_epochBytes(0)
+	, m_epochPackets(0)
+	, m_clockInitialized(false)
 {
+	if (offer.keyRotation && (keyMaterial == nullptr || configuration.keyUpdateIntervalMilliseconds == 0
+		|| configuration.keyUpdateIntervalMilliseconds > 0x7FFFFFFFU || configuration.keyUpdateByteLimit == 0))
+	{
+		return;
+	}
 	if (keyMaterial != nullptr)
 	{
-		m_aeadCodec = std::make_unique<RDSAeadCodec>();
+		m_aeadCodec = std::make_unique<RDSRotatingAeadCodec>();
 		if (!m_aeadCodec
-			|| m_aeadCodec->init(*keyMaterial) != RDSAeadResult::SuccessAeadResult)
+			|| m_aeadCodec->init(*keyMaterial, offer.routeId, offer.generation) != RDSAeadResult::SuccessAeadResult)
 			return;
 	}
 	std::vector<std::uint8_t> encodedOffer;
@@ -179,7 +206,9 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 		m_state = RDSKcpChannelState::ActiveKcpChannelState;
 		return RDSKcpChannelResult::SuccessKcpChannelResult;
 	}
-	if (envelope.type != RDSUdpPacketType::DataUdpPacketType
+	const bool keyMessage = envelope.type == RDSUdpPacketType::KeyUpdateUdpPacketType
+		|| envelope.type == RDSUdpPacketType::KeyUpdateAckUdpPacketType;
+	if ((envelope.type != RDSUdpPacketType::DataUdpPacketType && !(keyMessage && m_offer.keyRotation))
 		|| m_state != RDSKcpChannelState::ActiveKcpChannelState
 		|| envelope.sequence == 0
 		|| envelope.payload.empty()
@@ -187,7 +216,7 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
 	if (m_aeadCodec)
 	{
-		const RDSAeadResult result = m_aeadCodec->decrypt(&envelope);
+		const RDSAeadResult result = m_aeadCodec->decrypt(&envelope, m_now);
 		if (result != RDSAeadResult::SuccessAeadResult)
 			return MapAeadResult(result);
 	}
@@ -195,6 +224,8 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 	{
 		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
 	}
+	if (keyMessage)
+		return receiveKeyUpdate(envelope);
 	return MapAdapterResult(
 		m_adapter.inputDatagram(envelope.payload.data(), envelope.payload.size()));
 }
@@ -223,6 +254,20 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::update(
 {
 	if (m_state != RDSKcpChannelState::ActiveKcpChannelState)
 		return RDSKcpChannelResult::NotActiveKcpChannelResult;
+	m_now = currentMilliseconds;
+	if (!m_clockInitialized)
+	{
+		m_clockInitialized = true;
+		m_lastRotation = currentMilliseconds;
+	}
+	if (m_aeadCodec)
+		m_aeadCodec->retirePreviousKey(currentMilliseconds);
+	if (m_offer.keyRotation)
+	{
+		const auto keyResult = updateKeys(currentMilliseconds);
+		if (keyResult != RDSKcpChannelResult::SuccessKcpChannelResult)
+			return keyResult;
+	}
 	const RDSKcpChannelResult updateResult =
 		MapAdapterResult(m_adapter.update(currentMilliseconds));
 	if (updateResult != RDSKcpChannelResult::SuccessKcpChannelResult)
@@ -235,43 +280,105 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::collectOutput()
 	std::vector<std::uint8_t> datagram;
 	while (m_adapter.takeOutputDatagram(&datagram))
 	{
-		if (m_nextPacketSequence == 0
-			|| m_outputPackets.size()
-				>= m_configuration.maximumOutputDatagrams)
-		{
-			m_state = RDSKcpChannelState::FailedKcpChannelState;
-			return RDSKcpChannelResult::QueueFullKcpChannelResult;
-		}
-
-		RDSUdpEnvelope envelope;
-		envelope.type = RDSUdpPacketType::DataUdpPacketType;
-		envelope.routeId = m_offer.routeId;
-		envelope.generation = m_offer.generation;
-		envelope.sequence = m_nextPacketSequence++;
-		envelope.payload = std::move(datagram);
-		if (m_aeadCodec)
-		{
-			const RDSAeadResult result = m_aeadCodec->encrypt(&envelope);
-			if (result != RDSAeadResult::SuccessAeadResult)
-			{
-				m_state = RDSKcpChannelState::FailedKcpChannelState;
-				return MapAeadResult(result);
-			}
-		}
-		std::vector<std::uint8_t> packet;
-		if (EncodeUdpEnvelope(envelope, &packet)
-			!= RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
-			|| m_outputBytes + packet.size()
-				> m_configuration.maximumOutputBytes)
-		{
-			m_state = RDSKcpChannelState::FailedKcpChannelState;
-			return RDSKcpChannelResult::QueueFullKcpChannelResult;
-		}
-		m_outputBytes += packet.size();
-		m_outputPackets.push_back(std::move(packet));
+		const auto result = queuePacket(RDSUdpPacketType::DataUdpPacketType, std::move(datagram));
+		if (result != RDSKcpChannelResult::SuccessKcpChannelResult)
+			return result;
 		datagram.clear();
 	}
 	return RDSKcpChannelResult::SuccessKcpChannelResult;
+}
+
+RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::queuePacket(
+	RDSUdpPacketType type, std::vector<std::uint8_t> payload)
+{
+	if (m_nextPacketSequence == 0 || m_outputPackets.size() >= m_configuration.maximumOutputDatagrams
+		|| (m_offer.keyRotation && m_epochPackets >= (1U << 24U)))
+	{
+		m_state = RDSKcpChannelState::FailedKcpChannelState;
+		return RDSKcpChannelResult::QueueFullKcpChannelResult;
+	}
+	RDSUdpEnvelope envelope;
+	envelope.type = type;
+	envelope.routeId = m_offer.routeId;
+	envelope.generation = m_offer.generation;
+	envelope.sequence = m_nextPacketSequence++;
+	envelope.payload = std::move(payload);
+	if (m_aeadCodec)
+	{
+		const auto result = m_aeadCodec->encrypt(&envelope);
+		if (result != RDSAeadResult::SuccessAeadResult)
+		{
+			m_state = RDSKcpChannelState::FailedKcpChannelState;
+			return MapAeadResult(result);
+		}
+	}
+	std::vector<std::uint8_t> packet;
+	if (EncodeUdpEnvelope(envelope, &packet) != RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult
+		|| m_outputBytes + packet.size() > m_configuration.maximumOutputBytes)
+	{
+		m_state = RDSKcpChannelState::FailedKcpChannelState;
+		return RDSKcpChannelResult::QueueFullKcpChannelResult;
+	}
+	m_epochBytes += packet.size();
+	++m_epochPackets;
+	m_outputBytes += packet.size();
+	m_outputPackets.push_back(std::move(packet));
+	return RDSKcpChannelResult::SuccessKcpChannelResult;
+}
+
+RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::updateKeys(std::uint32_t now)
+{
+	if (m_pendingEpoch == 0 && (now - m_lastRotation >= m_configuration.keyUpdateIntervalMilliseconds
+		|| m_epochBytes >= m_configuration.keyUpdateByteLimit || m_epochPackets >= (1U << 20U)))
+	{
+		if (m_aeadCodec->transmitEpoch() == (std::numeric_limits<std::uint16_t>::max)())
+		{
+			m_state = RDSKcpChannelState::FailedKcpChannelState;
+			return RDSKcpChannelResult::WrongKeyEpochKcpChannelResult;
+		}
+		m_pendingEpoch = static_cast<std::uint16_t>(m_aeadCodec->transmitEpoch() + 1);
+		m_updateStarted = now;
+		m_updateLastSent = now - 250U;
+	}
+	if (m_pendingEpoch == 0)
+		return RDSKcpChannelResult::SuccessKcpChannelResult;
+	if (now - m_updateStarted >= 15000U)
+	{
+		m_state = RDSKcpChannelState::FailedKcpChannelState;
+		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	}
+	if (now - m_updateLastSent < 250U)
+		return RDSKcpChannelResult::SuccessKcpChannelResult;
+	m_updateLastSent = now;
+	return queuePacket(RDSUdpPacketType::KeyUpdateUdpPacketType,
+		{static_cast<std::uint8_t>(m_pendingEpoch >> 8), static_cast<std::uint8_t>(m_pendingEpoch)});
+}
+
+RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::receiveKeyUpdate(const RDSUdpEnvelope &envelope)
+{
+	if (!m_aeadCodec || envelope.payload.size() != 2)
+		return RDSKcpChannelResult::ProtocolErrorKcpChannelResult;
+	const auto epoch = static_cast<std::uint16_t>((envelope.payload[0] << 8) | envelope.payload[1]);
+	if (envelope.type == RDSUdpPacketType::KeyUpdateUdpPacketType)
+	{
+		const auto result = m_aeadCodec->prepareReceiveEpoch(epoch);
+		if (result != RDSAeadResult::SuccessAeadResult)
+			return MapAeadResult(result);
+		return queuePacket(RDSUdpPacketType::KeyUpdateAckUdpPacketType, envelope.payload);
+	}
+	if (epoch == m_aeadCodec->transmitEpoch())
+		return RDSKcpChannelResult::SuccessKcpChannelResult;
+	if (m_pendingEpoch == 0 || epoch != m_pendingEpoch)
+		return RDSKcpChannelResult::WrongKeyEpochKcpChannelResult;
+	const auto result = m_aeadCodec->advanceTransmitEpoch(epoch);
+	if (result == RDSAeadResult::SuccessAeadResult)
+	{
+		m_pendingEpoch = 0;
+		m_lastRotation = m_now;
+		m_epochBytes = 0;
+		m_epochPackets = 0;
+	}
+	return MapAeadResult(result);
 }
 
 std::uint32_t RDSKcpChannel::RDSKcpChannelData::nextUpdateTime(
@@ -339,7 +446,13 @@ RDSKcpChannel::~RDSKcpChannel() = default;
 
 RDSKcpMetrics RDSKcpChannel::RDSKcpChannelData::metrics() const
 {
-	return m_adapter.metrics();
+	auto metrics = m_adapter.metrics();
+	if (m_aeadCodec)
+	{
+		metrics.transmitKeyEpoch = m_aeadCodec->transmitEpoch();
+		metrics.receiveKeyEpoch = m_aeadCodec->receiveEpoch();
+	}
+	return metrics;
 }
 
 RDSKcpMetrics RDSKcpChannel::metrics() const

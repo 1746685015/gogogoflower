@@ -37,6 +37,8 @@ struct RDSKcpConfiguration
 	int fastResend;
 	bool noDelay;
 	bool disableCongestionControl;
+	std::uint32_t keyUpdateIntervalMilliseconds;
+	std::uint64_t keyUpdateByteLimit;
 };
 
 struct RDSKcpMetrics
@@ -50,6 +52,8 @@ struct RDSKcpMetrics
 	int smoothedRttMilliseconds;
 	int retransmissionTimeoutMilliseconds;
 	int pendingSendSegments;
+	std::uint16_t transmitKeyEpoch;
+	std::uint16_t receiveKeyEpoch;
 };
 
 enum class RDSKcpAdapterResult

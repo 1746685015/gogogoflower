@@ -443,6 +443,9 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	remote::RDSRelaySessionId sessionId = observer.sessionId();
 	remote::RDSDataOffer offer;
 	remote::RDSKcpUdpSessionConfiguration kcpConfiguration;
+	const bool testKeyRotation = GetEnvironmentVariableW(L"RDS_TEST_KEY_ROTATION", nullptr, 0) != 0;
+	if (testKeyRotation)
+		kcpConfiguration.keyUpdateIntervalMilliseconds = 5000;
 	if (fallbackAck)
 		kcpConfiguration.acknowledgementTimeoutMilliseconds = 1000;
 	remote::RDSKcpUdpSession kcpSession(kcpConfiguration);
@@ -487,6 +490,13 @@ int wmain(int argumentCount, wchar_t *arguments[])
 				return 17;
 			}
 			std::wcerr << L"KCP lease renewed beyond original route expiration.\n";
+			if (testKeyRotation)
+			{
+				const auto metrics = kcpSession.metrics();
+				if (metrics.kcp.transmitKeyEpoch < 3 || metrics.kcp.receiveKeyEpoch < 3)
+					return 18;
+				std::wcerr << L"KCP traffic keys rotated in both directions without replacing the session.\n";
+			}
 		}
 		if (transportReady && fallbackAck)
 		{
@@ -721,6 +731,35 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	std::wcerr << L"Viewer authentication/streaming barrier=" << readiness.isStreaming() << L".\n";
 	std::wcerr << L"RDP byte wait completed; sent=" << stream->bytesSent()
 		<< L", received=" << stream->bytesReceived() << L".\n";
+	bool liveHoldPassed = true;
+	wchar_t liveHoldValue[16] = {};
+	if (exchangedRdpBytes && GetEnvironmentVariableW(L"RDS_TEST_STREAM_HOLD", liveHoldValue, 16) != 0)
+	{
+		std::uint16_t seconds = 0;
+		if (!ParsePort(liveHoldValue, &seconds) || seconds > 28800)
+			return 19;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+		liveHoldPassed = WaitWithMessages([&]() {
+			const auto lease = observer.readyMessage(remote::RDSRelayMessageType::DataLeaseRelayMessageType);
+			if (!lease.empty() && kcpSession.renewLease(lease) != ERROR_SUCCESS)
+				return false;
+			return std::chrono::steady_clock::now() >= deadline;
+		}, [&]() {
+			return observer.hasFailed() || kcpSession.state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState
+				|| (loopback && FAILED(bridge.result()))
+				|| (role == remote::RDSRelayRole::ClientRelayRole
+					&& viewerProbe.connectionState() != remote::RDSViewerConnectionState::AuthenticatedViewerConnectionState);
+		}, std::chrono::seconds(seconds + 2));
+		if (liveHoldPassed && testKeyRotation)
+		{
+			const auto metrics = kcpSession.metrics();
+			liveHoldPassed = metrics.kcp.transmitKeyEpoch >= 3 && metrics.kcp.receiveKeyEpoch >= 3;
+			if (liveHoldPassed)
+				std::wcerr << L"KCP traffic keys rotated in both directions without replacing the session.\n";
+		}
+		if (liveHoldPassed)
+			std::wcerr << L"Authenticated RDP Streaming remained active throughout the live hold.\n";
+	}
 
 	std::wcerr << L"Disconnecting RDP objects.\n";
 	viewerProbe.disconnect();
@@ -736,7 +775,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	kcpSession.stop();
 	connection.stop();
 	std::wcerr << L"Relay transport stopped.\n";
-	if (!exchangedRdpBytes)
+	if (!exchangedRdpBytes || !liveHoldPassed)
 	{
 		std::wcerr << L"RDP stack did not reach authenticated Streaming with bidirectional bytes; sent="
 			<< stream->bytesSent() << L", received=" << stream->bytesReceived() << L".\n";

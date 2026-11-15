@@ -12,10 +12,13 @@ param(
 	[switch]$FallbackAfterKcpFailure,
 	[switch]$FallbackAfterAckTimeout,
 	[switch]$RebindDataPort,
+	[switch]$RotateKeys,
 	[ValidateRange(1024, 65535)]
 	[int]$ProxyPort = 39202,
 	[ValidateRange(0, 120)]
 	[int]$LeaseHoldSeconds = 0,
+	[ValidateRange(0, 28800)]
+	[int]$LiveHoldSeconds = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateSet("direct", "loopback")]
@@ -25,7 +28,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($RebindDataPort -and (-not $Kcp -or $LeaseHoldSeconds -lt 14 -or $FallbackAfterAckTimeout -or
+if ($RotateKeys -and (-not $Kcp -or ($LeaseHoldSeconds -lt 20 -and $LiveHoldSeconds -lt 20)))
+{
+	throw "Traffic key rotation requires KCP and a lease hold of at least 20 seconds."
+}
+if ($RebindDataPort -and (-not $Kcp -or ($LeaseHoldSeconds -lt 14 -and $LiveHoldSeconds -lt 14) -or $FallbackAfterAckTimeout -or
 	$ProxyPort -eq $DataPort))
 {
 	throw "NAT rebinding requires KCP, a distinct proxy port and a lease hold of at least 14 seconds."
@@ -123,6 +130,8 @@ $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
 $previousTransportMode = $env:RDS_TRANSPORT_MODE
 $previousRdpBackend = $env:RDS_RDP_BACKEND
 $previousTestProxy = $env:RDS_TEST_UDP_PROXY
+$previousTestKeyRotation = $env:RDS_TEST_KEY_ROTATION
+$previousStreamHold = $env:RDS_TEST_STREAM_HOLD
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
@@ -130,6 +139,8 @@ try
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
 	$env:RDS_TRANSPORT_MODE = $TransportMode
 	$env:RDS_RDP_BACKEND = $Backend
+	if ($RotateKeys) { $env:RDS_TEST_KEY_ROTATION = "1" }
+	if ($LiveHoldSeconds -gt 0) { $env:RDS_TEST_STREAM_HOLD = $LiveHoldSeconds.ToString() }
 	if ($RebindDataPort)
 	{
 		$env:RDS_TEST_UDP_PROXY = $ProxyPort.ToString()
@@ -146,7 +157,7 @@ try
 				"-data-public-address", "127.0.0.1:$DataPort", "-tls-cert", $tlsMaterial.CertificatePath,
 				"-tls-key", $tlsMaterial.PrivateKeyPath)
 		}
-		if ($LeaseHoldSeconds -gt 0)
+		if ($LeaseHoldSeconds -gt 0 -or $LiveHoldSeconds -gt 0)
 		{
 			$relayArguments += @("-data-route-ttl", "12s")
 		}
@@ -232,7 +243,7 @@ try
 		-RedirectStandardOutput $clientOutput `
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
-	if (-not $clientProcess.WaitForExit((45 + $LeaseHoldSeconds) * 1000))
+	if (-not $clientProcess.WaitForExit((45 + $LeaseHoldSeconds + $LiveHoldSeconds) * 1000))
 	{
 		throw "Client RDP transport probe did not exit within 45 seconds."
 	}
@@ -306,12 +317,34 @@ try
 	{
 		throw "The NAT mapping change was not injected."
 	}
+	if ($RotateKeys)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			if (-not (Get-Content -LiteralPath $logPath -Raw).Contains("KCP traffic keys rotated in both directions"))
+			{
+				throw "Traffic key rotation was not verified at both endpoints."
+			}
+		}
+	}
+	if ($LiveHoldSeconds -gt 0)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			if (-not (Get-Content -LiteralPath $logPath -Raw).Contains("Authenticated RDP Streaming remained active"))
+			{
+				throw "The RDP session did not remain authenticated throughout the hold."
+			}
+		}
+	}
 	$transport = if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
 finally
 {
 	$env:RDS_TEST_UDP_PROXY = $previousTestProxy
+	$env:RDS_TEST_KEY_ROTATION = $previousTestKeyRotation
+	$env:RDS_TEST_STREAM_HOLD = $previousStreamHold
 	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
 	{
 		Stop-Process -Id $proxyProcess.Id -Force

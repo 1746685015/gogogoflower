@@ -129,7 +129,7 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 		}
 		server.bound.Add(1)
 		server.sendReady(connection, envelope.RouteID, envelope.Sequence)
-	case TypeData:
+	case TypeData, TypeKeyUpdate, TypeKeyUpdateAck:
 		peer, err := server.registry.Peer(envelope, source)
 		if err != nil {
 			server.dropped.Add(1)

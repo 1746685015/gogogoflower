@@ -54,6 +54,7 @@ struct RDSDataOffer
 	RDSDataBindingKey bindingKey;
 	std::int64_t expiresAtUnix;
 	std::uint16_t maximumDatagram;
+	bool keyRotation;
 };
 
 RDSDataOfferResult EncodeDataOffer(

@@ -43,6 +43,9 @@ func TestPairOffersIsolatedDataPlaneCredentials(t *testing.T) {
 
 	serverOffer := decodeDataOffer(t, serverOfferMessage)
 	clientOffer := decodeDataOffer(t, clientOfferMessage)
+	if !serverOffer.KeyRotation || !clientOffer.KeyRotation {
+		t.Fatal("mutually supported traffic key rotation was not negotiated")
+	}
 	if serverOffer.Role != dataplane.ServerEndpointRole || clientOffer.Role != dataplane.ClientEndpointRole {
 		t.Fatalf("data offer roles = (%d, %d), want (server, client)", serverOffer.Role, clientOffer.Role)
 	}
@@ -92,6 +95,24 @@ func TestPairOffersIsolatedDataPlaneCredentials(t *testing.T) {
 		t.Fatalf("client Close returned an error: %v", err)
 	}
 	waitForRouteRemoval(t, registry, routeID)
+}
+
+func TestOldPeerReceivesOfferWithoutKeyRotation(t *testing.T) {
+	address, _, _, stop := startDataOfferTestServer(t)
+	defer stop()
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	clientConnection := dialTestEndpoint(t, address)
+	defer clientConnection.Close()
+	sendTestHelloWithCapabilities(t, clientConnection, "client", relayCapabilities & ^capabilityKeyRotation)
+	sendKeyMessage(t, serverConnection, protocol.TypeRegister, 1, "rotation-compatibility-key")
+	_ = readTestMessage(t, serverConnection)
+	sendKeyMessage(t, clientConnection, protocol.TypeConnect, 2, "rotation-compatibility-key")
+	serverOffer := decodeDataOffer(t, readTestMessage(t, serverConnection))
+	clientOffer := decodeDataOffer(t, readTestMessage(t, clientConnection))
+	if serverOffer.KeyRotation || clientOffer.KeyRotation {
+		t.Fatal("rotation enabled without mutual capability support")
+	}
 }
 
 func verifyRelayReady(
