@@ -9,6 +9,7 @@
 #include "app/server_session_controller.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 
@@ -39,6 +40,20 @@ namespace
 constexpr unsigned long DEFAULT_CONTROL_LEASE_SECONDS = 300;
 constexpr unsigned long MAXIMUM_CONTROL_LEASE_SECONDS = 3600;
 constexpr std::uint64_t KEY_EXCHANGE_REQUEST_ID = 1;
+
+std::wstring ChooseDiagnosticMaterial(HWND owner)
+{
+	std::vector<wchar_t> path(32768, L'\0');
+	OPENFILENAMEW dialog = {};
+	dialog.lStructSize = sizeof(dialog);
+	dialog.hwndOwner = owner;
+	dialog.lpstrFile = path.data();
+	dialog.nMaxFile = static_cast<DWORD>(path.size());
+	dialog.lpstrTitle = L"Choose one diagnostic log, error report, or screenshot to share";
+	dialog.lpstrFilter = L"Logs and error reports\0*.log;*.txt;*.json;*.xml;*.csv\0Screenshots\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0";
+	dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+	return GetOpenFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring();
+}
 
 bool IsKeyExchangeMessage(remote::RDSRelayMessageType messageType)
 {
@@ -341,7 +356,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	participant.name = participantName;
 	participant.controlPending = false;
 	participant.authorizedFileRoot.clear();
-	participant.fileTasks = std::make_unique<RDSFileTaskController>(L"server", true);
+	participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
 	if (!participant.fileTasks)
 		result = E_OUTOFMEMORY;
 	participant.kcpSession = std::move(kcpSession);
@@ -1176,6 +1191,10 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	}
 	if (messageType == RDSRelayMessageType::DiagnosticRequestRelayMessageType)
 	{
+		const auto participant = m_participants.find(sessionId);
+		if (participant == m_participants.end() || !participant->second.fileTasks)
+			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		const auto fileTasks = participant->second.fileTasks;
 		std::uint32_t categories = 0;
 		if (DecodeDiagnosticRequest(payload, &categories)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
@@ -1191,6 +1210,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 				L"key will be collected. Approve this one request?",
 				L"Approve diagnostic summary",
 				MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES;
+		if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
+			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 		if (!approved)
 		{
 			std::vector<std::uint8_t> reason;
@@ -1233,6 +1254,28 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			sessionId,
 			requestId,
 			L"returned");
+		if (sendResult == ERROR_SUCCESS && !AutoApproveTasks())
+		{
+			const int attach = MessageBoxW(GetParent(m_sessionHost),
+				L"The summary was returned. Attach one log, error report, or existing screenshot for this Viewer? "
+				L"You will choose the file explicitly. The Viewer will choose where to save it for review.",
+				L"Select diagnostic material", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+			if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
+				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+			if (attach == IDYES)
+			{
+				const std::wstring selected = ChooseDiagnosticMaterial(GetParent(m_sessionHost));
+				if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
+					return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+				if (!selected.empty())
+				{
+					const HRESULT attachment = fileTasks->offerFile(selected, status);
+					AppendTaskAuditRecord(L"server", L"diagnostic-material-offered", sessionId, requestId,
+						SUCCEEDED(attachment) ? L"pending" : L"failed");
+					return attachment;
+				}
+			}
+		}
 		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 	}
 	if (messageType != RDSRelayMessageType::CommandOfferRelayMessageType)
@@ -1240,7 +1283,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		const auto participant = m_participants.find(sessionId);
 		if (participant == m_participants.end() || !participant->second.fileTasks)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		return participant->second.fileTasks->handleMessage(
+		const auto fileTasks = participant->second.fileTasks;
+		return fileTasks->handleMessage(
 			messageType,
 			requestId,
 			payload,
@@ -1637,6 +1681,16 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 		for (auto &participant : m_participants)
 		{
+			const auto files = participant.second.fileTasks;
+			if (files)
+			{
+				const HRESULT fileResult = files->pollPreparation(status);
+				if (fileResult != S_FALSE)
+				{
+					*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+					return fileResult;
+				}
+			}
 			if (participant.second.bridge && FAILED(participant.second.bridge->result()))
 			{
 				const RDSRelaySessionId sessionId = participant.first;
@@ -1780,7 +1834,8 @@ bool RDSServerSessionController::supportsApplicationAction(
 	return action == RDSApplicationAction::CycleSharedDisplayApplicationAction
 		|| action == RDSApplicationAction::RefreshSharedDisplayApplicationAction
 		|| action == RDSApplicationAction::ToggleRecordingApplicationAction
-		|| action == RDSApplicationAction::OfferBackupApplicationAction;
+		|| action == RDSApplicationAction::OfferBackupApplicationAction
+		|| action == RDSApplicationAction::CancelFileTasksApplicationAction;
 }
 
 HRESULT RDSServerSessionController::performApplicationAction(
@@ -1791,6 +1846,17 @@ HRESULT RDSServerSessionController::performApplicationAction(
 	UNREFERENCED_PARAMETER(argument);
 	if (status == nullptr)
 		return E_POINTER;
+	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
+	{
+		for (auto &participant : m_participants)
+		{
+			if (participant.second.fileTasks)
+				participant.second.fileTasks->cancel(status);
+		}
+		if (m_participants.empty())
+			*status = L"No active file or backup tasks.";
+		return S_OK;
+	}
 	if (action == RDSApplicationAction::OfferBackupApplicationAction)
 	{
 		if (m_participants.empty())
@@ -1801,45 +1867,12 @@ HRESULT RDSServerSessionController::performApplicationAction(
 			return E_INVALIDARG;
 		const std::wstring sourceDirectory = argument.substr(0, separator);
 		const std::wstring archivePath = argument.substr(separator + 1U);
-		RDSBackupSummary summary;
-		HRESULT result = InspectBackupScope(sourceDirectory, &summary);
-		if (FAILED(result))
-			return result;
-		const std::wstring prompt = L"Create and upload a backup of the selected "
-			L"folder only?\n\nFiles: " + std::to_wstring(summary.fileCount)
-			+ L"\nContent bytes: " + std::to_wstring(summary.contentBytes);
-		if (!AutoApproveTasks() && MessageBoxW(
-			GetParent(m_sessionHost),
-			prompt.c_str(),
-			L"Approve backup upload",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-		std::atomic<bool> cancelRequested(false);
-		result = CreateBackupArchive(
-			sourceDirectory,
-			archivePath,
-			&cancelRequested,
-			&summary);
-		if (FAILED(result))
-			return result;
 		auto participant = m_controllerSessionId == RDSRelaySessionId()
 			? m_participants.begin()
 			: m_participants.find(m_controllerSessionId);
 		if (participant == m_participants.end() || !participant->second.fileTasks)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		result = participant->second.fileTasks->offerFile(archivePath, status);
-		if (SUCCEEDED(result))
-		{
-			*status = L"Backup archive created from " + std::to_wstring(summary.fileCount)
-				+ L" files and offered through the verified file channel. " + *status;
-			AppendTaskAuditRecord(
-				L"server",
-				L"backup-offered",
-				participant->first,
-				0,
-				L"pending");
-		}
-		return result;
+		return participant->second.fileTasks->offerBackup(sourceDirectory, archivePath, status);
 	}
 	if (action == RDSApplicationAction::ToggleRecordingApplicationAction)
 	{

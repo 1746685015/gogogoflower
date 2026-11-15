@@ -100,7 +100,7 @@ private:
 		std::unique_ptr<RDSKcpUdpSession> kcpSession;
 		std::unique_ptr<RDSLoopbackBridge> bridge;
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
-		std::unique_ptr<RDSFileTaskController> fileTasks;
+		std::shared_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
 		bool controlPending;
 		RDSKcpUdpSessionState reportedKcpState;

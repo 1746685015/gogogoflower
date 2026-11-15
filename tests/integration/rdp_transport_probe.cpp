@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -27,6 +28,7 @@
 #include "rdp/rdp_sharing_probe.h"
 #include "rdp/rdp_viewer_probe.h"
 #include "remote/com_apartment.h"
+#include "remote/file_task_controller.h"
 #include "remote/invitation_xml.h"
 #include "remote/kcp_udp_session.h"
 #include "remote/loopback_bridge.h"
@@ -66,6 +68,11 @@ public:
 	unsigned int resetCount() const;
 	remote::RDSRelaySessionId sessionId() const;
 	std::vector<std::uint8_t> takeInvitation();
+	void attachFiles(remote::RDSFileTaskController *files);
+	void stopFiles();
+	HRESULT offerFile(const std::wstring &path);
+	HRESULT pollFiles();
+	bool outgoingFileVerified() const;
 
 private:
 	std::atomic<bool> m_paired;
@@ -77,6 +84,9 @@ private:
 	remote::RDSDataOffer m_offer;
 	bool m_hasOffer;
 	std::map<remote::RDSRelayMessageType, std::vector<std::uint8_t>> m_readyMessages;
+	std::mutex m_fileMutex;
+	remote::RDSFileTaskController *m_files;
+	std::atomic<bool> m_outgoingFileVerified;
 };
 
 RDSRdpRelayObserver::RDSRdpRelayObserver()
@@ -89,6 +99,9 @@ RDSRdpRelayObserver::RDSRdpRelayObserver()
 	, m_offer()
 	, m_hasOffer(false)
 	, m_readyMessages()
+	, m_fileMutex()
+	, m_files(nullptr)
+	, m_outgoingFileVerified(false)
 {
 }
 
@@ -119,6 +132,32 @@ void RDSRdpRelayObserver::onRelayTaskMessage(
 	const remote::RDSRelaySessionId &sessionId,
 	const std::vector<std::uint8_t> &payload)
 {
+	const bool fileMessage = messageType == remote::RDSRelayMessageType::FileOfferRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileAcceptRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileChunkRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileAckRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileFinishRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileVerifyRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::FileCancelRelayMessageType
+		|| messageType == remote::RDSRelayMessageType::TaskErrorRelayMessageType;
+	if (fileMessage)
+	{
+		std::lock_guard<std::mutex> fileLock(m_fileMutex);
+		std::wstring status;
+		const HRESULT result = m_files != nullptr && sessionId == this->sessionId()
+			? m_files->handleMessage(messageType, requestId, payload, &status) : E_UNEXPECTED;
+		if (FAILED(result))
+		{
+			std::wcerr << L"Concurrent file message failed, type=" << static_cast<int>(messageType)
+				<< L", HRESULT=" << static_cast<unsigned long>(result) << L".\n";
+			m_failed.store(true);
+		}
+		else if (messageType == remote::RDSRelayMessageType::FileVerifyRelayMessageType)
+		{
+			m_outgoingFileVerified.store(true);
+		}
+		return;
+	}
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if ((messageType != remote::RDSRelayMessageType::TransportReadyRelayMessageType
 			&& messageType != remote::RDSRelayMessageType::ViewerReadyRelayMessageType
@@ -131,6 +170,82 @@ void RDSRdpRelayObserver::onRelayTaskMessage(
 		return;
 	}
 	m_readyMessages[messageType] = payload;
+}
+
+void RDSRdpRelayObserver::attachFiles(remote::RDSFileTaskController *files)
+{
+	std::lock_guard<std::mutex> lock(m_fileMutex);
+	m_files = files;
+}
+
+void RDSRdpRelayObserver::stopFiles()
+{
+	std::lock_guard<std::mutex> lock(m_fileMutex);
+	if (m_files != nullptr)
+		m_files->stop();
+	m_files = nullptr;
+}
+
+HRESULT RDSRdpRelayObserver::offerFile(const std::wstring &path)
+{
+	std::lock_guard<std::mutex> lock(m_fileMutex);
+	std::wstring status;
+	return m_files != nullptr ? m_files->offerFile(path, &status) : E_UNEXPECTED;
+}
+
+HRESULT RDSRdpRelayObserver::pollFiles()
+{
+	std::lock_guard<std::mutex> lock(m_fileMutex);
+	std::wstring status;
+	return m_files != nullptr ? m_files->pollPreparation(&status) : S_FALSE;
+}
+
+bool RDSRdpRelayObserver::outgoingFileVerified() const
+{
+	return m_outgoingFileVerified.load();
+}
+
+class RDSProbeFileScope final
+{
+public:
+	explicit RDSProbeFileScope(RDSRdpRelayObserver *observer)
+		: m_observer(observer)
+	{
+	}
+
+	~RDSProbeFileScope()
+	{
+		m_observer->stopFiles();
+	}
+
+private:
+	RDSProbeFileScope(const RDSProbeFileScope &) = delete;
+	RDSProbeFileScope &operator=(const RDSProbeFileScope &) = delete;
+	RDSRdpRelayObserver *m_observer;
+};
+
+bool WriteProbeFile(const std::wstring &path, std::uint64_t length, std::uint8_t seed)
+{
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return false;
+	std::array<std::uint8_t, 64 * 1024> buffer{};
+	for (std::size_t index = 0; index < buffer.size(); ++index)
+		buffer[index] = static_cast<std::uint8_t>(index * 17 + seed);
+	bool success = true;
+	while (length != 0)
+	{
+		const DWORD count = static_cast<DWORD>((std::min<std::uint64_t>)(length, buffer.size()));
+		DWORD written = 0;
+		if (!WriteFile(file, buffer.data(), count, &written, nullptr) || written != count)
+		{
+			success = false;
+			break;
+		}
+		length -= written;
+	}
+	CloseHandle(file);
+	return success;
 }
 
 bool RDSRdpRelayObserver::getDataOffer(remote::RDSDataOffer *offer) const
@@ -424,6 +539,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 
 	RDSRdpRelayObserver observer;
 	remote::RDSRelayConnection connection(&observer);
+	remote::RDSFileTaskController files(L"rdp-file-probe", role == remote::RDSRelayRole::ServerRelayRole);
+	RDSProbeFileScope fileScope(&observer);
 	connection.setInvitationObserver(&observer);
 	connection.setDataOfferObserver(&observer);
 	connection.setTaskObserver(&observer);
@@ -441,6 +558,22 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 9;
 	}
 	remote::RDSRelaySessionId sessionId = observer.sessionId();
+	wchar_t fileRoot[32768] = {};
+	GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_DIRECTORY", fileRoot, 32768);
+	wchar_t fileSizeValue[16] = {};
+	std::uint16_t fileMiB = 0;
+	if (GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_MIB", fileSizeValue, 16) != 0)
+	{
+		if (!ParsePort(fileSizeValue, &fileMiB) || fileMiB > 1024
+			|| GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_DIRECTORY", fileRoot, 32768) == 0)
+		{
+			return 19;
+		}
+		SetEnvironmentVariableW(L"RDS_TASK_AUTO_APPROVE", L"1");
+		SetEnvironmentVariableW(L"RDS_TASK_RECEIVE_DIRECTORY", fileRoot);
+		files.initialize(nullptr, &connection, sessionId);
+		observer.attachFiles(&files);
+	}
 	remote::RDSDataOffer offer;
 	remote::RDSKcpUdpSessionConfiguration kcpConfiguration;
 	const bool testKeyRotation = GetEnvironmentVariableW(L"RDS_TEST_KEY_ROTATION", nullptr, 0) != 0;
@@ -732,6 +865,17 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	std::wcerr << L"RDP byte wait completed; sent=" << stream->bytesSent()
 		<< L", received=" << stream->bytesReceived() << L".\n";
 	bool liveHoldPassed = true;
+	bool fileFailed = false;
+	const bool serverRole = role == remote::RDSRelayRole::ServerRelayRole;
+	const auto sourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"server-stream.bin" : L"client-stream.bin");
+	const auto peerSourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"client-stream.bin" : L"server-stream.bin");
+	const auto receivedPath = std::filesystem::path(fileRoot)
+		/ (serverRole ? L"received-client-stream.bin" : L"received-server-stream.bin");
+	if (exchangedRdpBytes && fileMiB != 0)
+	{
+		fileFailed = !WriteProbeFile(sourcePath.wstring(), static_cast<std::uint64_t>(fileMiB) * 1024 * 1024,
+			serverRole ? 0x64 : 0x31) || FAILED(observer.offerFile(sourcePath.wstring()));
+	}
 	wchar_t liveHoldValue[16] = {};
 	if (exchangedRdpBytes && GetEnvironmentVariableW(L"RDS_TEST_STREAM_HOLD", liveHoldValue, 16) != 0)
 	{
@@ -740,16 +884,27 @@ int wmain(int argumentCount, wchar_t *arguments[])
 			return 19;
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 		liveHoldPassed = WaitWithMessages([&]() {
+			const HRESULT fileResult = observer.pollFiles();
+			if (FAILED(fileResult))
+			{
+				std::wcerr << L"Concurrent file worker failed, HRESULT=" << static_cast<unsigned long>(fileResult) << L".\n";
+				fileFailed = true;
+			}
 			const auto lease = observer.readyMessage(remote::RDSRelayMessageType::DataLeaseRelayMessageType);
 			if (!lease.empty() && kcpSession.renewLease(lease) != ERROR_SUCCESS)
 				return false;
-			return std::chrono::steady_clock::now() >= deadline;
+			return std::chrono::steady_clock::now() >= deadline && (fileMiB == 0
+				|| (observer.outgoingFileVerified() && std::filesystem::is_regular_file(receivedPath)));
 		}, [&]() {
-			return observer.hasFailed() || kcpSession.state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState
+			return fileFailed || observer.hasFailed() || kcpSession.state() == remote::RDSKcpUdpSessionState::FailedKcpUdpSessionState
 				|| (loopback && FAILED(bridge.result()))
 				|| (role == remote::RDSRelayRole::ClientRelayRole
 					&& viewerProbe.connectionState() != remote::RDSViewerConnectionState::AuthenticatedViewerConnectionState);
-		}, std::chrono::seconds(seconds + 2));
+		}, std::chrono::seconds(seconds + 20 + fileMiB * 2));
+		if (!liveHoldPassed)
+			std::wcerr << L"Live hold failed, file=" << fileFailed << L", relay=" << observer.hasFailed()
+				<< L", KCP=" << static_cast<int>(kcpSession.state()) << L", error=" << kcpSession.lastError()
+				<< L", Viewer=" << static_cast<int>(viewerProbe.connectionState()) << L".\n";
 		if (liveHoldPassed && testKeyRotation)
 		{
 			const auto metrics = kcpSession.metrics();
@@ -760,7 +915,28 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		if (liveHoldPassed)
 			std::wcerr << L"Authenticated RDP Streaming remained active throughout the live hold.\n";
 	}
+	if (liveHoldPassed && fileMiB != 0)
+	{
+		remote::RDSSha256Digest expected{};
+		remote::RDSSha256Digest actual{};
+		std::uint64_t expectedSize = 0;
+		std::uint64_t actualSize = 0;
+		liveHoldPassed = SUCCEEDED(remote::ComputeFileSha256(peerSourcePath.wstring(), &expected, &expectedSize))
+			&& SUCCEEDED(remote::ComputeFileSha256(receivedPath.wstring(), &actual, &actualSize))
+			&& expectedSize == actualSize && expected == actual;
+		if (liveHoldPassed)
+			std::wcerr << L"Concurrent bidirectional file transfer verified while RDP remained Streaming.\n";
+	}
+	if (liveHoldPassed && fileRoot[0] != L'\0')
+	{
+		const auto completed = std::filesystem::path(fileRoot) / (serverRole ? L"server-done" : L"client-done");
+		const auto peerCompleted = std::filesystem::path(fileRoot) / (serverRole ? L"client-done" : L"server-done");
+		liveHoldPassed = WriteProbeFile(completed.wstring(), 1, 1) && WaitWithMessages([&]() {
+			return std::filesystem::is_regular_file(peerCompleted);
+		}, []() { return false; }, std::chrono::seconds(20));
+	}
 
+	observer.stopFiles();
 	std::wcerr << L"Disconnecting RDP objects.\n";
 	viewerProbe.disconnect();
 	bridge.stop();

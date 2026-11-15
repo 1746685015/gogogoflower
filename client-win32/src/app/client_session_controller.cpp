@@ -940,7 +940,10 @@ HRESULT RDSClientSessionController::updateControlLease(
 			return S_OK;
 		}
 	}
-	return S_FALSE;
+	const HRESULT fileResult = m_fileTasks.pollPreparation(status);
+	if (fileResult != S_FALSE)
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+	return fileResult;
 }
 
 bool RDSClientSessionController::supportsCommandSubmission() const
@@ -1032,6 +1035,7 @@ bool RDSClientSessionController::supportsApplicationAction(
 	return action == RDSApplicationAction::RequestDiagnosticsApplicationAction
 		|| action == RDSApplicationAction::ToggleTerminalApplicationAction
 		|| action == RDSApplicationAction::OfferBackupApplicationAction
+		|| action == RDSApplicationAction::CancelFileTasksApplicationAction
 		|| action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction;
 }
@@ -1044,6 +1048,8 @@ HRESULT RDSClientSessionController::performApplicationAction(
 	UNREFERENCED_PARAMETER(argument);
 	if (status == nullptr)
 		return E_POINTER;
+	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
+		return m_fileTasks.cancel(status);
 	if (action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction)
 	{
@@ -1091,41 +1097,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			return E_INVALIDARG;
 		const std::wstring sourceDirectory = argument.substr(0, separator);
 		const std::wstring archivePath = argument.substr(separator + 1U);
-		RDSBackupSummary summary;
-		HRESULT result = InspectBackupScope(sourceDirectory, &summary);
-		if (FAILED(result))
-			return result;
-		const std::wstring prompt = L"Create a backup from the selected folder only?\n\nFiles: "
-			+ std::to_wstring(summary.fileCount) + L"\nContent bytes: "
-			+ std::to_wstring(summary.contentBytes)
-			+ L"\n\nThe receiver will still choose the destination and verify the archive hash.";
-		if (MessageBoxW(
-			GetParent(m_sessionHost),
-			prompt.c_str(),
-			L"Approve backup upload",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-		std::atomic<bool> cancelRequested(false);
-		result = CreateBackupArchive(
-			sourceDirectory,
-			archivePath,
-			&cancelRequested,
-			&summary);
-		if (FAILED(result))
-			return result;
-		result = m_fileTasks.offerFile(archivePath, status);
-		if (SUCCEEDED(result))
-		{
-			*status = L"Backup archive created from " + std::to_wstring(summary.fileCount)
-				+ L" files and offered through the verified file channel. " + *status;
-			AppendTaskAuditRecord(
-				L"client",
-				L"backup-offered",
-				m_sessionId,
-				0,
-				L"pending");
-		}
-		return result;
+		return m_fileTasks.offerBackup(sourceDirectory, archivePath, status);
 	}
 	if (action == RDSApplicationAction::ToggleTerminalApplicationAction)
 	{

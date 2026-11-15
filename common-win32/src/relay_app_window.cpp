@@ -63,6 +63,7 @@ constexpr int GENERATE_PAIRING_TOKEN_MENU_ID = 2017;
 constexpr int COPY_PAIRING_TOKEN_MENU_ID = 2018;
 constexpr int VIEW_TRUSTED_DEVICES_MENU_ID = 2019;
 constexpr int REVOKE_TRUSTED_DEVICES_MENU_ID = 2020;
+constexpr int CANCEL_FILE_TASKS_MENU_ID = 2021;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
 
 struct RDSRelayInvitationEvent
@@ -488,6 +489,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		}
 		else if (command == OFFER_BACKUP_MENU_ID)
 			offerBackup();
+		else if (command == CANCEL_FILE_TASKS_MENU_ID)
+			performApplicationAction(RDSApplicationAction::CancelFileTasksApplicationAction);
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
 		{
 			performApplicationAction(
@@ -742,6 +745,7 @@ bool RDSRelayAppWindow::createApplicationMenu()
 
 	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"E&xit");
 	InsertMenuW(fileMenu, 0, MF_BYPOSITION | MF_STRING, SEND_FILE_MENU_ID, L"&Send file...");
+	InsertMenuW(fileMenu, 1, MF_BYPOSITION | MF_STRING, CANCEL_FILE_TASKS_MENU_ID, L"&Cancel transfer / backup");
 	InsertMenuW(
 		fileMenu,
 		1,
@@ -1167,8 +1171,10 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 	const HRESULT result = m_controller->updateControlLease(
 		&status,
 		&nextButtonLabel);
-	if (result != S_OK)
+	if (result == S_FALSE)
 		return;
+	if (status.empty() && FAILED(result))
+		status = HresultMessage(L"Session background task", result);
 	appendLog(status);
 	setStatus(status);
 	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());

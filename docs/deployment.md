@@ -1,5 +1,11 @@
 # 部署与运行
 
+运行 `tools/package-release.ps1` 可构建静态 CRT 的 x64/x86 客户端、Windows 中继与 Linux amd64 中继，
+在 `out/releases` 生成 ZIP、源码版本、依赖许可证和 SHA-256 清单。Linux 二进制为交叉构建，需在 Linux 验证运行。
+
+文件菜单提供后台传输和备份的取消入口。诊断请求经 Server 批准后，可选择一份日志、错误报告或已有截图作为附件，
+由 Client 决定保存位置并复核。诊断附件和备份共用分块校验通道。
+
 ## 本机开发
 
 1. 构建并测试 Relay：

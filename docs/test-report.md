@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-11-14（Asia/Shanghai）
+测试日期：2026-11-16（Asia/Shanghai）
 
 ## 环境
 
@@ -77,6 +77,10 @@
 | Task audit | PASS | JSONL 记录角色/session/request/result，不记录命令或文件内容 |
 | Interactive terminal core | PASS | 持续 shell 输入、分块输出、exit 0、超时/中断基础设施 |
 | Backup archive | PASS | 两文件/嵌套目录流式归档，文件数与字节结构复核 |
+| Backup content validation | PASS | 截断/篡改/取消拒绝，归档位于源目录时排除输出自身，独占随机临时文件与原子提交 |
+| Background file/backup tasks | PASS | 真实 Relay 后台扫描、批准、归档与上传；准备期间取消后重新传输；50 ms 慢接收方与 512 KiB 发送窗口 |
+| Slow Viewer isolation | PASS | 阻塞 net.Pipe Viewer 时健康 Viewer 仍能收包；按 session 轮转，限额和旧 session 排队数据丢弃 |
+| RDP with concurrent files | PASS | x64 Debug 持续 KCP/RDP 与双向各 100 MiB 文件并行；同时经过续租、密钥轮换和 NAT 重绑定，独立复算文件摘要 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
 | Visible AVI recorder core | PASS | 64×64、5 FPS 录制；进程唯一临时文件使四构型并行执行不冲突 |
 | VS debug target self-test | PASS | 可附加最小目标计算与 `--self-test`；不等于双机调试通过 |

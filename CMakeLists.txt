@@ -269,4 +269,5 @@ target_link_libraries(
 		remote_relay
 		remote_rdp_host
 		remote_rdp_viewer
+		remote_ui
 )

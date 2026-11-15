@@ -19,6 +19,8 @@ param(
 	[int]$LeaseHoldSeconds = 0,
 	[ValidateRange(0, 28800)]
 	[int]$LiveHoldSeconds = 0,
+	[ValidateRange(0, 1024)]
+	[int]$FilePayloadMiB = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateSet("direct", "loopback")]
@@ -28,6 +30,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($FilePayloadMiB -gt 0 -and ($LiveHoldSeconds -lt 1 -or $FallbackAfterKcpFailure -or $FallbackAfterAckTimeout -or
+	$WithholdClientReady -or $WithholdViewerReady))
+{
+	throw "Concurrent file verification requires an active streaming hold."
+}
 if ($RotateKeys -and (-not $Kcp -or ($LeaseHoldSeconds -lt 20 -and $LiveHoldSeconds -lt 20)))
 {
 	throw "Traffic key rotation requires KCP and a lease hold of at least 20 seconds."
@@ -132,6 +139,9 @@ $previousRdpBackend = $env:RDS_RDP_BACKEND
 $previousTestProxy = $env:RDS_TEST_UDP_PROXY
 $previousTestKeyRotation = $env:RDS_TEST_KEY_ROTATION
 $previousStreamHold = $env:RDS_TEST_STREAM_HOLD
+$previousStreamFileSize = $env:RDS_TEST_STREAM_FILE_MIB
+$previousStreamFileDirectory = $env:RDS_TEST_STREAM_FILE_DIRECTORY
+$streamFileDirectory = $null
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
@@ -141,6 +151,13 @@ try
 	$env:RDS_RDP_BACKEND = $Backend
 	if ($RotateKeys) { $env:RDS_TEST_KEY_ROTATION = "1" }
 	if ($LiveHoldSeconds -gt 0) { $env:RDS_TEST_STREAM_HOLD = $LiveHoldSeconds.ToString() }
+	if ($LiveHoldSeconds -gt 0)
+	{
+		$streamFileDirectory = Join-Path $resultDirectory ("stream-files-" + [Guid]::NewGuid().ToString("N"))
+		New-Item -ItemType Directory -Path $streamFileDirectory | Out-Null
+		$env:RDS_TEST_STREAM_FILE_DIRECTORY = $streamFileDirectory
+	}
+	if ($FilePayloadMiB -gt 0) { $env:RDS_TEST_STREAM_FILE_MIB = $FilePayloadMiB.ToString() }
 	if ($RebindDataPort)
 	{
 		$env:RDS_TEST_UDP_PROXY = $ProxyPort.ToString()
@@ -243,7 +260,7 @@ try
 		-RedirectStandardOutput $clientOutput `
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
-	if (-not $clientProcess.WaitForExit((45 + $LeaseHoldSeconds + $LiveHoldSeconds) * 1000))
+	if (-not $clientProcess.WaitForExit((65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2) * 1000))
 	{
 		throw "Client RDP transport probe did not exit within 45 seconds."
 	}
@@ -337,6 +354,20 @@ try
 			}
 		}
 	}
+	if ($FilePayloadMiB -gt 0)
+	{
+		foreach ($logPath in @($serverError, $clientError))
+		{
+			if (-not (Get-Content -LiteralPath $logPath -Raw).Contains("Concurrent bidirectional file transfer verified"))
+			{
+				throw "Concurrent file transfer did not complete while RDP remained Streaming."
+			}
+		}
+		foreach ($fileName in @("client-stream.bin", "server-stream.bin", "received-client-stream.bin", "received-server-stream.bin"))
+		{
+			Remove-Item -LiteralPath (Join-Path $streamFileDirectory $fileName)
+		}
+	}
 	$transport = if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
@@ -345,6 +376,8 @@ finally
 	$env:RDS_TEST_UDP_PROXY = $previousTestProxy
 	$env:RDS_TEST_KEY_ROTATION = $previousTestKeyRotation
 	$env:RDS_TEST_STREAM_HOLD = $previousStreamHold
+	$env:RDS_TEST_STREAM_FILE_MIB = $previousStreamFileSize
+	$env:RDS_TEST_STREAM_FILE_DIRECTORY = $previousStreamFileDirectory
 	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
 	{
 		Stop-Process -Id $proxyProcess.Id -Force

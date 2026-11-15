@@ -28,6 +28,10 @@ struct RDSBackupSummary
 HRESULT InspectBackupScope(
 	const std::wstring &sourceDirectory,
 	RDSBackupSummary *summary);
+HRESULT InspectBackupScope(
+	const std::wstring &sourceDirectory,
+	const std::atomic<bool> *cancelRequested,
+	RDSBackupSummary *summary);
 HRESULT CreateBackupArchive(
 	const std::wstring &sourceDirectory,
 	const std::wstring &archivePath,

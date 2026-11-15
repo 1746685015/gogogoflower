@@ -220,6 +220,15 @@ HRESULT ComputeFileSha256(
 	RDSSha256Digest *digest,
 	std::uint64_t *fileSize)
 {
+	return ComputeFileSha256(path, nullptr, digest, fileSize);
+}
+
+HRESULT ComputeFileSha256(
+	const std::wstring &path,
+	const std::atomic<bool> *cancelRequested,
+	RDSSha256Digest *digest,
+	std::uint64_t *fileSize)
+{
 	if (path.empty() || digest == nullptr || fileSize == nullptr)
 		return E_INVALIDARG;
 	RDSScopedHandle file(CreateFileW(
@@ -238,7 +247,24 @@ HRESULT ComputeFileSha256(
 		return HRESULT_FROM_WIN32(GetLastError());
 	if (size.QuadPart < 0)
 		return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+	const HRESULT result = CopyAndHashFileRange(
+		file.get(), INVALID_HANDLE_VALUE, static_cast<std::uint64_t>(size.QuadPart), cancelRequested, digest);
+	if (SUCCEEDED(result))
+		*fileSize = static_cast<std::uint64_t>(size.QuadPart);
+	return result;
+}
 
+HRESULT CopyAndHashFileRange(
+	HANDLE source,
+	HANDLE destination,
+	std::uint64_t length,
+	const std::atomic<bool> *cancelRequested,
+	RDSSha256Digest *digest)
+{
+	if (source == nullptr || source == INVALID_HANDLE_VALUE || digest == nullptr)
+		return E_INVALIDARG;
+	if (cancelRequested != nullptr && cancelRequested->load())
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	RDSAlgorithmHandle algorithm;
 	if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
 		algorithm.address(),
@@ -269,20 +295,37 @@ HRESULT ComputeFileSha256(
 		return E_FAIL;
 
 	std::vector<std::uint8_t> buffer(HASH_BUFFER_SIZE);
-	while (true)
+	std::uint64_t remaining = length;
+	while (remaining != 0)
 	{
+		if (cancelRequested != nullptr && cancelRequested->load())
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		DWORD bytesRead = 0;
 		if (!ReadFile(
-			file.get(),
+			source,
 			buffer.data(),
-			static_cast<DWORD>(buffer.size()),
+			static_cast<DWORD>((std::min<std::uint64_t>)(buffer.size(), remaining)),
 			&bytesRead,
 			nullptr))
 			return HRESULT_FROM_WIN32(GetLastError());
 		if (bytesRead == 0)
-			break;
+			return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
 		if (!BCRYPT_SUCCESS(BCryptHashData(hash.get(), buffer.data(), bytesRead, 0)))
 			return E_FAIL;
+		if (destination != INVALID_HANDLE_VALUE)
+		{
+			DWORD copied = 0;
+			while (copied != bytesRead)
+			{
+				DWORD written = 0;
+				if (!WriteFile(destination, buffer.data() + copied, bytesRead - copied, &written, nullptr))
+					return HRESULT_FROM_WIN32(GetLastError());
+				if (written == 0)
+					return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+				copied += written;
+			}
+		}
+		remaining -= bytesRead;
 	}
 	if (!BCRYPT_SUCCESS(BCryptFinishHash(
 		hash.get(),
@@ -290,7 +333,6 @@ HRESULT ComputeFileSha256(
 		static_cast<ULONG>(digest->size()),
 		0)))
 		return E_FAIL;
-	*fileSize = static_cast<std::uint64_t>(size.QuadPart);
 	return S_OK;
 }
 
@@ -322,13 +364,18 @@ RDSFileSource::~RDSFileSource() = default;
 
 HRESULT RDSFileSource::open(const std::wstring &path)
 {
+	return open(path, nullptr);
+}
+
+HRESULT RDSFileSource::open(const std::wstring &path, const std::atomic<bool> *cancelRequested)
+{
 	if (path.empty())
 		return E_INVALIDARG;
 	RDSFileOffer offer;
 	offer.fileName = BaseName(path);
 	if (!IsSafeTransferFileName(offer.fileName))
 		return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
-	HRESULT result = ComputeFileSha256(path, &offer.sha256, &offer.fileSize);
+	HRESULT result = ComputeFileSha256(path, cancelRequested, &offer.sha256, &offer.fileSize);
 	if (FAILED(result))
 		return result;
 	m_data->path = path;
@@ -506,6 +553,11 @@ HRESULT RDSFileSink::writeChunk(const RDSFileChunk &chunk)
 
 HRESULT RDSFileSink::finalize()
 {
+	return finalize(nullptr);
+}
+
+HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
+{
 	if (m_data->file == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	if (m_data->confirmed != m_data->fileOffer.fileSize)
@@ -517,7 +569,7 @@ HRESULT RDSFileSink::finalize()
 
 	RDSSha256Digest digest = {};
 	std::uint64_t size = 0;
-	HRESULT result = ComputeFileSha256(m_data->stagingPath, &digest, &size);
+	HRESULT result = ComputeFileSha256(m_data->stagingPath, cancelRequested, &digest, &size);
 	if (FAILED(result))
 		return result;
 	if (size != m_data->fileOffer.fileSize || digest != m_data->fileOffer.sha256)

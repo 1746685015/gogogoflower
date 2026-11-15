@@ -99,6 +99,12 @@ type endpoint struct {
 	helloRole       string
 	capabilities    uint64
 	maximumPayload  uint32
+	forwardMutex    sync.Mutex
+	forwardQueue    *forwardQueue
+	forwardClosed   bool
+	pendingMutex    sync.Mutex
+	pendingCount    int
+	pendingIdle     chan struct{}
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -640,13 +646,11 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 	if currentEndpoint.serverRole {
 		clientEndpoint = peerEndpoint
 	}
-	clientEndpoint.routeMutex.Lock()
-	defer clientEndpoint.routeMutex.Unlock()
 	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session was replaced or closed")
 		return nil
 	}
-	if err := peerEndpoint.send(server.config, message); err != nil {
+	if err := server.enqueueForward(peerEndpoint, currentEndpoint, clientEndpoint, message); err != nil {
 		if currentEndpoint.serverRole {
 			peerEndpoint.close()
 			return nil
@@ -825,6 +829,7 @@ func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64
 }
 
 func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
+	currentEndpoint.waitForPending(server.config.WriteTimeout)
 	if !currentEndpoint.serverRole {
 		currentEndpoint.routeMutex.Lock()
 		defer currentEndpoint.routeMutex.Unlock()
@@ -950,6 +955,12 @@ func (currentEndpoint *endpoint) send(config Config, message protocol.Message) e
 
 func (currentEndpoint *endpoint) close() {
 	currentEndpoint.closeOnce.Do(func() {
+		currentEndpoint.forwardMutex.Lock()
+		currentEndpoint.forwardClosed = true
+		if currentEndpoint.forwardQueue != nil {
+			currentEndpoint.forwardQueue.close()
+		}
+		currentEndpoint.forwardMutex.Unlock()
 		_ = currentEndpoint.connection.Close()
 	})
 }

@@ -13,12 +13,16 @@
 
 #include <atomic>
 #include <cstdint>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "remote/file_transfer.h"
+#include "remote/backup_archive.h"
 #include "remote/relay_connection.h"
 
 namespace remote
@@ -35,6 +39,10 @@ public:
 		const RDSRelaySessionId &sessionId);
 	void stop();
 	HRESULT offerFile(const std::wstring &path, std::wstring *status);
+	HRESULT offerBackup(const std::wstring &source, const std::wstring &archive, std::wstring *status);
+	HRESULT pollPreparation(std::wstring *status);
+	HRESULT cancel(std::wstring *status);
+	std::uint64_t pendingWriteBytes() const;
 	HRESULT handleMessage(
 		RDSRelayMessageType messageType,
 		std::uint64_t requestId,
@@ -42,12 +50,24 @@ public:
 		std::wstring *status);
 
 private:
+	enum class RDSPreparationStage
+	{
+		IdlePreparationStage = 0,
+		ScanningPreparationStage,
+		OfferingPreparationStage
+	};
+
 	RDSFileTaskController(const RDSFileTaskController &) = delete;
 	RDSFileTaskController &operator=(const RDSFileTaskController &) = delete;
 
 	std::wstring chooseTargetPath(const RDSFileOffer &offer) const;
 	void sendFileWorker(std::uint64_t requestId, std::uint64_t offset);
 	HRESULT sendCancel(std::uint64_t requestId, const std::wstring &reason);
+	HRESULT startPreparation(bool scan);
+	void prepareFileWorker(bool scan, std::uint64_t requestId);
+	void receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer);
+	void stopReceiver();
+	HRESULT pollReceiver(std::wstring *status);
 
 	std::wstring m_auditRole;
 	HWND m_owner;
@@ -59,9 +79,33 @@ private:
 	std::thread m_senderWorker;
 	std::atomic<bool> m_stopRequested;
 	std::uint64_t m_senderRequestId;
-	std::uint64_t m_senderConfirmedOffset;
+	std::atomic<std::uint64_t> m_senderConfirmedOffset;
+	std::atomic<std::uint64_t> m_senderSubmittedOffset;
+	std::atomic<int> m_senderError;
+	std::uint64_t m_reportedOffset;
 	std::uint64_t m_receiverRequestId;
 	RDSFileOffer m_receiverOffer;
+	bool m_receiverAwaitingApproval;
+	std::thread m_preparationWorker;
+	std::atomic<bool> m_preparationDone;
+	std::atomic<bool> m_sourceReady;
+	RDSPreparationStage m_preparationStage;
+	HRESULT m_preparationResult;
+	std::wstring m_preparationPath;
+	std::wstring m_backupRoot;
+	RDSBackupSummary m_backupSummary;
+	std::deque<std::uint64_t> m_cancelledRequests;
+	std::thread m_receiverWorker;
+	std::mutex m_receiverMutex;
+	std::condition_variable m_receiveAvailable;
+	std::deque<RDSFileChunk> m_receiveQueue;
+	std::size_t m_receiveQueuedBytes;
+	bool m_receiveFinishRequested;
+	std::atomic<bool> m_receiverStopping;
+	std::atomic<bool> m_receiverDone;
+	std::atomic<std::uint64_t> m_receiverConfirmedOffset;
+	HRESULT m_receiverResult;
+	bool m_receiverVerified;
 };
 }
 

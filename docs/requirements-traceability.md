@@ -114,11 +114,11 @@
 | --- | --- | --- |
 | 交互终端 | Implemented / core verified | `command_task_runner_tests` 覆盖持续输入、输出与退出；Relay 方向测试 |
 | VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target --self-test`、`docs/vs-remote-debugging.md` |
-| 同意式诊断 / AI 辅助 | Implemented | `DIAGNOSTIC_REQUEST/RESULT`、逐次确认、有界摘要和内容无关审计 |
+| 同意式诊断 / AI 辅助 | Implemented / UI acceptance pending | 逐次确认摘要，明确选择日志/错误文件/已有截图，经文件通道回传，人工分析与逐条任务批准 |
 | 多显示器 | Implemented / external verification required | `EnumDisplayMonitors`、`SetDesktopSharedRect`、显示变化刷新 |
 | 可见录屏 | Implemented / core verified | `screen_recorder_tests` 生成并完成 AVI；授权/停止 UI 已实现 |
 | 文件映射等价能力 | Implemented / boundary confirmation required | `remote_file_browser_tests` 路径穿越拒绝、ADR-005 |
-| 备份上传 | Implemented / core verified | `backup_archive_tests` 与 M5 校验/续传文件通道 |
+| 备份上传 | Verified core | 后台扫描/估算/批准/打包/上传，取消、逐文件摘要、截断/篡改拒绝；真实 Relay 验证 |
 | 一次性 token / 可见启动 | Implemented / sign-in test pending | CNG token 不落盘、Credential Manager 只保存端点、HKCU Run 启停 |
 | 长期设备身份与撤销 | Verified core | CNG ECDSA P-256 签名临时 ECDH、首次 SAS 固定指纹、信任列表/最后连接/权限范围/撤销 |
 

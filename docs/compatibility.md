@@ -31,7 +31,8 @@
 
 ## M3 API 边界
 
-当前端到端 transport 使用 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`。该接口的系统最低版本是 Windows 10 / Windows Server 2016，因此虽然工程仍能生成 x86/x64 目标，M3 远控闭环不能据此宣称兼容 Windows 7。Windows 7 需要另行实现本地 TCP bridge/invitation 地址映射并在真实系统验收。
+Direct 后端使用 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`，最低系统版本为 Windows 10 / Windows Server 2016。
+Loopback 后端已实现本地 TCP bridge 和 invitation 地址映射，仍需 Windows 7 实机验证其系统组件与运行库兼容性。
 
 M4 为每个 Viewer 使用唯一 invitation group 和 transport group，以满足 Microsoft 对同一 sharing session 内 group 名称唯一性的要求：
 

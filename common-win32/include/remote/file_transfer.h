@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,6 +25,17 @@ HRESULT ComputeFileSha256(
 	const std::wstring &path,
 	RDSSha256Digest *digest,
 	std::uint64_t *fileSize);
+HRESULT ComputeFileSha256(
+	const std::wstring &path,
+	const std::atomic<bool> *cancelRequested,
+	RDSSha256Digest *digest,
+	std::uint64_t *fileSize);
+HRESULT CopyAndHashFileRange(
+	HANDLE source,
+	HANDLE destination,
+	std::uint64_t length,
+	const std::atomic<bool> *cancelRequested,
+	RDSSha256Digest *digest);
 bool IsSafeTransferFileName(const std::wstring &fileName);
 
 class RDSFileSource
@@ -33,6 +45,7 @@ public:
 	~RDSFileSource();
 
 	HRESULT open(const std::wstring &path);
+	HRESULT open(const std::wstring &path, const std::atomic<bool> *cancelRequested);
 	void close();
 	const RDSFileOffer &offer() const;
 	HRESULT readChunk(
@@ -61,6 +74,7 @@ public:
 		bool allowOverwrite);
 	HRESULT writeChunk(const RDSFileChunk &chunk);
 	HRESULT finalize();
+	HRESULT finalize(const std::atomic<bool> *cancelRequested);
 	void cancel(bool retainPartialFile);
 	std::uint64_t confirmedOffset() const;
 	const std::wstring &partialPath() const;

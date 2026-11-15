@@ -43,7 +43,11 @@ public:
 		, m_verifiedCount(0)
 		, m_sessionId()
 		, m_files(role, serverSide)
+		, m_slowReceiverMilliseconds(0)
 	{
+		wchar_t delay[16] = {};
+		if (serverSide && GetEnvironmentVariableW(L"RDS_TEST_SLOW_RECEIVER_MS", delay, 16) != 0)
+			m_slowReceiverMilliseconds = (std::min)(1000UL, std::wcstoul(delay, nullptr, 10));
 	}
 
 	virtual ~RDSTaskProbeEndpoint() override
@@ -88,6 +92,8 @@ public:
 		}
 		std::wstring status;
 		HRESULT result = S_OK;
+		if (messageType == remote::RDSRelayMessageType::FileChunkRelayMessageType && m_slowReceiverMilliseconds != 0)
+			Sleep(m_slowReceiverMilliseconds);
 		{
 			std::lock_guard<std::mutex> fileLock(m_filesMutex);
 			result = m_files.handleMessage(messageType, requestId, payload, &status);
@@ -124,11 +130,33 @@ public:
 			if (FAILED(m_files.offerFile(path, &status)))
 				return false;
 		}
-		std::unique_lock<std::mutex> lock(m_mutex);
-		m_condition.wait_for(lock, timeout, [this, expectedCount]() {
-			return m_verifiedCount >= expectedCount || m_failed;
-		});
-		return m_verifiedCount >= expectedCount && !m_failed;
+		return waitForTransfer(expectedCount, timeout);
+	}
+
+	bool cancelPreparation(const std::wstring &path)
+	{
+		std::lock_guard<std::mutex> fileLock(m_filesMutex);
+		std::wstring status;
+		const auto started = std::chrono::steady_clock::now();
+		return SUCCEEDED(m_files.offerFile(path, &status)) && SUCCEEDED(m_files.cancel(&status))
+			&& SUCCEEDED(m_files.cancel(&status))
+			&& std::chrono::steady_clock::now() - started < std::chrono::seconds(2);
+	}
+
+	bool backupAndWait(const std::wstring &source, const std::wstring &archive)
+	{
+		std::size_t expectedCount = 0;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			expectedCount = m_verifiedCount + 1;
+		}
+		std::wstring status;
+		{
+			std::lock_guard<std::mutex> fileLock(m_filesMutex);
+			if (FAILED(m_files.offerBackup(source, archive, &status)))
+				return false;
+		}
+		return waitForTransfer(expectedCount, std::chrono::seconds(30));
 	}
 
 	void stop()
@@ -138,6 +166,27 @@ public:
 	}
 
 private:
+	bool waitForTransfer(std::size_t expectedCount, std::chrono::seconds timeout)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			{
+				std::wstring status;
+				std::lock_guard<std::mutex> fileLock(m_filesMutex);
+				if (m_files.pendingWriteBytes() > 512U * 1024U)
+					return false;
+				if (FAILED(m_files.pollPreparation(&status)))
+					return false;
+			}
+			std::unique_lock<std::mutex> lock(m_mutex);
+			if (m_failed || m_verifiedCount >= expectedCount)
+				return !m_failed;
+			m_condition.wait_for(lock, std::chrono::milliseconds(50));
+		}
+		return false;
+	}
+
 	RDSTaskProbeEndpoint(const RDSTaskProbeEndpoint &) = delete;
 	RDSTaskProbeEndpoint &operator=(const RDSTaskProbeEndpoint &) = delete;
 
@@ -150,6 +199,7 @@ private:
 	std::size_t m_verifiedCount;
 	remote::RDSRelaySessionId m_sessionId;
 	remote::RDSFileTaskController m_files;
+	unsigned long m_slowReceiverMilliseconds;
 };
 
 bool WritePattern(const std::wstring &path, std::uint64_t size, std::uint8_t seed)
@@ -253,17 +303,30 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 6;
 	if (!serverObserver.waitForPair() || !clientObserver.waitForPair())
 		return 7;
+	if (!clientObserver.cancelPreparation(clientSource))
+		return 9;
 	const auto started = std::chrono::steady_clock::now();
 	const auto timeout = std::chrono::seconds(argumentCount == 6 ? 600 : 30);
 	std::wcout << L"Transferring Client file, bytes=" << payloadBytes << std::endl;
 	const bool clientToServer = clientObserver.offerAndWait(clientSource, timeout);
 	std::wcout << L"Client-to-Server verified=" << clientToServer << std::endl;
 	const bool serverToClient = serverObserver.offerAndWait(serverSource, timeout);
+	const auto backupScope = resultPath / L"backup-scope";
+	std::filesystem::create_directory(backupScope);
+	const auto backupPath = resultPath / L"selected-backup.rdsbackup";
+	const bool backupVerified = WritePattern((backupScope / L"selected.txt").wstring(), 12345, 0x51)
+		&& clientObserver.backupAndWait(backupScope.wstring(), backupPath.wstring())
+		&& SameHash(backupPath.wstring(), (resultPath / L"received-selected-backup.rdsbackup").wstring());
+	remote::RDSBackupSummary backupSummary;
+	const bool inspected = backupVerified && SUCCEEDED(remote::InspectBackupArchive(
+		(resultPath / L"received-selected-backup.rdsbackup").wstring(), &backupSummary))
+		&& backupSummary.fileCount == 1 && backupSummary.contentBytes == 12345;
+	std::wcout << L"Server-to-Client verified=" << serverToClient << L", backup verified=" << inspected << std::endl;
 	serverObserver.stop();
 	clientObserver.stop();
 	client.stop();
 	server.stop();
-	if (!clientToServer || !serverToClient
+	if (!clientToServer || !serverToClient || !inspected
 		|| !SameHash(clientSource, (resultPath / L"received-client-source.bin").wstring())
 		|| !SameHash(serverSource, (resultPath / L"received-server-source.bin").wstring()))
 		return 8;
@@ -274,5 +337,6 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		<< std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()
 		<< L"\n";
 	std::wcout << L"Bidirectional Relay file task probe passed with SHA-256 verification.\n";
+	std::wcout << L"Background backup scan, archive, upload and content verification passed.\n";
 	return 0;
 }
