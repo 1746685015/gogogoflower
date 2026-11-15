@@ -212,31 +212,16 @@ bool WideToUtf8(const std::wstring &value, std::vector<std::uint8_t> *encoded)
 
 bool IsSafeRelativePath(const std::vector<std::uint8_t> &encoded)
 {
-	if (encoded.empty() || encoded.size() > MAXIMUM_RELATIVE_PATH_BYTES)
+	if (encoded.empty() || encoded.size() > MAXIMUM_RELATIVE_PATH_BYTES || encoded.back() == '/' || encoded.back() == '\\')
 		return false;
-	if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), nullptr, 0) <= 0)
-	{
+	const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), nullptr, 0);
+	if (length <= 0)
 		return false;
-	}
-	std::string path(encoded.begin(), encoded.end());
-	if (path.front() == '/' || path.front() == '\\' || path.back() == '/' || path.back() == '\\'
-		|| path.find_first_of(":*?\"<>|") != std::string::npos
-		|| std::any_of(path.begin(), path.end(), [](unsigned char value) { return value < 32; }))
-		return false;
-	std::replace(path.begin(), path.end(), '\\', '/');
-	std::size_t start = 0;
-	while (start < path.size())
-	{
-		const std::size_t end = path.find('/', start);
-		const std::string part = path.substr(start, end - start);
-		if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ')
-			return false;
-		if (end == std::string::npos)
-			break;
-		start = end + 1U;
-	}
-	return true;
+	std::wstring path(static_cast<std::size_t>(length), L'\0');
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), path.data(), length) == length
+		&& remote::IsSafeRemoteRelativePath(path, false);
 }
 
 HRESULT CollectEntries(

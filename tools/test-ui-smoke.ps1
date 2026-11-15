@@ -4,7 +4,8 @@ param(
 	[ValidateSet("Debug", "Release")]
 	[string]$Configuration = "Debug",
 	[ValidateRange(5, 60)]
-	[int]$ExitTimeoutSeconds = 15
+	[int]$ExitTimeoutSeconds = 15,
+	[string]$ApplicationDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,10 +55,17 @@ $applicationPaths = @(
 	"out\build\windows-$Architecture\client-win32\$Configuration\remote_client.exe",
 	"out\build\windows-$Architecture\server-win32\$Configuration\remote_server.exe"
 )
+if ($ApplicationDirectory -ne "")
+{
+	$applicationPaths = @(
+		(Join-Path $ApplicationDirectory "remote_client.exe"),
+		(Join-Path $ApplicationDirectory "remote_server.exe")
+	)
+}
 
 foreach ($relativePath in $applicationPaths)
 {
-	$applicationPath = Join-Path $repositoryRoot $relativePath
+	$applicationPath = if ([IO.Path]::IsPathRooted($relativePath)) { $relativePath } else { Join-Path $repositoryRoot $relativePath }
 	if (-not (Test-Path -LiteralPath $applicationPath))
 	{
 		throw "UI application was not built: $applicationPath"

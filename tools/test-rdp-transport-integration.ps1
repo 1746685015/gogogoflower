@@ -260,9 +260,36 @@ try
 		-RedirectStandardOutput $clientOutput `
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
-	if (-not $clientProcess.WaitForExit((65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2) * 1000))
+	$testWatch = [System.Diagnostics.Stopwatch]::StartNew()
+	$testTimeoutSeconds = 65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2
+	$nextResourceSample = 0
+	while (-not $clientProcess.WaitForExit(1000))
 	{
-		throw "Client RDP transport probe did not exit within 45 seconds."
+		if ($testWatch.Elapsed.TotalSeconds -ge $testTimeoutSeconds)
+		{
+			throw "Client RDP transport probe did not exit within $testTimeoutSeconds seconds."
+		}
+		if ($streamFileDirectory -ne $null -and $testWatch.Elapsed.TotalSeconds -ge $nextResourceSample)
+		{
+			foreach ($sample in @(@{ Role = "server"; Process = $serverProcess },
+				@{ Role = "client"; Process = $clientProcess }, @{ Role = "relay"; Process = $relayProcess }))
+			{
+				$sample.Process.Refresh()
+				if (-not $sample.Process.HasExited)
+				{
+					[PSCustomObject]@{
+						elapsed_ms = $testWatch.ElapsedMilliseconds
+						role = $sample.Role
+						working_set_bytes = $sample.Process.WorkingSet64
+						private_bytes = $sample.Process.PrivateMemorySize64
+						handles = $sample.Process.HandleCount
+						threads = $sample.Process.Threads.Count
+					} | Export-Csv -LiteralPath (Join-Path $streamFileDirectory "resource-samples.csv") `
+						-NoTypeInformation -Append -Encoding UTF8
+				}
+			}
+			$nextResourceSample = $testWatch.Elapsed.TotalSeconds + 5
+		}
 	}
 	$clientExitCode = $clientProcess.ExitCode
 	Get-Content -LiteralPath $clientOutput | Write-Host

@@ -17,10 +17,11 @@
 | `go test ./...` | PASS | protocol、session、relay、securetransport |
 | `go test -count=3 ./...` | PASS | 新增生命周期测试连续执行三轮 |
 | Protocol fuzz 10s | PASS | 约 155 万次执行，无崩溃 |
+| Protocol / UDP fuzz 30s | PASS | 两路各 30 秒，357,117 / 14,541 次执行，无崩溃 |
 | `go vet ./...` | PASS | 无报告 |
 | `go build ./cmd/relay` | PASS | 生成物已由 `.gitignore` 排除 |
 | `go test -race ./...`（本机） | NOT RUN | 当前便携 Go 的 CGO_ENABLED=0，命令明确拒绝执行 |
-| `go test -race ./...`（Linux CI） | PASS | [CI run 40699132150](https://github.com/1746685015/gogogoflower/actions/runs/40699132150) |
+| `go test -race ./...`（Linux CI） | PASS | [CI run 43742582075](https://github.com/1746685015/gogogoflower/actions/runs/43742582075)，含有界转发队列与 EOF 排空 |
 | x64 Debug build | PASS | probes、协议/连接库、Client/Server UI |
 | x64 Release build | PASS | probes、协议/连接库、Client/Server UI |
 | x86 Debug build | PASS | probes、协议/连接库、Client/Server UI |
@@ -81,6 +82,8 @@
 | Background file/backup tasks | PASS | 真实 Relay 后台扫描、批准、归档与上传；准备期间取消后重新传输；50 ms 慢接收方与 512 KiB 发送窗口 |
 | Slow Viewer isolation | PASS | 阻塞 net.Pipe Viewer 时健康 Viewer 仍能收包；按 session 轮转，限额和旧 session 排队数据丢弃 |
 | RDP with concurrent files | PASS | x64 Debug 持续 KCP/RDP 与双向各 100 MiB 文件并行；同时经过续租、密钥轮换和 NAT 重绑定，独立复算文件摘要 |
+| Loopback accelerated rotation hold | PASS | x64 Debug 连续 300 秒认证 Streaming，五秒换钥与在线续租；[资源原始记录](evidence/loopback-rotation-300s-x64-debug.csv)。八小时长稳仍待验收 |
+| Portable release package | PASS | 静态 CRT x64/x86 独立目录构建、解压后 17 文件摘要和 GUI 启停；Windows / Linux 中继交叉构建，Linux 运行及代码签名待验收 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
 | Visible AVI recorder core | PASS | 64×64、5 FPS 录制；进程唯一临时文件使四构型并行执行不冲突 |
 | VS debug target self-test | PASS | 可附加最小目标计算与 `--self-test`；不等于双机调试通过 |

@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <limits>
 #include <memory>
 #include <string>
@@ -338,8 +339,25 @@ HRESULT CopyAndHashFileRange(
 
 bool IsSafeTransferFileName(const std::wstring &fileName)
 {
-	return !fileName.empty() && fileName != L"." && fileName != L".."
-		&& fileName.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos;
+	if (fileName.empty() || fileName.size() > 255 || fileName.back() == L'.' || fileName.back() == L' '
+		|| fileName.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos
+		|| std::any_of(fileName.begin(), fileName.end(), [](wchar_t value) { return value < 32; }))
+	{
+		return false;
+	}
+	std::wstring base = fileName.substr(0, fileName.find(L'.'));
+	for (const wchar_t *reserved : {L"CON", L"PRN", L"AUX", L"NUL"})
+	{
+		if (_wcsicmp(base.c_str(), reserved) == 0)
+			return false;
+	}
+	if (base.size() == 4 && (_wcsnicmp(base.c_str(), L"COM", 3) == 0 || _wcsnicmp(base.c_str(), L"LPT", 3) == 0))
+	{
+		const wchar_t digit = base[3];
+		if ((digit >= L'1' && digit <= L'9') || digit == L'\xB9' || digit == L'\xB2' || digit == L'\xB3')
+			return false;
+	}
+	return true;
 }
 
 class RDSFileSource::RDSFileSourceData

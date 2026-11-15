@@ -37,6 +37,17 @@ bool WriteTestFile(const std::wstring &path)
 
 int main()
 {
+	for (const auto &path : {std::wstring(L"nested\\.. \\outside.txt"), std::wstring(L"nested\\NUL.txt"),
+		std::wstring(L"nested\\safe.txt."), std::wstring(L"nested\\x\0y", 10)})
+	{
+		if (remote::IsSafeRemoteRelativePath(path, false))
+		{
+			std::cerr << "Windows path alias bypass was accepted.\n";
+			return 4;
+		}
+	}
+	if (!remote::IsSafeRemoteRelativePath(L"nested\\", false))
+		return 4;
 	wchar_t current[MAX_PATH] = {};
 	if (GetCurrentDirectoryW(MAX_PATH, current) == 0)
 		return 1;

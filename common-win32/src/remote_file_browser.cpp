@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "remote/file_transfer.h"
+
 namespace
 {
 bool ContainsControlCharacter(const std::wstring &value)
@@ -46,7 +48,7 @@ bool IsSafeRemoteRelativePath(
 	{
 		const std::size_t end = normalized.find(L'\\', start);
 		const std::wstring part = normalized.substr(start, end - start);
-		if (part.empty() || part == L"." || part == L"..")
+		if (!IsSafeTransferFileName(part))
 			return false;
 		if (end == std::wstring::npos)
 			break;
@@ -59,7 +61,7 @@ bool CanonicalRemoteRoot(
 	const std::wstring &path,
 	std::wstring *root)
 {
-	if (path.empty() || root == nullptr)
+	if (path.empty() || root == nullptr || ContainsControlCharacter(path))
 		return false;
 	std::vector<wchar_t> buffer(32768, L'\0');
 	const DWORD length = GetFullPathNameW(

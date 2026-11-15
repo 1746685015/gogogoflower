@@ -255,6 +255,21 @@ bool TestUnavailableTargetPath()
 
 int main()
 {
+	for (const auto &name : {std::wstring(), std::wstring(L".. "), std::wstring(L"safe.txt."),
+		std::wstring(L"NUL.txt"), std::wstring(L"con"), std::wstring(L"LPT9.log"), std::wstring(L"COM\xB9.txt"),
+		std::wstring(L"file\0suffix", 11), std::wstring(L"line\nname")})
+	{
+		if (remote::IsSafeTransferFileName(name))
+		{
+			std::cerr << "Unsafe Windows filename was accepted.\n";
+			return 2;
+		}
+	}
+	if (!remote::IsSafeTransferFileName(L".gitignore") || !remote::IsSafeTransferFileName(L"COM10.log")
+		|| !remote::IsSafeTransferFileName(L"report.txt"))
+	{
+		return 2;
+	}
 	if (!TestVerifiedTransferAndDuplicateChunk())
 	{
 		std::cerr << "Verified transfer or duplicate-chunk test failed.\n";
