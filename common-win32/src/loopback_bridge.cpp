@@ -403,7 +403,7 @@ bool LoadRdpBackendPolicy(RDSRdpBackendPolicy *policy)
 		return false;
 	const std::wstring text(value);
 	if (text.empty() || text == L"auto")
-		*policy = RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy;
+		*policy = RDSRdpBackendPolicy::AutomaticRdpBackendPolicy;
 	else if (text == L"direct")
 		*policy = RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy;
 	else if (text == L"loopback")

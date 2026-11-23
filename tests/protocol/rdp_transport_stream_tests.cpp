@@ -41,21 +41,27 @@ public:
 	int readCount() const;
 	int closeCount() const;
 	bool waitForRead(std::chrono::milliseconds timeout);
+	bool waitForClose(std::chrono::milliseconds timeout);
+	bool callbacksOnSameThread() const;
 
 private:
 	mutable std::mutex m_mutex;
-	std::condition_variable m_readCompleted;
+	std::condition_variable m_stateChanged;
 	std::vector<std::uint8_t> m_receivedData;
 	int m_readCount;
 	int m_closeCount;
+	DWORD m_readThreadId;
+	DWORD m_closeThreadId;
 };
 
 RDSStreamEvents::RDSStreamEvents()
 	: m_mutex()
-	, m_readCompleted()
+	, m_stateChanged()
 	, m_receivedData()
 	, m_readCount(0)
 	, m_closeCount(0)
+	, m_readThreadId(0)
+	, m_closeThreadId(0)
 {
 }
 
@@ -82,7 +88,8 @@ void RDSStreamEvents::OnReadCompleted(IRDPSRAPITransportStreamBuffer *buffer)
 		storage + payloadOffset,
 		storage + payloadOffset + payloadSize);
 	++m_readCount;
-	m_readCompleted.notify_all();
+	m_readThreadId = GetCurrentThreadId();
+	m_stateChanged.notify_all();
 }
 
 void RDSStreamEvents::OnStreamClosed(HRESULT result)
@@ -90,6 +97,8 @@ void RDSStreamEvents::OnStreamClosed(HRESULT result)
 	UNREFERENCED_PARAMETER(result);
 	std::lock_guard<std::mutex> lock(m_mutex);
 	++m_closeCount;
+	m_closeThreadId = GetCurrentThreadId();
+	m_stateChanged.notify_all();
 }
 
 std::vector<std::uint8_t> RDSStreamEvents::receivedData() const
@@ -113,9 +122,19 @@ int RDSStreamEvents::closeCount() const
 bool RDSStreamEvents::waitForRead(std::chrono::milliseconds timeout)
 {
 	std::unique_lock<std::mutex> lock(m_mutex);
-	return m_readCompleted.wait_for(lock, timeout, [this]() {
-		return m_readCount > 0;
-	});
+	return m_stateChanged.wait_for(lock, timeout, [this]() { return m_readCount > 0; });
+}
+
+bool RDSStreamEvents::waitForClose(std::chrono::milliseconds timeout)
+{
+	std::unique_lock<std::mutex> lock(m_mutex);
+	return m_stateChanged.wait_for(lock, timeout, [this]() { return m_closeCount > 0; });
+}
+
+bool RDSStreamEvents::callbacksOnSameThread() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_readThreadId != 0 && m_readThreadId == m_closeThreadId;
 }
 
 bool TestPendingRead()
@@ -202,7 +221,7 @@ bool TestQueueLimits()
 		return false;
 	stream->onRelayData(std::vector<std::uint8_t>(2 * 1024 * 1024, 42));
 	stream->onRelayData({1});
-	if (events->closeCount() != 1
+	if (!events->waitForClose(std::chrono::seconds(2)) || events->closeCount() != 1
 		|| stream->ReadBuffer(buffer.Get()) != HRESULT_FROM_WIN32(ERROR_INVALID_STATE))
 	{
 		return false;
@@ -212,8 +231,11 @@ bool TestQueueLimits()
 	if (FAILED(stream->Open(events.Get())) || FAILED(stream->ReadBuffer(buffer.Get())))
 		return false;
 	stream->onRelayData({3});
-	return events->waitForRead(std::chrono::seconds(2))
-		&& events->receivedData() == std::vector<std::uint8_t>({3}) && events->closeCount() == 1;
+	const bool completed = events->waitForRead(std::chrono::seconds(2))
+		&& events->receivedData() == std::vector<std::uint8_t>({3}) && events->closeCount() == 1
+		&& events->callbacksOnSameThread();
+	stream->shutdown();
+	return completed && stream->Open(events.Get()) == HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 }
 }
 

@@ -615,10 +615,10 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		commonBackends := currentEndpoint.capabilities & serverEndpoint.capabilities
 		if commonBackends&capabilityBackendAgreement != 0 {
 			switch {
-			case commonBackends&capabilityBackendDirect != 0:
-				rdpBackend = rdpBackendDirect
 			case commonBackends&capabilityBackendLoopback != 0:
 				rdpBackend = rdpBackendLoopback
+			case commonBackends&capabilityBackendDirect != 0:
+				rdpBackend = rdpBackendDirect
 			default:
 				return errBackend
 			}

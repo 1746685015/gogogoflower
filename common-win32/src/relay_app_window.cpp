@@ -86,7 +86,7 @@ struct RDSRdpBackendMenuItem
 };
 
 constexpr RDSRdpBackendMenuItem RDP_BACKEND_MENU_ITEMS[] = {
-	{RDP_BACKEND_AUTO_MENU_ID, L"RDP backend: Automatic", remote::RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy},
+	{RDP_BACKEND_AUTO_MENU_ID, L"RDP backend: Automatic", remote::RDSRdpBackendPolicy::AutomaticRdpBackendPolicy},
 	{RDP_BACKEND_DIRECT_MENU_ID, L"RDP backend: Direct COM", remote::RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy},
 	{RDP_BACKEND_LOOPBACK_MENU_ID, L"RDP backend: Loopback", remote::RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy},
 };
@@ -285,7 +285,7 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_controller(controller)
 	, m_recordingActive(false)
 	, m_autoConnect(autoConnect)
-	, m_backendPolicy(RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy)
+	, m_backendPolicy(RDSRdpBackendPolicy::AutomaticRdpBackendPolicy)
 	, m_isElevated(false)
 	, m_privilegeStatusKnown(false)
 	, m_elevationPending(false)

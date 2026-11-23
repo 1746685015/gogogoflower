@@ -757,17 +757,13 @@ HRESULT RDSClientSessionController::onTaskMessage(
 void RDSClientSessionController::stop()
 {
 	m_fileTasks.stop();
-	m_viewer.disconnect();
 	if (m_bridge)
 		m_bridge->stop();
 	m_bridge.reset();
 	if (m_stream)
-	{
-		m_stream->Close();
-		m_stream->detachConnection();
-		m_stream->detachKcpSession();
-		m_stream.Reset();
-	}
+		m_stream->shutdown();
+	m_viewer.disconnect();
+	m_stream.Reset();
 	if (m_kcpSession)
 	{
 		m_kcpSession->stop();

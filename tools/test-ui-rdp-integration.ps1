@@ -207,6 +207,10 @@ public static class RDSRdpUiTestNative
 		List<string> values = new List<string>();
 		EnumChildWindows(parent, delegate(IntPtr window, IntPtr parameter)
 		{
+			StringBuilder className = new StringBuilder(32);
+			GetClassName(window, className, className.Capacity);
+			if (className.ToString() == "Edit" && (GetWindowLongPtr(window, -16).ToInt64() & 0x20L) != 0)
+				return true;
 			StringBuilder text = new StringBuilder(32768);
 			UIntPtr result;
 			IntPtr completed = SendMessageTimeout(
@@ -649,6 +653,8 @@ try
 			[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1002) | Out-Null
 			if (-not (Wait-RDSText -Window $serverWindow -Expected "requested control"))
 			{
+				Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
+				Write-Host ([RDSRdpUiTestNative]::ReadAllText($firstClient.Window))
 				throw "Server did not receive the Client control request."
 			}
 			$controlApproved = $false

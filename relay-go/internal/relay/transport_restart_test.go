@@ -107,7 +107,7 @@ func TestTLSRestartRevokesOldRouteAndIsolatesOtherViewer(t *testing.T) {
 	for _, connection := range clients {
 		defer connection.Close()
 	}
-	sendTestHelloWithCapabilities(t, clients[0], "client", relayCapabilities & ^capabilityBackendDirect)
+	sendTestHelloWithCapabilities(t, clients[1], "client", relayCapabilities & ^capabilityBackendLoopback)
 	var sessions [][16]byte
 	var routes [][16]byte
 	for index, connection := range clients {

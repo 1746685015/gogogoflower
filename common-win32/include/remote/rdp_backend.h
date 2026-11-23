@@ -25,7 +25,7 @@ enum class RDSRdpBackendPolicy : std::uint8_t
 	LegacyRdpBackendPolicy = 0,
 	DirectOnlyRdpBackendPolicy = 1,
 	LoopbackOnlyRdpBackendPolicy = 2,
-	PreferDirectRdpBackendPolicy = 3
+	AutomaticRdpBackendPolicy = 3
 };
 }
 

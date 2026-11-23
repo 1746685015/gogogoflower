@@ -57,7 +57,7 @@ std::uint64_t BackendCapabilities(remote::RDSRdpBackendPolicy policy)
 		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_DIRECT;
 	case RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy:
 		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_LOOPBACK;
-	case RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy:
+	case RDSRdpBackendPolicy::AutomaticRdpBackendPolicy:
 		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_DIRECT
 			| remote::HELLO_CAPABILITY_BACKEND_LOOPBACK;
 	default:

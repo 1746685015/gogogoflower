@@ -59,6 +59,7 @@ public:
 	std::uint64_t bytesSent() const;
 	std::uint64_t bytesReceived() const;
 	void abort(HRESULT result);
+	void shutdown();
 	void detachConnection();
 	void detachKcpSession();
 
@@ -85,6 +86,7 @@ private:
 		long payloadSize,
 		long *payloadStart);
 	void runWorker();
+	void clearBuffersLocked();
 	void scheduleReadLocked();
 	void closeWithResult(HRESULT result);
 
@@ -103,6 +105,7 @@ private:
 	bool m_open;
 	bool m_acceptingData;
 	bool m_shutdown;
+	HRESULT m_pendingCloseResult;
 	std::atomic<std::uint64_t> m_bytesSent;
 	std::atomic<std::uint64_t> m_bytesReceived;
 };

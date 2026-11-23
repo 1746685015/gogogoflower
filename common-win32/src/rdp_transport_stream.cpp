@@ -228,6 +228,7 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 	, m_open(false)
 	, m_acceptingData(true)
 	, m_shutdown(false)
+	, m_pendingCloseResult(S_OK)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
 {
@@ -251,6 +252,7 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
 	, m_open(false)
 	, m_acceptingData(true)
 	, m_shutdown(false)
+	, m_pendingCloseResult(S_OK)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
 {
@@ -258,10 +260,19 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
 
 RDSRdpTransportStream::~RDSRdpTransportStream()
 {
-	Close();
+	shutdown();
+}
+
+void RDSRdpTransportStream::shutdown()
+{
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_shutdown = true;
+		m_open = false;
+		m_acceptingData = false;
+		if (SUCCEEDED(m_pendingCloseResult))
+			m_callbacks.Reset();
+		clearBuffersLocked();
 	}
 	m_workAvailable.notify_all();
 	if (m_worker.joinable())
@@ -382,6 +393,8 @@ HRESULT RDSRdpTransportStream::Open(IRDPSRAPITransportStreamEvents *callbacks)
 	if (callbacks == nullptr)
 		return E_POINTER;
 	std::lock_guard<std::mutex> lock(m_mutex);
+	if (m_shutdown || FAILED(m_pendingCloseResult))
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	if (m_open)
 		return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
 	if (!m_worker.joinable())
@@ -406,12 +419,9 @@ HRESULT RDSRdpTransportStream::Close()
 	std::lock_guard<std::mutex> lock(m_mutex);
 	m_open = false;
 	m_acceptingData = false;
+	m_pendingCloseResult = S_OK;
 	m_callbacks.Reset();
-	m_pendingReads.clear();
-	m_readyReads.clear();
-	m_pendingWrites.clear();
-	m_pendingWriteBytes = 0;
-	m_incomingData.clear();
+	clearBuffersLocked();
 	m_workAvailable.notify_all();
 	return S_OK;
 }
@@ -496,6 +506,8 @@ HRESULT RDSRdpTransportStream::completeRead(
 	std::size_t copied = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_open || m_incomingData.empty())
+			return S_FALSE;
 		copied = (std::min<std::size_t>)(
 			m_incomingData.size(),
 			static_cast<std::size_t>(storageSize));
@@ -551,6 +563,8 @@ void RDSRdpTransportStream::runWorker()
 	{
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> readBuffer;
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> readCallbacks;
+		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> closeCallbacks;
+		HRESULT closeResult = S_OK;
 		RDSWriteRequest writeRequest;
 		bool hasWriteRequest = false;
 		RDSKcpUdpSession *readSession = nullptr;
@@ -558,7 +572,8 @@ void RDSRdpTransportStream::runWorker()
 			std::unique_lock<std::mutex> lock(m_mutex);
 			const auto workReady = [this]()
 			{
-				return m_shutdown || !m_readyReads.empty() || !m_pendingWrites.empty();
+				return m_shutdown || FAILED(m_pendingCloseResult)
+					|| !m_readyReads.empty() || !m_pendingWrites.empty();
 			};
 			if (m_kcpSession != nullptr)
 			{
@@ -571,9 +586,15 @@ void RDSRdpTransportStream::runWorker()
 			{
 				m_workAvailable.wait(lock, workReady);
 			}
-			if (m_shutdown)
+			if (FAILED(m_pendingCloseResult))
+			{
+				closeResult = m_pendingCloseResult;
+				m_pendingCloseResult = S_OK;
+				closeCallbacks = std::move(m_callbacks);
+			}
+			else if (m_shutdown)
 				return;
-			if (!m_readyReads.empty() && m_open && m_callbacks)
+			else if (!m_readyReads.empty() && m_open && m_callbacks)
 			{
 				readBuffer = m_readyReads.front();
 				m_readyReads.pop_front();
@@ -593,6 +614,11 @@ void RDSRdpTransportStream::runWorker()
 			}
 		}
 
+		if (closeCallbacks)
+		{
+			closeCallbacks->OnStreamClosed(closeResult);
+			continue;
+		}
 		if (readBuffer && readCallbacks)
 		{
 			const HRESULT result = completeRead(readBuffer.Get(), readCallbacks.Get());
@@ -662,6 +688,11 @@ void RDSRdpTransportStream::runWorker()
 		while (writeRequest.connection != nullptr
 			&& sent < writeRequest.data.size())
 		{
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				if (!m_open)
+					break;
+			}
 			const std::size_t chunkSize = (std::min<std::size_t>)(
 				writeRequest.data.size() - sent,
 				RELAY_DEFAULT_MAXIMUM_PAYLOAD);
@@ -707,23 +738,27 @@ void RDSRdpTransportStream::scheduleReadLocked()
 	m_pendingReads.pop_front();
 }
 
+void RDSRdpTransportStream::clearBuffersLocked()
+{
+	m_pendingReads.clear();
+	m_readyReads.clear();
+	m_pendingWrites.clear();
+	m_pendingWriteBytes = 0;
+	m_incomingData.clear();
+}
+
 void RDSRdpTransportStream::closeWithResult(HRESULT result)
 {
-	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> callbacks;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_acceptingData)
+			return;
 		m_open = false;
 		m_acceptingData = false;
-		callbacks = m_callbacks;
-		m_callbacks.Reset();
-		m_pendingReads.clear();
-		m_readyReads.clear();
-		m_pendingWrites.clear();
-		m_pendingWriteBytes = 0;
-		m_incomingData.clear();
+		if (m_callbacks)
+			m_pendingCloseResult = result;
+		clearBuffersLocked();
 	}
 	m_workAvailable.notify_all();
-	if (callbacks)
-		callbacks->OnStreamClosed(result);
 }
 }

@@ -262,9 +262,10 @@ void RDSViewerProbe::resize(int width, int height)
 
 void RDSViewerProbe::disconnect()
 {
-	if (m_isConnected && m_viewer)
-		m_viewer->Disconnect();
+	const bool wasConnected = m_isConnected;
 	m_isConnected = false;
+	if (wasConnected && m_viewer)
+		m_viewer->Disconnect();
 	if (m_connectionPoint && m_eventCookie != 0)
 		m_connectionPoint->Unadvise(m_eventCookie);
 	m_eventCookie = 0;

@@ -407,11 +407,12 @@ HRESULT RDSServerSessionController::openParticipant(
 	ClearSensitiveBytes(&invitation);
 	if (FAILED(result))
 	{
+		if (participant.bridge)
+			participant.bridge->stop();
 		if (participant.stream)
 		{
 			participant.stream->abort(result);
-			participant.stream->detachConnection();
-			participant.stream->detachKcpSession();
+			participant.stream->shutdown();
 		}
 		if (participant.kcpSession)
 			participant.kcpSession->stop();
@@ -691,8 +692,7 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	{
 		participant->second.stream->abort(
 			HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED));
-		participant->second.stream->detachConnection();
-		participant->second.stream->detachKcpSession();
+		participant->second.stream->shutdown();
 	}
 	if (participant->second.kcpSession)
 		participant->second.kcpSession->stop();
@@ -1558,20 +1558,14 @@ void RDSServerSessionController::stop()
 	{
 		if (participant.second.bridge)
 			participant.second.bridge->stop();
-	}
-	m_sharing.close();
-	for (auto &participant : m_participants)
-	{
 		if (participant.second.fileTasks)
 			participant.second.fileTasks->stop();
-		if (!participant.second.stream)
-			continue;
-		participant.second.stream->Close();
-		participant.second.stream->detachConnection();
-		participant.second.stream->detachKcpSession();
+		if (participant.second.stream)
+			participant.second.stream->shutdown();
 		if (participant.second.kcpSession)
 			participant.second.kcpSession->stop();
 	}
+	m_sharing.close();
 	m_participants.clear();
 	m_pendingSecureSessions.clear();
 	m_pendingTransports.clear();

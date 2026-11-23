@@ -109,7 +109,7 @@ registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有�
 未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
 未知字段，新增字段必须提升 application version 或先定义兼容规则。
 
-双方都提供 bit 13 时，Relay 在共有后端中优先选 Direct COM。`PAIR_OK` 的后端字节 `1` 为 Direct COM，
+双方都提供 bit 13 时，Relay 在共有后端中优先选 Loopback。`PAIR_OK` 的后端字节 `1` 为 Direct COM，
 `2` 为 Loopback。没有共同后端时返回 `INCOMPATIBLE_BACKEND`，配对令牌保持可用。任一端或 Relay 版本
 缺少该扩展时沿用空 payload，两端需使用相同的本地后端设置。旧 bit 2、11 继续用于基础兼容性。
 
