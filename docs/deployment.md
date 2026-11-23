@@ -110,6 +110,7 @@ M5 授权任务通道的使用规则：
 ./tools/test-task-channel-integration.ps1
 ./tools/test-ui-rdp-integration.ps1 -Iterations 3
 ./tools/test-ui-rdp-integration.ps1 -TestTasks
+powershell.exe -NoProfile -File ./tools/test-ui-rdp-integration.ps1 -Iterations 1 -TestM6 -TestRelayRecovery
 ```
 
 ## 公网双机联调
@@ -141,3 +142,14 @@ Windows 7 只用于单独验收 Loopback 兼容性。两端均主动连接中继
    和两台 Windows，宜使用不同的接入网络。局域网联调可使用同样流程，把中继地址和证书改为局域网测试配置。
 
 公网双机仍待实测。生产证书运维、容量压测和安全审查见 [已知限制](known-limitations.md)。
+
+## Linux 常驻与回滚
+
+1. 在解压目录运行 `sha256sum -c SHA256SUMS`。创建专用系统用户和组 `kturn`，以 `0755` 安装
+   `linux-amd64/kturn` 到 `/opt/kturn/releases/<commit>/kturn`。把 `<commit>` 换成 `build-info.json` 中的源码版本。
+2. 将 `linux-amd64/kturn.env.example` 保存为 `/etc/kturn/kturn.env`，填入实际域名和 CA 证书路径。证书和私钥须可由
+   `kturn` 读取，私钥可设为 `root:kturn`、`0640`。从发布目录复制 `kturn.service` 到 `/etc/systemd/system/`，
+   用 `sudo ln -sfnT "/opt/kturn/releases/$version" /opt/kturn/current` 切到已校验的版本，`version` 为对应源码版本。
+   运行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now kturn`。
+3. 用 `curl --fail http://127.0.0.1:50034/readyz` 检查 TCP/UDP。升级时保留上一版目录及其配置，切换 `current` 后重启服务。
+   升级失败时把 `current` 切回上一版，恢复对应配置并执行 `sudo systemctl restart kturn`，再检查 `/readyz` 和双机配对。

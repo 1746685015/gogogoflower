@@ -1,0 +1,22 @@
+[Unit]
+Description=Remote Desktop kturn relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=kturn
+Group=kturn
+EnvironmentFile=/etc/kturn/kturn.env
+ExecStart=/opt/kturn/current/kturn
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

@@ -28,9 +28,22 @@ jobs:
           test_dir=$(mktemp -d "$RUNNER_TEMP/kturn-smoke.XXXXXXXX")
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$test_dir/kturn" ./cmd/kturn
           go run ./cmd/testcert -output-directory "$test_dir"
-          "$test_dir/kturn" -control-address 127.0.0.1:0 -data-address 127.0.0.1:0 \
-            -data-public-address 127.0.0.1:50033 -tls-cert "$test_dir/relay-test-cert.pem" \
-            -tls-key "$test_dir/relay-test-key.pem" >"$test_dir/kturn.log" 2>&1 &
+          sed -e 's|^KTURN_CONTROL_ADDRESS=.*|KTURN_CONTROL_ADDRESS=127.0.0.1:0|' \
+            -e 's|^KTURN_DATA_ADDRESS=.*|KTURN_DATA_ADDRESS=127.0.0.1:0|' \
+            -e 's|^KTURN_DATA_PUBLIC_ADDRESS=.*|KTURN_DATA_PUBLIC_ADDRESS=127.0.0.1:50033|' \
+            -e 's|^KTURN_HEALTH_ADDRESS=.*|KTURN_HEALTH_ADDRESS=127.0.0.1:0|' \
+            -e "s|^KTURN_CONTROL_TLS_CERT=.*|KTURN_CONTROL_TLS_CERT=$test_dir/relay-test-cert.pem|" \
+            -e "s|^KTURN_CONTROL_TLS_KEY=.*|KTURN_CONTROL_TLS_KEY=$test_dir/relay-test-key.pem|" \
+            ../deploy/linux/kturn.env.example > "$test_dir/kturn.env"
+          sed -e "s|^ExecStart=.*|ExecStart=$test_dir/kturn|" \
+            -e "s|^EnvironmentFile=.*|EnvironmentFile=$test_dir/kturn.env|" \
+            ../deploy/linux/kturn.service > "$test_dir/kturn.service"
+          systemd-analyze verify "$test_dir/kturn.service"
+          (
+            set -a
+            source "$test_dir/kturn.env"
+            exec "$test_dir/kturn"
+          ) >"$test_dir/kturn.log" 2>&1 &
           kturn_pid=$!
           cleanup() {
             if [[ -n "$kturn_pid" ]]; then
@@ -43,13 +56,16 @@ jobs:
           for _ in {1..100}; do
             kill -0 "$kturn_pid" || break
             control_endpoint=$(sed -nE 's/^.*relay listening on (127\.0\.0\.1:[0-9]+)$/\1/p' "$test_dir/kturn.log")
-            if [[ -n "$control_endpoint" ]] && grep -Eq 'data plane listening on 127\.0\.0\.1:[0-9]+$' "$test_dir/kturn.log"; then
+            health_endpoint=$(sed -nE 's/^.*health listening on (127\.0\.0\.1:[0-9]+)$/\1/p' "$test_dir/kturn.log")
+            if [[ -n "$control_endpoint" && -n "$health_endpoint" ]] &&
+              curl --silent --fail --max-time 1 "http://$health_endpoint/readyz" >/dev/null; then
               break
             fi
             sleep 0.1
           done
           test -n "${control_endpoint:-}"
-          grep -Eq 'data plane listening on 127\.0\.0\.1:[0-9]+$' "$test_dir/kturn.log"
+          test -n "${health_endpoint:-}"
+          curl --silent --show-error --fail --max-time 5 "http://$health_endpoint/readyz" >/dev/null
           timeout 5s openssl s_client -brief -no_ign_eof -connect "$control_endpoint" \
             -verify_ip 127.0.0.1 -verify_return_error -CAfile "$test_dir/relay-test-cert.pem" </dev/null
 

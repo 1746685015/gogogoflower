@@ -60,6 +60,10 @@ try
 		if ($LASTEXITCODE -ne 0) { throw "Linux kturn cross-build failed." }
 	}
 	finally { Pop-Location }
+	foreach ($asset in @("kturn.service", "kturn.env.example"))
+	{
+		Copy-Item -LiteralPath (Join-Path $repositoryRoot "deploy\linux\$asset") -Destination $linuxDirectory
+	}
 	New-Item -ItemType Directory -Path (Join-Path $releaseRoot "docs") | Out-Null
 	foreach ($relative in @("LICENSE", "docs\deployment.md", "docs\known-limitations.md"))
 	{
@@ -84,6 +88,7 @@ RDS_RDP_BACKEND 可设置 auto、direct 或 loopback，RDS_TRANSPORT_MODE 可设
 
 源码版本、构建工具与签名状态记录在 build-info.json，各文件摘要记录在 SHA256SUMS。
 本包使用静态 MSVC CRT。公网 Windows 10/11 双机联调见 [部署说明](docs/deployment.md)，兼容性见 [已知限制](docs/known-limitations.md)。
+Linux 常驻服务配置位于 linux-amd64/kturn.service 和 kturn.env.example。
 '@ | Set-Content -LiteralPath (Join-Path $releaseRoot "README.md") -Encoding UTF8
 	$licenseDirectory = Join-Path $releaseRoot "licenses"
 	New-Item -ItemType Directory -Path $licenseDirectory | Out-Null
@@ -110,7 +115,7 @@ RDS_RDP_BACKEND 可设置 auto、direct 或 loopback，RDS_TRANSPORT_MODE 可设
 		$relative = $file.FullName.Substring($releaseRoot.Length + 1).Replace('\', '/')
 		(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + "  " + $relative
 	}
-	$hashes | Set-Content -LiteralPath (Join-Path $releaseRoot "SHA256SUMS") -Encoding UTF8
+	[IO.File]::WriteAllText((Join-Path $releaseRoot "SHA256SUMS"), ($hashes -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 	$archive = $releaseRoot + ".zip"
 	Compress-Archive -LiteralPath $releaseRoot -DestinationPath $archive
 	Write-Host "Release archive $archive"
