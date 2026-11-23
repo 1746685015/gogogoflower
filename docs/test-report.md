@@ -83,8 +83,11 @@
 | Background file/backup tasks | PASS | 真实 Relay 后台扫描、批准、归档与上传；准备期间取消后重新传输；50 ms 慢接收方与 512 KiB 发送窗口 |
 | Slow Viewer isolation | PASS | 阻塞 net.Pipe Viewer 时健康 Viewer 仍能收包；按 session 轮转，限额和旧 session 排队数据丢弃 |
 | Per-session RDP backend | PASS | x64 Debug 同一 Server 同时接入自动选择 Direct COM 和从 Session 菜单指定 Loopback 的两个 Viewer；退出隔离、权限切换和命令结果通过 |
+| Release approval and four Viewers | PASS | x64 Release 标准权限，四个 Viewer 同时在线。命令逐次批准与拒绝、控制权切换、独立退出通过；发布程序未编译测试审批开关 |
 | RDP with concurrent files | PASS | x64 Debug 持续 KCP/RDP 与双向各 100 MiB 文件并行；同时经过续租、密钥轮换和 NAT 重绑定，独立复算文件摘要 |
+| Loopback Release recovery | PASS | x64 Release 90 秒认证 Streaming，换钥、重绑定和双向各 20 MiB SHA-256 校验通过。[CPU 和资源样本](evidence/loopback-90s-x64-release.csv) |
 | RDP TCP/KCP W0 建连对照 | PASS | 同机 x64 Release、同一 kturn 配置、Direct COM，各三轮。Client 配对至 Streaming 且完成双向字节交换的中位数为 TCP 1,906 ms、KCP 2,267 ms。[原始样本](evidence/rdp-startup-w0-x64-release.csv) |
+| RDP W0 回归复测 | PASS | 初轮 TCP 有一次提前断开，原因未定位。增加出错记录后以相同配置重跑，各三轮均通过。Client 从连接开始至认证 Streaming 的中位数为 TCP 2,090 ms、KCP 2,619 ms。[复测样本](evidence/rdp-startup-w0-20261123-x64-release.csv) |
 | Loopback accelerated rotation hold | PASS | x64 Debug 连续 300 秒认证 Streaming，五秒换钥与在线续租；[资源原始记录](evidence/loopback-rotation-300s-x64-debug.csv)。八小时长稳仍待验收 |
 | Portable release package | PASS | 静态 CRT x64/x86 独立目录构建、解压后 17 文件摘要和 GUI 启停；Windows / Linux 中继交叉构建，Linux 运行及代码签名待验收 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
@@ -119,7 +122,7 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 
 - Windows 7/其他机器。
 - GUI Viewer 的人工画面持续性与真实键鼠事件。
-- 三个以上 Viewer 和长时间多人压力。
+- 四个以上 Viewer 和长时间多人压力。
 - 本机 Go race（Linux CI 已通过）、八小时长稳、规模压力和长时 fuzz。
 - 真实 RDP 交互弱网、TCP/KCP 弱网对照，以及网络切换和 Relay 重启等完整故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。

@@ -288,6 +288,7 @@ try
 					[PSCustomObject]@{
 						elapsed_ms = $testWatch.ElapsedMilliseconds
 						role = $sample.Role
+						cpu_time_ms = [long]$sample.Process.TotalProcessorTime.TotalMilliseconds
 						working_set_bytes = $sample.Process.WorkingSet64
 						private_bytes = $sample.Process.PrivateMemorySize64
 						handles = $sample.Process.HandleCount

@@ -706,6 +706,7 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 	}
 	if err := server.enqueueForward(peerEndpoint, currentEndpoint, clientEndpoint, message); err != nil {
 		if currentEndpoint.serverRole {
+			server.logger.Printf("closing tunnel to endpoint %d: %v", peerEndpoint.id, err)
 			peerEndpoint.close()
 			return nil
 		}

@@ -103,6 +103,7 @@ private:
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
 		std::shared_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
+		bool fileApprovalPending;
 		bool controlPending;
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;

@@ -3,7 +3,7 @@
 - 这是 M0-M6 的课程阶段实现，不是完整远程桌面产品。
 - Windows 已有原生图形窗口、Viewer ActiveX、invitation 控制帧和 Relay RDP transport；当前端到端证据只来自同机独立进程。
 - Direct 后端依赖 Windows 10+ 的 SharingSession2 接口；Loopback 兼容后端已实现，Windows 7 实机验收仍待完成。
-- Relay 已支持一个 Server 多 Client；当前自动验收上限为两个 Viewer，尚未执行更大规模压力测试。
+- 同机已验证一个 Server 接入四个 Viewer。多人长稳与真实公网容量仍需验证。
 - Relay 与 C++ 端点已处理 PING/PONG、配对/空闲超时和半关闭；KCP 建立失败或 worker 错误可受控重建
   TLS/TCP 会话，绑定和持续无 ACK 默认 15 秒超时；UDP 映射变化已支持认证重绑定。控制连接断开时撤销
   旧会话。Server 可显式启用有限重注册，使用同一经过 TLS 校验的中继与新令牌重新配对和授权。

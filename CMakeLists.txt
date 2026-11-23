@@ -251,6 +251,12 @@ target_compile_definitions(relay_connection_probe PRIVATE UNICODE _UNICODE WIN32
 target_compile_options(relay_connection_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(relay_connection_probe PRIVATE remote_relay)
 
+# Only the integration probes link the file approval fixture.
+add_library(remote_file_task_fixture STATIC common-win32/src/file_task_controller.cpp)
+target_compile_definitions(remote_file_task_fixture PRIVATE RDS_FILE_TASK_TEST_FIXTURE)
+target_compile_options(remote_file_task_fixture PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(remote_file_task_fixture PUBLIC remote_relay PRIVATE Comdlg32 User32)
+
 add_executable(rdp_transport_probe
 	tests/integration/rdp_transport_probe.cpp
 )
@@ -260,7 +266,7 @@ add_executable(task_channel_probe
 )
 target_compile_definitions(task_channel_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(task_channel_probe PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(task_channel_probe PRIVATE remote_ui)
+target_link_libraries(task_channel_probe PRIVATE remote_file_task_fixture)
 target_compile_definitions(rdp_transport_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(rdp_transport_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(
@@ -269,5 +275,5 @@ target_link_libraries(
 		remote_relay
 		remote_rdp_host
 		remote_rdp_viewer
-		remote_ui
+		remote_file_task_fixture
 )

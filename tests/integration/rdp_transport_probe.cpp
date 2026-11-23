@@ -282,7 +282,10 @@ void RDSRdpRelayObserver::onRelayEvent(const remote::RDSRelayEvent &event)
 		m_resets.fetch_add(1);
 	}
 	else if (event.type == remote::RDSRelayEventType::ErrorRelayEventType)
+	{
+		std::wcerr << L"Relay reported a probe error: " << event.message << L"\n";
 		m_failed.store(true);
+	}
 	else if (event.type == remote::RDSRelayEventType::DisconnectedRelayEventType
 		&& !m_paired.load())
 		m_failed.store(true);

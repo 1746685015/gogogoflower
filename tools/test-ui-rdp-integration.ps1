@@ -7,7 +7,7 @@ param(
 	[int]$Port = 39210,
 	[ValidateRange(1, 10)]
 	[int]$Iterations = 3,
-	[ValidateRange(1, 2)]
+	[ValidateRange(1, 8)]
 	[int]$ClientCount = 1,
 	[ValidateRange(0, 3600)]
 	[int]$ControlLeaseSeconds = 0,
@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($SecondClientLoopback -and $ClientCount -ne 2)
+if ($SecondClientLoopback -and $ClientCount -lt 2)
 {
 	throw "The Loopback override requires two Clients."
 }
@@ -39,6 +39,8 @@ using System.Text;
 
 public static class RDSRdpUiTestNative
 {
+	private const uint GW_OWNER = 4;
+
 	[StructLayout(LayoutKind.Sequential)]
 	private struct NativeRectangle
 	{
@@ -61,6 +63,10 @@ public static class RDSRdpUiTestNative
 
 	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
 	private static extern int GetClassName(IntPtr window, StringBuilder className, int maximumCount);
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetWindowText(IntPtr window, StringBuilder text, int maximumCount);
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetWindow(IntPtr window, uint command);
 
 	[DllImport("user32.dll")]
 	private static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
@@ -113,6 +119,28 @@ public static class RDSRdpUiTestNative
 			uint processId;
 			GetWindowThreadProcessId(window, out processId);
 			if (processId != expectedProcessId)
+				return true;
+			result = window;
+			return false;
+		}, IntPtr.Zero);
+		return result;
+	}
+
+	public static IntPtr FindCommandConfirmation(IntPtr owner, string command)
+	{
+		uint expectedProcessId;
+		GetWindowThreadProcessId(owner, out expectedProcessId);
+		IntPtr result = IntPtr.Zero;
+		EnumWindows(delegate(IntPtr window, IntPtr parameter)
+		{
+			uint processId;
+			GetWindowThreadProcessId(window, out processId);
+			if (processId != expectedProcessId || GetWindow(window, GW_OWNER) != owner)
+				return true;
+			StringBuilder title = new StringBuilder(128);
+			GetWindowText(window, title, title.Capacity);
+			if (!String.Equals(title.ToString(), "Approve remote command", StringComparison.Ordinal)
+				|| !ReadAllText(window).Contains(command))
 				return true;
 			result = window;
 			return false;
@@ -308,6 +336,20 @@ function Wait-RDSText
 	return $false
 }
 
+function Wait-RDSCommandConfirmation
+{
+	param([IntPtr]$Owner, [string]$Command)
+	$deadline = [System.Diagnostics.Stopwatch]::StartNew()
+	do
+	{
+		$dialog = [RDSRdpUiTestNative]::FindCommandConfirmation($Owner, $Command)
+		if ($dialog -ne [IntPtr]::Zero) { return $dialog }
+		Start-Sleep -Milliseconds 100
+	}
+	while ($deadline.Elapsed.TotalSeconds -lt 10)
+	throw "The Server did not prompt for the fixture command."
+}
+
 function Stop-RDSUiProcess
 {
 	param(
@@ -405,6 +447,7 @@ try
 			}
 			if ($TestTasks)
 			{
+				# The application must still prompt if the old test setting is inherited.
 				$env:RDS_TASK_AUTO_APPROVE = "1"
 			}
 			$env:RDS_PAIRING_TOKEN_MAXIMUM_USES = $ClientCount.ToString()
@@ -554,7 +597,7 @@ try
 			}
 			$firstParticipant = $firstParticipantMatch.Groups[1].Value
 
-			if ($ClientCount -eq 2)
+			if ($ClientCount -ge 2)
 			{
 				$secondClient = $clients[1]
 				[RDSRdpUiTestNative]::ClickButton($secondClient.Window, 1002) | Out-Null
@@ -604,7 +647,7 @@ try
 					-Window $secondClient.Window
 				if (-not (Wait-RDSText -Window $serverWindow -Expected "participant disconnected"))
 				{
-					throw "Server did not observe the first Client disconnect."
+					throw "Server did not observe the second Client disconnect."
 				}
 				if ($firstClient.Process.HasExited -or -not [RDSRdpUiTestNative]::HasDescendantClass(
 					$firstClient.Window,
@@ -697,26 +740,28 @@ try
 			}
 			if ($TestTasks)
 			{
-				if (-not [RDSRdpUiTestNative]::SetControlTextById(
-					$firstClient.Window,
-					1004,
-					"echo M5-ui-command"))
+				$decisions = @(
+					@{ Command = "echo M5-ui-denied"; Button = 7; Expected = "Command task rejected: the Server user denied this command" },
+					@{ Command = "echo M5-ui-command"; Button = 6; Expected = "Command task finished with exit code 0" }
+				)
+				foreach ($decision in $decisions)
 				{
-					throw "Could not populate the Client command field."
+					if (-not [RDSRdpUiTestNative]::SetControlTextById($firstClient.Window, 1004, $decision.Command))
+					{
+						throw "Could not populate the Client command field."
+					}
+					[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1003) | Out-Null
+					$dialog = Wait-RDSCommandConfirmation -Owner $serverWindow -Command $decision.Command
+					if (-not [RDSRdpUiTestNative]::ClickButton($dialog, $decision.Button) -or
+						-not (Wait-RDSText -Window $firstClient.Window -Expected $decision.Expected -TimeoutSeconds 15))
+					{
+						throw "The Client did not receive the expected command approval result."
+					}
 				}
-				[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1003) | Out-Null
-				if (-not (Wait-RDSText `
-					-Window $firstClient.Window `
-					-Expected "Command task finished with exit code 0" `
-					-TimeoutSeconds 15))
+				$output = [RDSRdpUiTestNative]::ReadAllText($firstClient.Window)
+				if (-not $output.Contains("Command output: M5-ui-command") -or $output.Contains("Command output: M5-ui-denied"))
 				{
-					Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
-					Write-Host ([RDSRdpUiTestNative]::ReadAllText($firstClient.Window))
-					throw "Authorized command task did not return a successful result."
-				}
-				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "M5-ui-command"))
-				{
-					throw "Authorized command output was not returned to the Client."
+					throw "The command output did not match the approval decisions."
 				}
 			}
 			if ($iteration -eq 1 -and -not [string]::IsNullOrWhiteSpace($EvidenceDirectory))
@@ -725,7 +770,7 @@ try
 				New-Item -ItemType Directory -Path $resolvedEvidenceDirectory -Force | Out-Null
 				$serverEvidence = Join-Path $resolvedEvidenceDirectory "m3-server-permission.png"
 				$clientEvidence = Join-Path $resolvedEvidenceDirectory "m3-client-viewer.png"
-				if ($ClientCount -eq 2)
+				if ($ClientCount -ge 2)
 				{
 					$serverEvidence = Join-Path $resolvedEvidenceDirectory "m4-server-multi-client.png"
 					$clientEvidence = Join-Path $resolvedEvidenceDirectory "m4-client-controller.png"

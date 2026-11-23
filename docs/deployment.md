@@ -101,7 +101,7 @@ M5 授权任务通道的使用规则：
   Server 使用 **Tools > Stop active command / terminal**。
 - 两端可通过 **File > Send file** 发起文件传输。接收端选择保存位置后，已有文件需要另行确认覆盖；文件先写入 `.rds.part`，校验成功后才提交。
 - 任务审计写入 `%LOCALAPPDATA%\RemoteDesktopCourseProject\task-audit.jsonl`，只记录会话、请求、状态和结果，不记录命令正文、输出或文件内容。
-- `RDS_TASK_AUTO_APPROVE` 和 `RDS_TASK_RECEIVE_DIRECTORY` 只允许用于自动化测试，不得用于日常运行或生产部署。
+- 命令与文件操作需在正式程序逐次确认。文件自动批准和测试保存目录只编译进集成探针。
 
 自动化同机验收：
 

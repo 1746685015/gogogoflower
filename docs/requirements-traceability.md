@@ -13,7 +13,7 @@
 | A1 | 三端跑通 | Verified on this machine | `relay-go`、`remote_client`、`remote_server` | 三轮独立进程 UI + Relay + RDP 闭环；未做双机公网 |
 | A2 | 远程看桌面 | Implemented | hosted Viewer + RDP transport | ActiveX 与已认证参与者已自动验证；仍需人工画面截图 |
 | A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
-| A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 请求 ID、Server 授权、输出、退出码、审计 |
+| A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 正式程序弹窗拒绝和批准均通过，批准后回传输出及退出码 |
 | A5 | 工具下发 | Implemented | file task | 用户确认、分块与 SHA-256；可信来源策略待 M6 工作流 |
 | B0 | 远程终端 | Implemented / core verified | `RDSTerminalTaskRunner` / terminal frames | 增量输入输出、退出码、超时与 Job Object 中断单元测试；UI 人工验收待执行 |
 | B0 | VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target` / workflow | 目标自检通过；双机断点、单步和变量证据待外部环境 |
@@ -29,11 +29,11 @@
 | C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
-| C4 | 差环境 | Not Started | compatibility tests | 至少一种受限环境 |
+| C4 | 差环境 | Verified on this machine | 标准权限联调、UDP 阻断 | 无管理员权限的桌面和任务通过；阻断 UDP 后重建 TLS/TCP 会话 |
 | C5 | 弱网 | In Progress | `test-kcp-weak-network.ps1`、`test-rdp-transport-comparison.ps1` | 已有 KCP 延迟/丢包矩阵及本机 TCP/KCP 建连对照，RDP 交互弱网待验收 |
 | C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
 | C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED、Win32 UI | Relay 连接错误和状态在 UI 可见；后续功能错误待补 |
-| C8 | 中转规模 | In Progress | Relay | 单/多隔离逻辑已有；缺压力数据 |
+| C8 | 中转规模 | In Progress | Relay / UI 集成 | 同机四个 Viewer 并发通过；公网容量和多人长稳待验收 |
 
 ## M0 追踪
 

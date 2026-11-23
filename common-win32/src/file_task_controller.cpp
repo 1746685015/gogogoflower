@@ -23,6 +23,7 @@
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
 
+#if defined(RDS_FILE_TASK_TEST_FIXTURE)
 namespace
 {
 bool AutoApproveTasks()
@@ -58,6 +59,7 @@ std::wstring AutomaticReceivePath(const remote::RDSFileOffer &offer)
 	return directory + L"\\received-" + offer.fileName;
 }
 }
+#endif
 
 namespace remote
 {
@@ -304,8 +306,12 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 			+ m_backupRoot + L"\n\nFiles: " + std::to_wstring(m_backupSummary.fileCount)
 			+ L"\nContent bytes: " + std::to_wstring(m_backupSummary.contentBytes)
 			+ L"\n\nArchive: " + m_preparationPath;
-		const bool approved = AutoApproveTasks() || MessageBoxW(m_owner, prompt.c_str(), L"Approve backup upload",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		const bool approved =
+#if defined(RDS_FILE_TASK_TEST_FIXTURE)
+			AutoApproveTasks() ||
+#endif
+			MessageBoxW(m_owner, prompt.c_str(), L"Approve backup upload",
+				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 		if (m_connection != connection || m_sessionId != sessionId || m_senderRequestId != requestId
 			|| m_stopRequested.load())
 		{
@@ -706,11 +712,13 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const
 {
 	*overwriteApproved = false;
+#if defined(RDS_FILE_TASK_TEST_FIXTURE)
 	if (AutoApproveTasks())
 	{
 		*overwriteApproved = true;
 		return AutomaticReceivePath(offer);
 	}
+#endif
 	std::vector<wchar_t> path(32768, L'\0');
 	if (offer.fileName.size() >= path.size())
 		return std::wstring();

@@ -3,17 +3,41 @@
 ## 当前边界
 
 ```text
-Client Win32 UI                    Server Win32 UI
-UI thread + hosted Viewer          UI thread + SharingSession
-        |                                  |
-RDP transport + RDSRelayConnection        RDP transport + RDSRelayConnection
-        +---------- framed TCP -----------+
-                         |
-                  Go Relay service
-          protocol / registry / session / routing
+Client Viewer                           Server SharingSession
+   Direct COM / Loopback                  Direct COM / Loopback
+          |                                       |
+     KCP endpoint <-- encrypted UDP via kturn --> KCP endpoint
+          |                                       |
+          +-------------- TLS/kturn -------------+
+             配对、权限、任务、TLS/TCP 桌面备用路径
 ```
 
-M3 已把真实 RDP 字节流封装为 `TUNNEL_DATA`，Relay 只做不透明路由。M4 允许一个注册 Server 保持在线，为每个 Client 创建唯一 session ID、invitation 和 RDP transport。M5 在相同 session 帧上增加独立任务消息；命令、文件和 RDP 使用不同类型与状态，任务失败不会关闭桌面 transport。当前证据来自同一 Windows 登录会话中的独立进程，不代表局域网或公网双机已验证。
+Relay 为每个 Viewer 分配独立会话。文件与诊断在 TLS 中使用独立的队列预算，KCP 桌面流使用 UDP。
+
+```mermaid
+sequenceDiagram
+    participant S as Server
+    participant R as kturn
+    participant C as Viewer
+    S->>R: TLS HELLO、REGISTER
+    C->>R: TLS HELLO、CONNECT
+    R-->>S: DATA_OFFER、PAIR_OK
+    R-->>C: DATA_OFFER、PAIR_OK
+    Note over S,C: 经 TLS 核验身份和会话密钥，经 UDP 绑定 Route
+    S->>C: 经 TLS 传递 invitation，确认 Viewer Ready
+    Note over S,C: 经 kturn 双向传输 RDP 字节
+    opt 新 Viewer
+        Note over S,C: 新令牌和独立会话，Server 单独审批控制权
+    end
+    opt KCP 故障且双方允许 TCP
+        R-->>S: SESSION_RESET 和新 PAIR_OK
+        R-->>C: SESSION_RESET 和新 PAIR_OK
+        Note over S,C: 释放旧 RDP 会话，以 TLS/TCP 重建并重新授权
+    end
+    opt Relay 断线
+        Note over S,C: 两端结束旧会话，Server 可用新令牌有限重注册
+    end
+```
 
 ## 组件职责
 

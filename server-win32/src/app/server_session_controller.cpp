@@ -195,16 +195,6 @@ std::wstring KcpStateStatus(
 	return status.str();
 }
 
-bool AutoApproveTasks()
-{
-	std::array<wchar_t, 8> value = {};
-	const DWORD length = GetEnvironmentVariableW(
-		L"RDS_TASK_AUTO_APPROVE",
-		value.data(),
-		static_cast<DWORD>(value.size()));
-	return length == 1 && value[0] == L'1';
-}
-
 HRESULT SendTaskFailure(
 	remote::RDSRelayConnection *connection,
 	std::uint64_t requestId,
@@ -243,18 +233,6 @@ bool ChooseAuthorizedRoot(HWND owner, std::wstring *root)
 	return selected;
 }
 
-bool AutomaticAuthorizedRoot(std::wstring *root)
-{
-	if (root == nullptr || !AutoApproveTasks())
-		return false;
-	std::vector<wchar_t> path(32768, L'\0');
-	const DWORD length = GetEnvironmentVariableW(
-		L"RDS_TASK_BROWSE_ROOT",
-		path.data(),
-		static_cast<DWORD>(path.size()));
-	return length > 0 && length < path.size()
-		&& remote::CanonicalRemoteRoot(path.data(), root);
-}
 }
 
 namespace remote
@@ -369,6 +347,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	m_connection = connection;
 
 	RDSServerParticipant participant;
+	participant.fileApprovalPending = false;
 	participant.readiness = readiness;
 	if (!participant.readiness.beginViewerStartup())
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
@@ -918,21 +897,23 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		auto participant = m_participants.find(sessionId);
 		if (participant == m_participants.end())
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		if (participant->second.authorizedFileRoot.empty()
-			&& !AutomaticAuthorizedRoot(&participant->second.authorizedFileRoot)
-			&& !ChooseAuthorizedRoot(
-				GetParent(m_sessionHost),
-				&participant->second.authorizedFileRoot))
+		if (participant->second.fileApprovalPending)
+			return SendTaskFailure(connection, requestId, sessionId, L"File approval is already pending.", status);
+		if (participant->second.authorizedFileRoot.empty())
 		{
-			std::vector<std::uint8_t> reason;
-			EncodeTaskText(L"the Server user did not authorize a browse root", &reason);
-			connection->sendTaskMessage(
-				RDSRelayMessageType::TaskErrorRelayMessageType,
-				requestId,
-				sessionId,
-				reason);
-			*status = L"Remote file browsing denied; no folder was authorized.";
-			return S_OK;
+			participant->second.fileApprovalPending = true;
+			std::wstring root;
+			const bool approved = ChooseAuthorizedRoot(GetParent(m_sessionHost), &root);
+			participant = m_participants.find(sessionId);
+			if (m_connection != connection || participant == m_participants.end())
+				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+			participant->second.fileApprovalPending = false;
+			if (!approved)
+			{
+				return SendTaskFailure(connection, requestId, sessionId,
+					L"Remote file browsing denied; no folder was authorized.", status);
+			}
+			participant->second.authorizedFileRoot = std::move(root);
 		}
 		std::wstring directory;
 		if (!ResolveRemotePath(
@@ -1049,11 +1030,19 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			| information.nFileSizeLow;
 		const std::wstring prompt = L"Send this file from the authorized browse root?\n\n"
 			+ relativePath + L"\n" + std::to_wstring(size) + L" bytes";
-		if (!AutoApproveTasks() && MessageBoxW(
+		if (participant->second.fileApprovalPending)
+			return SendTaskFailure(connection, requestId, sessionId, L"File approval is already pending.", status);
+		participant->second.fileApprovalPending = true;
+		const bool approved = MessageBoxW(
 			GetParent(m_sessionHost),
 			prompt.c_str(),
 			L"Approve remote file download",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		participant = m_participants.find(sessionId);
+		if (m_connection != connection || participant == m_participants.end())
+			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+		participant->second.fileApprovalPending = false;
+		if (!approved)
 		{
 			std::vector<std::uint8_t> reason;
 			EncodeTaskText(L"the Server user denied this file download", &reason);
@@ -1234,8 +1223,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
 			return RejectTaskRequest(connection, RDSRelayMessageType::TaskErrorRelayMessageType,
 				sessionId, requestId, reason, status);
-		const bool approved = AutoApproveTasks()
-			|| MessageBoxW(
+		const bool approved = MessageBoxW(
 				GetParent(m_sessionHost),
 				L"A Viewer requests a bounded diagnostic summary containing system "
 				L"capacity, display geometry, and application session counts. No "
@@ -1287,7 +1275,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			sessionId,
 			requestId,
 			L"returned");
-		if (sendResult == ERROR_SUCCESS && !AutoApproveTasks())
+		if (sendResult == ERROR_SUCCESS)
 		{
 			const int attach = MessageBoxW(GetParent(m_sessionHost),
 				L"The summary was returned. Attach one log, error report, or existing screenshot for this Viewer? "
@@ -1429,8 +1417,6 @@ const wchar_t *RDSServerSessionController::recordTaskRequest(
 
 bool RDSServerSessionController::confirmExecution(const std::wstring &prompt, const wchar_t *title)
 {
-	if (AutoApproveTasks())
-		return true;
 	// The modal message loop can dispatch requests from another Viewer before this prompt returns.
 	m_executionApprovalPending = true;
 	const bool approved = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), title,
@@ -1962,8 +1948,7 @@ HRESULT RDSServerSessionController::performApplicationAction(
 		}
 		if (argument.empty())
 			return E_INVALIDARG;
-		if (!AutoApproveTasks()
-			&& MessageBoxW(
+		if (MessageBoxW(
 				GetParent(m_sessionHost),
 				L"Record the currently shared desktop region to the selected AVI file? "
 				L"Recording remains visible in the application status and can be stopped "
