@@ -84,10 +84,12 @@
 | Slow Viewer isolation | PASS | 阻塞 net.Pipe Viewer 时健康 Viewer 仍能收包；按 session 轮转，限额和旧 session 排队数据丢弃 |
 | Per-session RDP backend | PASS | x64 Debug 同一 Server 同时接入自动选择 Direct COM 和从 Session 菜单指定 Loopback 的两个 Viewer；退出隔离、权限切换和命令结果通过 |
 | Release approval and four Viewers | PASS | x64 Release 标准权限，四个 Viewer 同时在线。命令逐次批准与拒绝、控制权切换、独立退出通过；发布程序未编译测试审批开关 |
+| M6 UI and Relay restart | PASS | x64 Release 两轮交互终端输入、输出、退出码和诊断摘要经确认为可用。实际重启 kturn 清理旧 Viewer、Server 自动重新注册、旧令牌被拒绝。Go 回归验证新令牌配对及旧 UDP 路由失效 |
+| TCP tunnel burst backpressure | PASS | 在容量上限内等待队列腾空，按序发送；无进展时继续终止对应会话。原 TCP 突发断开已定位为队列满，修复后两轮正式版端到端通过 |
 | RDP with concurrent files | PASS | x64 Debug 持续 KCP/RDP 与双向各 100 MiB 文件并行；同时经过续租、密钥轮换和 NAT 重绑定，独立复算文件摘要 |
 | Loopback Release recovery | PASS | x64 Release 90 秒认证 Streaming，换钥、重绑定和双向各 20 MiB SHA-256 校验通过。[CPU 和资源样本](evidence/loopback-90s-x64-release.csv) |
 | RDP TCP/KCP W0 建连对照 | PASS | 同机 x64 Release、同一 kturn 配置、Direct COM，各三轮。Client 配对至 Streaming 且完成双向字节交换的中位数为 TCP 1,906 ms、KCP 2,267 ms。[原始样本](evidence/rdp-startup-w0-x64-release.csv) |
-| RDP W0 回归复测 | PASS | 初轮 TCP 有一次提前断开，原因未定位。增加出错记录后以相同配置重跑，各三轮均通过。Client 从连接开始至认证 Streaming 的中位数为 TCP 2,090 ms、KCP 2,619 ms。[复测样本](evidence/rdp-startup-w0-20261123-x64-release.csv) |
+| RDP W0 回归复测 | PASS | 初轮 TCP 有一次提前断开，复测 TCP/KCP 各三轮均通过。Client 从连接开始至认证 Streaming 的中位数为 TCP 2,090 ms、KCP 2,619 ms。[复测样本](evidence/rdp-startup-w0-20261123-x64-release.csv) |
 | Loopback accelerated rotation hold | PASS | x64 Debug 连续 300 秒认证 Streaming，五秒换钥与在线续租；[资源原始记录](evidence/loopback-rotation-300s-x64-debug.csv)。八小时长稳仍待验收 |
 | Portable release package | PASS | 静态 CRT x64/x86 独立目录构建、解压后 17 文件摘要和 GUI 启停；Windows / Linux 中继交叉构建，Linux 运行及代码签名待验收 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |

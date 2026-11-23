@@ -2,15 +2,72 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/1746685015/gogogoflower/relay-go/internal/dataplane"
 	"github.com/1746685015/gogogoflower/relay-go/internal/protocol"
 )
+
+func TestNewRelayRequiresFreshPairingAndRoute(t *testing.T) {
+	pair := func(address, token string) (protocol.Message, dataplane.Offer) {
+		serverConnection := dialTestEndpoint(t, address)
+		t.Cleanup(func() { serverConnection.Close() })
+		clientConnection := dialTestEndpoint(t, address)
+		t.Cleanup(func() { clientConnection.Close() })
+		sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, token, 60, 1)
+		if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
+			t.Fatalf("registration response = %d, want TypeRegisterOK", result.Type)
+		}
+		sendTokenMessage(t, clientConnection, protocol.TypeConnect, 2, token, 0, 0)
+		serverOffer := readTestMessage(t, serverConnection)
+		clientOffer := readTestMessage(t, clientConnection)
+		serverPair := readTestMessage(t, serverConnection)
+		clientPair := readTestMessage(t, clientConnection)
+		if serverOffer.Type != protocol.TypeDataOffer || clientOffer.Type != protocol.TypeDataOffer ||
+			serverPair.Type != protocol.TypePairOK || clientPair.Type != protocol.TypePairOK ||
+			serverPair.SessionID != clientPair.SessionID || serverOffer.SessionID != serverPair.SessionID {
+			t.Fatal("both endpoints must pair with matching session IDs and data offers")
+		}
+		return serverPair, decodeDataOffer(t, serverOffer)
+	}
+
+	previousToken := strings.Repeat("a1", 32)
+	previousPair, previousOffer := func() (protocol.Message, dataplane.Offer) {
+		address, _, _, stop := startDataOfferTestServer(t)
+		defer stop()
+		return pair(address, previousToken)
+	}()
+
+	address, _, registry, stop := startDataOfferTestServer(t)
+	defer stop()
+	previousClient := dialTestEndpoint(t, address)
+	defer previousClient.Close()
+	sendTokenMessage(t, previousClient, protocol.TypeConnect, 1, previousToken, 0, 0)
+	if result := readTestMessage(t, previousClient); result.Type != protocol.TypePairFailed ||
+		decodeErrorResponse(t, result).Code != "SERVER_UNAVAILABLE" {
+		t.Fatal("replacement relay accepted a previous token")
+	}
+
+	freshPair, freshOffer := pair(address, strings.Repeat("b2", 32))
+	if freshPair.SessionID == previousPair.SessionID || freshOffer.RouteID == previousOffer.RouteID ||
+		freshOffer.BindingKey == previousOffer.BindingKey {
+		t.Fatal("replacement relay reused a session or route credential")
+	}
+	credential := dataOfferCredential(t, previousOffer, dataplane.ServerEndpointRole)
+	staleHello, err := dataplane.Decode(mustRelayTestHello(t, credential, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Bind(staleHello, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 50033}); !errors.Is(err, dataplane.ErrRouteNotFound) {
+		t.Fatalf("previous route bind = %v, want ErrRouteNotFound", err)
+	}
+}
 
 func TestPairOffersIsolatedDataPlaneCredentials(t *testing.T) {
 	address, dataAddress, registry, stopServer := startDataOfferTestServer(t)

@@ -77,6 +77,50 @@ func TestBulkForwardingReservesInteractiveCapacity(t *testing.T) {
 	}
 }
 
+func TestTunnelWaitsForQueueProgressWithinCapacity(t *testing.T) {
+	queue := newForwardQueue()
+	defer queue.close()
+	source := &endpoint{}
+	message := protocol.Message{Type: protocol.TypeTunnelData, SessionID: [16]byte{1}}
+	for index := 1; index <= maximumSessionForwardCount; index++ {
+		message.RequestID = uint64(index)
+		if err := queue.enqueue(message, source, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	message.RequestID++
+	if err := queue.enqueueTunnel(message, source, nil, 10*time.Millisecond); err != errForwardCapacity {
+		t.Fatalf("a full queue without progress must time out, got %v", err)
+	}
+	accepted := make(chan error, 1)
+	go func() { accepted <- queue.enqueueTunnel(message, source, nil, time.Second) }()
+	select {
+	case err := <-accepted:
+		t.Fatalf("tunnel write completed before space was available: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	first, ok := queue.take()
+	if !ok || first.message.RequestID != 1 {
+		t.Fatal("missing first frame")
+	}
+	first.source.completePending()
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("tunnel write failed after the queue drained: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tunnel enqueue did not resume")
+	}
+	for expected := uint64(2); expected <= message.RequestID; expected++ {
+		item, ok := queue.take()
+		if !ok || item.message.RequestID != expected {
+			t.Fatalf("frame order: expected %d, got %d", expected, item.message.RequestID)
+		}
+		item.source.completePending()
+	}
+}
+
 func TestSlowViewerDoesNotBlockAnotherViewer(t *testing.T) {
 	server, err := NewServer(Config{Address: "127.0.0.1:0", MaximumPayload: testMaximumPayload,
 		PairTimeout: time.Minute, IdleTimeout: time.Minute, WriteTimeout: 3 * time.Second}, nil)

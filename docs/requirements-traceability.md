@@ -15,9 +15,9 @@
 | A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
 | A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 正式程序弹窗拒绝和批准均通过，批准后回传输出及退出码 |
 | A5 | 工具下发 | Implemented | file task | 用户确认、分块与 SHA-256；可信来源策略待 M6 工作流 |
-| B0 | 远程终端 | Implemented / core verified | `RDSTerminalTaskRunner` / terminal frames | 增量输入输出、退出码、超时与 Job Object 中断单元测试；UI 人工验收待执行 |
+| B0 | 远程终端 | Verified on this machine | `RDSTerminalTaskRunner` / terminal frames | 正式版 UI 通过审批、持续输入、输出和退出；另有超时及进程树清理测试 |
 | B0 | VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target` / workflow | 目标自检通过；双机断点、单步和变量证据待外部环境 |
-| B0 | 远程 AI 辅助 | Implemented | consent diagnostics workflow | Server 确认后返回有界摘要，Client 提示人工复核；不自动执行建议 |
+| B0 | 远程 AI 辅助 | Verified summary on this machine | consent diagnostics workflow | 正式版审批、摘要回传及复核提示通过；附件选择流程待验收 |
 | B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
 | B1 | 文件映射 | Implemented / boundary confirmation required | authorized remote browser / ADR-005 | 根目录授权、相对列表、穿越拒绝和校验下载；非盘符映射 |
 | B1 | 备份上传 | Implemented / core verified | backup archive + file task | 用户选范围、文件数/字节确认、流式归档与 SHA-256 通道 |
@@ -136,7 +136,7 @@
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
 | KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败及无 ACK 后重建；网络切换待补 |
-| Relay 异常断线后的注册恢复 | Verified core | Server 显式启用、同一 TLS 端点有限重试和新令牌。本机模拟中继重启后注册成功；Viewer 重新配对和授权待验收 |
+| Relay 异常断线后的注册恢复 | Verified on this machine | 实际重启 kturn 后 Server 自动注册，旧 Viewer 断开且旧令牌失效。Go 回归验证新令牌配对及旧 UDP 路由无效 |
 | KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，持续 RDP 经在线续租、key epoch 轮换和代理 NAT 映射切换通过；公网切网待验收 |
 | UDP NAT 重绑定 | Verified core | 五秒 MAC 挑战/应答、来源/nonce/上下文/过期/重放拒绝；本机代理切换映射后真实 KCP/RDP 保持原 session |
 | 会话内 key epoch 轮换 | Verified core | 双向 HKDF 更新、AEAD 确认、三秒过渡、时间/字节/包数上限；CNG/Python/Go 独立向量，真实 RDP 连同续租与 NAT 重绑定通过 |

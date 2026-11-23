@@ -12,6 +12,8 @@ param(
 	[ValidateRange(0, 3600)]
 	[int]$ControlLeaseSeconds = 0,
 	[switch]$TestTasks,
+	[switch]$TestM6,
+	[switch]$TestRelayRecovery,
 	[ValidateSet("auto", "direct", "loopback")]
 	[string]$ServerBackend = "auto",
 	[ValidateSet("auto", "direct", "loopback")]
@@ -126,7 +128,7 @@ public static class RDSRdpUiTestNative
 		return result;
 	}
 
-	public static IntPtr FindCommandConfirmation(IntPtr owner, string command)
+	public static IntPtr FindConfirmation(IntPtr owner, string expectedTitle, string expectedText)
 	{
 		uint expectedProcessId;
 		GetWindowThreadProcessId(owner, out expectedProcessId);
@@ -139,8 +141,8 @@ public static class RDSRdpUiTestNative
 				return true;
 			StringBuilder title = new StringBuilder(128);
 			GetWindowText(window, title, title.Capacity);
-			if (!String.Equals(title.ToString(), "Approve remote command", StringComparison.Ordinal)
-				|| !ReadAllText(window).Contains(command))
+			if (!String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal)
+				|| !ReadAllText(window).Contains(expectedText))
 				return true;
 			result = window;
 			return false;
@@ -336,18 +338,68 @@ function Wait-RDSText
 	return $false
 }
 
-function Wait-RDSCommandConfirmation
+function Complete-RDSConfirmation
 {
-	param([IntPtr]$Owner, [string]$Command)
+	param([IntPtr]$Owner, [string]$Title, [string]$ExpectedText, [int]$ButtonId)
 	$deadline = [System.Diagnostics.Stopwatch]::StartNew()
 	do
 	{
-		$dialog = [RDSRdpUiTestNative]::FindCommandConfirmation($Owner, $Command)
-		if ($dialog -ne [IntPtr]::Zero) { return $dialog }
-		Start-Sleep -Milliseconds 100
+		$dialog = [RDSRdpUiTestNative]::FindConfirmation($Owner, $Title, $ExpectedText)
+		if ($dialog -ne [IntPtr]::Zero -and [RDSRdpUiTestNative]::ClickButton($dialog, $ButtonId))
+		{
+			Start-Sleep -Milliseconds 200
+			if ([RDSRdpUiTestNative]::FindConfirmation($Owner, $Title, $ExpectedText) -eq [IntPtr]::Zero)
+			{
+				return
+			}
+		}
+		else
+		{
+			Start-Sleep -Milliseconds 100
+		}
 	}
 	while ($deadline.Elapsed.TotalSeconds -lt 10)
-	throw "The Server did not prompt for the fixture command."
+	throw "The Server did not complete the expected $Title dialog."
+}
+
+function Test-RDSM6Actions
+{
+	param([IntPtr]$Server, [IntPtr]$Client)
+	[RDSRdpUiTestNative]::SelectMenuItem($Client, 2013) | Out-Null
+	Complete-RDSConfirmation -Owner $Server -Title "Approve interactive terminal" `
+		-ExpectedText "requests an interactive command shell" -ButtonId 6
+	if (-not (Wait-RDSText -Window $Client -Expected "Interactive terminal approved."))
+	{
+		throw "The Client did not receive terminal approval."
+	}
+	foreach ($inputText in @("echo M6-ui-terminal", "exit"))
+	{
+		if (-not [RDSRdpUiTestNative]::SetControlTextById($Client, 1004, $inputText) -or
+			-not [RDSRdpUiTestNative]::ClickButton($Client, 1003))
+		{
+			throw "Could not submit fixture terminal input."
+		}
+		if (-not (Wait-RDSText -Window $Client -Expected "Interactive terminal input submitted"))
+		{
+			throw "The Client did not submit terminal input."
+		}
+	}
+	if (-not (Wait-RDSText -Window $Client -Expected "Interactive terminal finished with exit code 0") -or
+		-not ([RDSRdpUiTestNative]::ReadAllText($Client).Contains("M6-ui-terminal")))
+	{
+		throw "The approved terminal did not return its output and exit status."
+	}
+
+	[RDSRdpUiTestNative]::SelectMenuItem($Client, 2006) | Out-Null
+	Complete-RDSConfirmation -Owner $Server -Title "Approve diagnostic summary" `
+		-ExpectedText "requests a bounded diagnostic summary" -ButtonId 6
+	if (-not (Wait-RDSText -Window $Client -Expected "Approved diagnostic report (review before sharing with an AI tool)"))
+	{
+		throw "The approved diagnostic summary was not returned."
+	}
+	Complete-RDSConfirmation -Owner $Server -Title "Select diagnostic material" `
+		-ExpectedText "You will choose the file explicitly." -ButtonId 7
+	Write-Host "M6 UI terminal and approved diagnostic summary passed."
 }
 
 function Stop-RDSUiProcess
@@ -372,14 +424,34 @@ function Stop-RDSUiProcess
 	}
 }
 
+function Start-RDSUiRelay
+{
+	param([string]$LogPrefix)
+	$process = Start-Process -FilePath $relayExecutable -ArgumentList $relayArguments -PassThru -WindowStyle Hidden `
+		-RedirectStandardOutput (Join-Path $resultDirectory "$LogPrefix-output.log") `
+		-RedirectStandardError (Join-Path $resultDirectory "$LogPrefix-error.log")
+	Start-Sleep -Milliseconds 500
+	if ($process.HasExited)
+	{
+		throw "Relay exited while starting the UI test. See $resultDirectory."
+	}
+	return $process
+}
+
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $relayDirectory = Join-Path $repositoryRoot "relay-go"
-$relayExecutable = Join-Path $relayDirectory "relay.exe"
 $serverExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\server-win32\$Configuration\remote_server.exe"
 $clientExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\client-win32\$Configuration\remote_client.exe"
-$resultDirectory = Join-Path $repositoryRoot "out\test-results\ui-rdp"
-$relayOutput = Join-Path $resultDirectory "relay-output.log"
-$relayError = Join-Path $resultDirectory "relay-error.log"
+$resultDirectory = Join-Path $repositoryRoot "out\test-results\ui-rdp-$Port-$([Guid]::NewGuid().ToString('N'))"
+$relayTarget = "./cmd/relay"
+$relayArguments = @("-address", "127.0.0.1:$Port", "-pair-timeout", "30s")
+if ($TestRelayRecovery)
+{
+	$relayTarget = "./cmd/kturn"
+	$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "127.0.0.1:0",
+		"-data-public-address", "127.0.0.1:50033", "-pair-timeout", "30s")
+}
+$relayExecutable = Join-Path $resultDirectory "relay.exe"
 $testKey = "405162738495a6b7c8d9eafb0c1d2e3f405162738495a6b7c8d9eafb0c1d2e3f"
 
 if ((-not (Test-Path -LiteralPath $serverExecutable)) -or (-not (Test-Path -LiteralPath $clientExecutable)))
@@ -393,10 +465,15 @@ $tlsMaterial = New-RDSRelayTestTlsMaterial `
 	-GoExecutable $goCommand.Source `
 	-RelayDirectory $relayDirectory `
 	-OutputDirectory (Join-Path $resultDirectory "tls")
+if ($TestRelayRecovery)
+{
+	$relayArguments += @("-tls-cert", $tlsMaterial.CertificatePath, "-tls-key", $tlsMaterial.PrivateKeyPath)
+	$relayArguments = $relayArguments | ForEach-Object { '"' + $_ + '"' }
+}
 Push-Location $relayDirectory
 try
 {
-	& $goCommand.Source build -o $relayExecutable ./cmd/relay
+	& $goCommand.Source build -o $relayExecutable $relayTarget
 	if ($LASTEXITCODE -ne 0)
 	{
 		throw "Go Relay build failed with exit code $LASTEXITCODE."
@@ -411,23 +488,17 @@ $relayProcess = $null
 $previousRelayCertificate = $env:RELAY_TLS_CERT
 $previousRelayPrivateKey = $env:RELAY_TLS_KEY
 $previousRelayFingerprint = $env:RDS_RELAY_CERT_SHA256
+$previousTransportMode = $env:RDS_TRANSPORT_MODE
 try
 {
 	$env:RELAY_TLS_CERT = $tlsMaterial.CertificatePath
 	$env:RELAY_TLS_KEY = $tlsMaterial.PrivateKeyPath
 	$env:RDS_RELAY_CERT_SHA256 = $tlsMaterial.Fingerprint
-	$relayProcess = Start-Process `
-		-FilePath $relayExecutable `
-		-ArgumentList "-address", "127.0.0.1:$Port", "-pair-timeout", "30s" `
-		-PassThru `
-		-WindowStyle Hidden `
-		-RedirectStandardOutput $relayOutput `
-		-RedirectStandardError $relayError
-	Start-Sleep -Milliseconds 500
-	if ($relayProcess.HasExited)
+	if ($TestRelayRecovery)
 	{
-		throw "Go Relay exited before the UI integration test started."
+		$env:RDS_TRANSPORT_MODE = "tcp"
 	}
+	$relayProcess = Start-RDSUiRelay -LogPrefix "relay"
 
 	for ($iteration = 1; $iteration -le $Iterations; ++$iteration)
 	{
@@ -488,6 +559,14 @@ try
 				}
 			}
 			$serverWindow = Wait-RDSWindow -Process $serverProcess
+			if ($TestRelayRecovery)
+			{
+				[RDSRdpUiTestNative]::SelectMenuItem($serverWindow, 2023) | Out-Null
+				if (-not (Wait-RDSText -Window $serverWindow -Expected "Server can retry registration up to three times"))
+				{
+					throw "The Server did not enable Relay recovery."
+				}
+			}
 			if (-not [RDSRdpUiTestNative]::SetConnectionFields(
 				$serverWindow,
 				"127.0.0.1",
@@ -751,9 +830,9 @@ try
 						throw "Could not populate the Client command field."
 					}
 					[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1003) | Out-Null
-					$dialog = Wait-RDSCommandConfirmation -Owner $serverWindow -Command $decision.Command
-					if (-not [RDSRdpUiTestNative]::ClickButton($dialog, $decision.Button) -or
-						-not (Wait-RDSText -Window $firstClient.Window -Expected $decision.Expected -TimeoutSeconds 15))
+					Complete-RDSConfirmation -Owner $serverWindow -Title "Approve remote command" `
+						-ExpectedText $decision.Command -ButtonId $decision.Button
+					if (-not (Wait-RDSText -Window $firstClient.Window -Expected $decision.Expected -TimeoutSeconds 15))
 					{
 						throw "The Client did not receive the expected command approval result."
 					}
@@ -763,6 +842,34 @@ try
 				{
 					throw "The command output did not match the approval decisions."
 				}
+			}
+			if ($TestM6)
+			{
+				Test-RDSM6Actions -Server $serverWindow -Client $firstClient.Window
+			}
+			if ($TestRelayRecovery)
+			{
+				Stop-Process -InputObject $relayProcess -Force
+				if (-not $relayProcess.WaitForExit(5000))
+				{
+					throw "The test Relay did not exit."
+				}
+				$relayProcess = Start-RDSUiRelay -LogPrefix "relay-restarted-$iteration"
+				if (-not (Wait-RDSText -Window $serverWindow -Expected "Relay registration recovered. Share the fresh token") -or
+					-not (Wait-RDSText -Window $firstClient.Window -Expected "Relay connection closed."))
+				{
+					throw "Relay restart did not close the old Viewer and recover registration."
+				}
+				if (-not [RDSRdpUiTestNative]::SetConnectionFields($firstClient.Window, "127.0.0.1", $Port.ToString(), $testKey))
+				{
+					throw "Could not configure the old-token retry."
+				}
+				[RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1001) | Out-Null
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "SERVER_UNAVAILABLE"))
+				{
+					throw "The previous token was not rejected after Relay restart."
+				}
+				Write-Host "kturn process restart ended the previous Viewer, recovered Server registration and rejected the old token."
 			}
 			if ($iteration -eq 1 -and -not [string]::IsNullOrWhiteSpace($EvidenceDirectory))
 			{
@@ -821,6 +928,7 @@ finally
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_CERT" -Value $previousRelayCertificate
 	Restore-RDSEnvironmentVariable -Name "RELAY_TLS_KEY" -Value $previousRelayPrivateKey
 	Restore-RDSEnvironmentVariable -Name "RDS_RELAY_CERT_SHA256" -Value $previousRelayFingerprint
+	Restore-RDSEnvironmentVariable -Name "RDS_TRANSPORT_MODE" -Value $previousTransportMode
 }
 
 Write-Host "UI RDP integration passed $Iterations iteration(s) for windows-$Architecture $Configuration."
