@@ -75,7 +75,7 @@ Server 界面生成一次性令牌，由用户通过可信渠道分享。首次�
 Linux amd64 中继运行前执行 chmod +x kturn。下面命令中的域名和证书路径需要换成实际值。
 
 ```sh
-./kturn -control-address 0.0.0.0:50031 -data-address 0.0.0.0:50033 -data-public-address relay.example.com:50033 -tls-cert /path/cert.pem -tls-key /path/key.pem
+./kturn -control-address 0.0.0.0:50031 -data-address 0.0.0.0:50033 -data-public-address relay.example.com:50033 -tls-cert /path/fullchain.pem -tls-key /path/privkey.pem
 ```
 
 控制 TCP 和数据 UDP 端口分别为 50031、50033。端点验证域名与系统证书信任。
@@ -83,7 +83,7 @@ Windows 中继使用同目录 kturn.exe 和相同参数。
 RDS_RDP_BACKEND 可设置 direct 或 loopback，RDS_TRANSPORT_MODE 可设置 auto、kcp 或 tcp。
 
 源码版本、构建工具与签名状态记录在 build-info.json，各文件摘要记录在 SHA256SUMS。
-本包使用静态 MSVC CRT。支持环境与待验收项目见 docs/known-limitations.md。
+本包使用静态 MSVC CRT。公网 Windows 10/11 双机联调见 [部署说明](docs/deployment.md)，兼容性见 [已知限制](docs/known-limitations.md)。
 '@ | Set-Content -LiteralPath (Join-Path $releaseRoot "README.md") -Encoding UTF8
 	$licenseDirectory = Join-Path $releaseRoot "licenses"
 	New-Item -ItemType Directory -Path $licenseDirectory | Out-Null

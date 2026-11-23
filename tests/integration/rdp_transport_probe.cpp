@@ -544,6 +544,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	connection.setInvitationObserver(&observer);
 	connection.setDataOfferObserver(&observer);
 	connection.setTaskObserver(&observer);
+	const auto connectionStarted = std::chrono::steady_clock::now();
 	const int startResult = connection.start(role, arguments[2], port, arguments[4]);
 	if (startResult != ERROR_SUCCESS)
 		return 8;
@@ -557,6 +558,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		connection.stop();
 		return 9;
 	}
+	const auto connectionPaired = std::chrono::steady_clock::now();
 	remote::RDSRelaySessionId sessionId = observer.sessionId();
 	wchar_t fileRoot[32768] = {};
 	GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_DIRECTORY", fileRoot, 32768);
@@ -585,6 +587,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	remote::RDSTransportReadiness readiness;
 	remote::RDSLoopbackBridge bridge;
 	Microsoft::WRL::ComPtr<remote::RDSRdpTransportStream> stream;
+	bool usesKcp = false;
 	if (observer.getDataOffer(&offer))
 	{
 		wchar_t testProxy[16] = {};
@@ -683,6 +686,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		else
 		{
 			stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&kcpSession);
+			usesKcp = true;
 			std::wcerr << L"Both KCP transports ready before RDP startup.\n";
 		}
 	}
@@ -861,6 +865,20 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		},
 		[&]() { return startupFailed || observer.hasFailed() || readiness.hasExpired(std::chrono::steady_clock::now()); },
 		std::chrono::seconds(remote::VIEWER_READY_TIMEOUT_SECONDS));
+	if (exchangedRdpBytes)
+	{
+		const auto streamingObserved = std::chrono::steady_clock::now();
+		const auto connectTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+			connectionPaired - connectionStarted);
+		const auto streamingTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+			streamingObserved - connectionPaired);
+		const auto totalTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+			streamingObserved - connectionStarted);
+		std::wcerr << L"RDP_STARTUP transport=" << (usesKcp ? L"kcp" : L"tcp")
+			<< L" start_to_pair_ms=" << connectTime.count()
+			<< L" pair_to_streaming_ms=" << streamingTime.count()
+			<< L" start_to_streaming_ms=" << totalTime.count() << L"\n";
+	}
 	std::wcerr << L"Viewer authentication/streaming barrier=" << readiness.isStreaming() << L".\n";
 	std::wcerr << L"RDP byte wait completed; sent=" << stream->bytesSent()
 		<< L", received=" << stream->bytesReceived() << L".\n";

@@ -71,6 +71,7 @@ private:
 	void toggleConnection();
 	void connectToRelay();
 	void disconnectFromRelay();
+	void restartWithElevation();
 	void handleRelayEvent(const RDSRelayEvent &event);
 	void handleDataOffer(
 		const RDSRelaySessionId &sessionId,
@@ -130,6 +131,9 @@ private:
 	IRDSRelayApplicationController *m_controller;
 	bool m_recordingActive;
 	bool m_autoConnect;
+	bool m_isElevated;
+	bool m_privilegeStatusKnown;
+	bool m_elevationPending;
 };
 
 int RunRelayApplication(

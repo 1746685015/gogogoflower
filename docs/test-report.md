@@ -1,6 +1,6 @@
 # 测试报告
 
-测试日期：2026-11-16（Asia/Shanghai）
+测试日期：2026-11-16，2026-11-23 补回归（Asia/Shanghai）。
 
 ## 环境
 
@@ -54,7 +54,7 @@
 | Restart/token isolation | PASS | 拒绝不兼容配对不耗 token；重建旧 route 撤销、旧数据/旧 CLOSE 拒绝、第二 Viewer 保持、强制 KCP/畸形/伪造 reset 拒绝 |
 | C++ ↔ Go Relay TLS integration | PASS | x64/x86 双端真实 TLS 注册/配对/双向帧；缺证书与错误指纹 fail closed |
 | C++ ↔ Go kturn TLS control | PASS | x64/x86 TLS 控制 listener 与 UDP 数据 listener 同时运行并完成配对 |
-| Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭 |
+| Client/Server UI smoke | PASS | x64/x86 Debug/Release 窗口创建和优雅关闭；权限指示及管理员重启入口的角色/权限限制 |
 | RDP transport unit | PASS | buffer、待定/缓冲读取、异步完成和关闭契约 |
 | Loopback backend | PASS | XML/DTD/端口校验、拒绝其他进程抢连、150 KiB 桥接、幂等关闭；真实 RDP 的 TLS/TCP、KCP、无 ACK 降级 |
 | RDP resource limits | PASS | 1 MiB 单 buffer、2 MiB 接收/待发队列、32 个待处理请求，超额拒绝或关闭对应 stream |
@@ -73,6 +73,7 @@
 | Command task runner | PASS | 输出、退出码、1 秒超时、取消；Job Object 终止子进程树 |
 | Authorized command UI | PASS | Client 提交、Server 显式测试批准、输出与 exit 0 回传 |
 | File transfer state machine | PASS | 空/小/200 KB、重复块、错误偏移、resume、元数据隔离、损坏、取消、目标路径不可用 |
+| File commit collision | PASS | 准备后出现的目标文件保持原样；重新明确允许覆盖后才提交，支持保留部分文件重试 |
 | Bidirectional Relay file task | PASS | Client→Server 1.5 MiB、Server→Client 空文件，SHA-256 相同 |
 | Large bidirectional TLS file task | PASS | x64 Release 每方向 100 MiB，67.6 秒、峰值工作集 13.3 MiB。x86 Release 每方向 1 GiB，693.7 秒、峰值工作集 12.3 MiB。完成后独立复算 SHA-256 |
 | Task audit | PASS | JSONL 记录角色/session/request/result，不记录命令或文件内容 |
@@ -82,6 +83,7 @@
 | Background file/backup tasks | PASS | 真实 Relay 后台扫描、批准、归档与上传；准备期间取消后重新传输；50 ms 慢接收方与 512 KiB 发送窗口 |
 | Slow Viewer isolation | PASS | 阻塞 net.Pipe Viewer 时健康 Viewer 仍能收包；按 session 轮转，限额和旧 session 排队数据丢弃 |
 | RDP with concurrent files | PASS | x64 Debug 持续 KCP/RDP 与双向各 100 MiB 文件并行；同时经过续租、密钥轮换和 NAT 重绑定，独立复算文件摘要 |
+| RDP TCP/KCP W0 建连对照 | PASS | 同机 x64 Release、同一 kturn 配置、Direct COM，各三轮。Client 配对至 Streaming 且完成双向字节交换的中位数为 TCP 1,906 ms、KCP 2,267 ms。[原始样本](evidence/rdp-startup-w0-x64-release.csv) |
 | Loopback accelerated rotation hold | PASS | x64 Debug 连续 300 秒认证 Streaming，五秒换钥与在线续租；[资源原始记录](evidence/loopback-rotation-300s-x64-debug.csv)。八小时长稳仍待验收 |
 | Portable release package | PASS | 静态 CRT x64/x86 独立目录构建、解压后 17 文件摘要和 GUI 启停；Windows / Linux 中继交叉构建，Linux 运行及代码签名待验收 |
 | Remote browser confinement | PASS | 合法子路径解析；绝对路径与 `..` 穿越拒绝；有界列表 |
@@ -107,7 +109,8 @@
 
 弱网原始测量保存在 [x64 CSV](evidence/kcp-weak-network-x64-release.csv) 和
 [x86 CSV](evidence/kcp-weak-network-x86-release.csv)。可用 `tools/test-kcp-weak-network.ps1` 重现。
-延迟仅施加于 DATA，丢包采用固定周期。每个组合有三次采样，当前覆盖 KCP 字节流，RDP 交互和 TCP A/B 仍待验证。
+延迟仅施加于 DATA，丢包采用固定周期，每个组合三次采样。`tools/test-rdp-transport-comparison.ps1`
+另行复现 W0 对照，使用测试密钥，不计真实密钥协商和人工 SAS。该数据衡量协议就绪时间，公网弱网、首帧和输入反馈仍待实测。
 
 M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能经 Go Relay 同时完成 RDP 认证。Server 保证最多一个 attendee 为 `INTERACTIVE`，任务授权与键鼠授权相互独立。M5 另外以真实 Relay 验证双向文件和命令结果；文件失败只取消对应 task，不关闭 RDP session。由于没有人工视觉录像和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
 
@@ -116,12 +119,13 @@ M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能�
 - Windows 7/其他机器。
 - GUI Viewer 的人工画面持续性与真实键鼠事件。
 - 三个以上 Viewer 和长时间多人压力。
-- Go race（当前环境缺少启用 CGO 的 GCC 工具链）、长稳、规模压力和长时 fuzz。
-- 真实 RDP 交互弱网、TCP/KCP A/B，以及网络切换和 Relay 重启等完整故障注入。
+- 本机 Go race（Linux CI 已通过）、八小时长稳、规模压力和长时 fuzz。
+- 真实 RDP 交互弱网、TCP/KCP 弱网对照，以及网络切换和 Relay 重启等完整故障注入。
 - 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
 - 生产 CA 公网证书/续期、密码协议独立审计、第二实现互操作和集中设备恢复/撤销。
 - 真实磁盘满、跨连接断网续传与大文件并行 RDP 弱网压力。
 - 双物理显示器切换、重新登录后的可见启动、录屏人工回放、完整 M6 UI 操作证据。
+- Windows UAC 同意/取消、管理员重启后的重新配对与授权；未自动操作系统认证界面。
 - Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。
 
 这些项目在完成前不得标记为 Verified。

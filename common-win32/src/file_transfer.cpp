@@ -462,6 +462,7 @@ public:
 		, fileOffer()
 		, confirmed(0)
 		, file(INVALID_HANDLE_VALUE)
+		, allowOverwrite(false)
 	{
 	}
 
@@ -477,6 +478,7 @@ public:
 	RDSFileOffer fileOffer;
 	std::uint64_t confirmed;
 	HANDLE file;
+	bool allowOverwrite;
 };
 
 RDSFileSink::RDSFileSink()
@@ -536,6 +538,7 @@ HRESULT RDSFileSink::prepare(
 	m_data->fileOffer = offer;
 	m_data->confirmed = static_cast<std::uint64_t>(size.QuadPart);
 	m_data->file = file.release();
+	m_data->allowOverwrite = allowOverwrite;
 	return S_OK;
 }
 
@@ -556,15 +559,20 @@ HRESULT RDSFileSink::writeChunk(const RDSFileChunk &chunk)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 
 	DWORD bytesWritten = 0;
-	if (!WriteFile(
+	const BOOL written = WriteFile(
 		m_data->file,
 		chunk.data.data(),
 		static_cast<DWORD>(chunk.data.size()),
 		&bytesWritten,
-		nullptr))
-		return HRESULT_FROM_WIN32(GetLastError());
-	if (bytesWritten != chunk.data.size())
-		return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+		nullptr);
+	if (!written || bytesWritten != chunk.data.size())
+	{
+		const DWORD writeError = written ? ERROR_WRITE_FAULT : GetLastError();
+		// A failed synchronous write may leave an unacknowledged tail in the staging file.
+		if (FAILED(SeekFile(m_data->file, m_data->confirmed)) || !SetEndOfFile(m_data->file))
+			cancel(false);
+		return HRESULT_FROM_WIN32(writeError == ERROR_SUCCESS ? ERROR_WRITE_FAULT : writeError);
+	}
 	m_data->confirmed += bytesWritten;
 	return S_OK;
 }
@@ -595,7 +603,7 @@ HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
 	if (!MoveFileExW(
 		m_data->stagingPath.c_str(),
 		m_data->targetPath.c_str(),
-		MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		MOVEFILE_WRITE_THROUGH | (m_data->allowOverwrite ? MOVEFILE_REPLACE_EXISTING : 0U)))
 		return HRESULT_FROM_WIN32(GetLastError());
 	DeleteFileW(m_data->metadataPath.c_str());
 	m_data->stagingPath.clear();

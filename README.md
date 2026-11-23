@@ -29,6 +29,7 @@
 | invitation 安全转发 | Verified on this machine | Server-only `INVITATION` 控制帧与权限测试 |
 | Client 内嵌 Viewer | Verified on this machine | `AtlAxWin` ActiveX 宿主与 UI 集成验收 |
 | 观看/键鼠权限切换 | Verified on this machine | Server 明确授权与暂停，默认只读 |
+| Server 管理员重启 | Implemented / UAC acceptance pending | 本机 UAC 前停止旧会话，使用新令牌重新配对；权限指示与菜单限制已烟测 |
 | 两个 Client 同时观看 | Verified on this machine | 两个独立 Viewer、唯一 session ID 与 RDP transport |
 | 单控制者仲裁与切换 | Verified on this machine | A 获权、B 拒绝、A 释放、B 获权、撤销与断开隔离 |
 | 授权命令任务 | Verified on this machine | Server 明确确认、输出/退出码、超时/取消、JSONL 审计 |

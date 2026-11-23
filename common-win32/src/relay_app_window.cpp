@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <objbase.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -64,6 +65,7 @@ constexpr int COPY_PAIRING_TOKEN_MENU_ID = 2018;
 constexpr int VIEW_TRUSTED_DEVICES_MENU_ID = 2019;
 constexpr int REVOKE_TRUSTED_DEVICES_MENU_ID = 2020;
 constexpr int CANCEL_FILE_TASKS_MENU_ID = 2021;
+constexpr int RESTART_ELEVATED_MENU_ID = 2022;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
 
 struct RDSRelayInvitationEvent
@@ -111,6 +113,24 @@ void ApplyDefaultFont(HWND window)
 		WM_SETFONT,
 		reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
 		TRUE);
+}
+
+DWORD QueryProcessElevation(bool *elevated)
+{
+	if (elevated == nullptr)
+		return ERROR_INVALID_PARAMETER;
+	*elevated = false;
+	HANDLE token = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+		return GetLastError();
+	TOKEN_ELEVATION information = {};
+	DWORD returned = 0;
+	const BOOL queried = GetTokenInformation(token, TokenElevation, &information, sizeof(information), &returned);
+	const DWORD error = queried ? ERROR_SUCCESS : GetLastError();
+	CloseHandle(token);
+	if (queried)
+		*elevated = information.TokenIsElevated != 0;
+	return error;
 }
 
 std::wstring HresultMessage(const wchar_t *operation, HRESULT result)
@@ -241,6 +261,9 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_controller(controller)
 	, m_recordingActive(false)
 	, m_autoConnect(autoConnect)
+	, m_isElevated(false)
+	, m_privilegeStatusKnown(false)
+	, m_elevationPending(false)
 {
 	m_connection.setDataOfferObserver(this);
 	m_connection.setInvitationObserver(this);
@@ -292,6 +315,7 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		this);
 	if (m_window == nullptr)
 		return static_cast<int>(GetLastError());
+	m_privilegeStatusKnown = QueryProcessElevation(&m_isElevated) == ERROR_SUCCESS;
 
 	HDC deviceContext = GetDC(m_window);
 	if (deviceContext != nullptr)
@@ -307,6 +331,10 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		if (FAILED(result))
 			return static_cast<int>(result);
 	}
+	const std::wstring privilegeLabel = !m_privilegeStatusKnown ? L"Privilege status unknown"
+		: m_isElevated ? L"Administrator" : L"Standard privileges";
+	SetWindowTextW(m_window, (std::wstring(title) + L" [" + privilegeLabel + L"]").c_str());
+	appendLog(L"Current process privilege level: " + privilegeLabel + L".");
 
 	ShowWindow(m_window, showCommand);
 	UpdateWindow(m_window);
@@ -445,6 +473,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	{
 	case WM_COMMAND:
 	{
+		if (m_elevationPending)
+			return 0;
 		const int command = LOWORD(wordParameter);
 		if (command == CONNECT_CONTROL_ID || command == CONNECT_MENU_ID)
 			toggleConnection();
@@ -491,6 +521,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			offerBackup();
 		else if (command == CANCEL_FILE_TASKS_MENU_ID)
 			performApplicationAction(RDSApplicationAction::CancelFileTasksApplicationAction);
+		else if (command == RESTART_ELEVATED_MENU_ID)
+			restartWithElevation();
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
 		{
 			performApplicationAction(
@@ -758,6 +790,13 @@ bool RDSRelayAppWindow::createApplicationMenu()
 	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
 	AppendMenuW(
 		toolsMenu,
+		m_role == RDSRelayRole::ServerRelayRole && m_privilegeStatusKnown && !m_isElevated
+			? MF_STRING : MF_STRING | MF_GRAYED,
+		RESTART_ELEVATED_MENU_ID,
+		L"Restart Server as &administrator...");
+	AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+	AppendMenuW(
+		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::RequestDiagnosticsApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
@@ -1005,6 +1044,53 @@ void RDSRelayAppWindow::disconnectFromRelay()
 		m_connectButton,
 		m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
 	setStatus(L"Disconnected");
+}
+
+void RDSRelayAppWindow::restartWithElevation()
+{
+	if (m_role != RDSRelayRole::ServerRelayRole || !m_privilegeStatusKnown || m_isElevated)
+		return;
+	if (MessageBoxW(m_window,
+		L"Close all current sessions and tasks, then ask Windows to restart this Server as administrator? "
+		L"The local user must approve the Windows UAC prompt. The new Server creates a fresh token; "
+		L"viewers must pair again and request permission. If UAC is cancelled, this window remains disconnected.",
+		L"Restart with administrator privileges", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+		return;
+
+	std::vector<wchar_t> executable(32768, L'\0');
+	const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+	if (length == 0 || length >= executable.size())
+	{
+		setStatus(L"Could not resolve the application path; restart cancelled.");
+		return;
+	}
+	const std::wstring path(executable.data(), length);
+	const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
+	m_elevationPending = true;
+	// Revoke remote input and stop tasks before Windows displays the local consent prompt.
+	disconnectFromRelay();
+	generatePairingToken();
+	SHELLEXECUTEINFOW execution = {};
+	execution.cbSize = sizeof(execution);
+	execution.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+	execution.hwnd = m_window;
+	execution.lpVerb = L"runas";
+	execution.lpFile = path.c_str();
+	execution.lpDirectory = directory.c_str();
+	execution.nShow = SW_SHOWNORMAL;
+	// No token, invitation, task, --startup flag, or previous command line crosses the boundary.
+	const BOOL started = ShellExecuteExW(&execution);
+	const DWORD error = started ? ERROR_SUCCESS : GetLastError();
+	if (execution.hProcess != nullptr)
+		CloseHandle(execution.hProcess);
+	m_elevationPending = false;
+	if (!started)
+	{
+		setStatus(error == ERROR_CANCELLED ? L"Administrator restart cancelled. Register again with a fresh token."
+			: L"Administrator restart failed. Win32 error " + std::to_wstring(error) + L".");
+		return;
+	}
+	PostMessageW(m_window, WM_CLOSE, 0, 0);
 }
 
 void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)

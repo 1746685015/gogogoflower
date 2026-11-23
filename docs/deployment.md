@@ -83,10 +83,14 @@ token 成功使用一次即失效；下一位 Viewer 连接前由 Server 选择 
 只有被控端用户点击 **Grant control** 后，参与者才会升为键鼠交互权限；点击 **Pause control** 或
 **Disconnect** 可立即撤回。
 
+需要管理员权限时，由被控端用户选择 **Tools > Restart Server as administrator**。系统提示 UAC 前会
+停止旧会话和任务；取消后旧窗口保持断开，批准后新进程须使用新令牌重新配对并授权。
+窗口标题显示实际进程权限，普通 Client 与已提升的 Server 不提供再次提升入口。完整 UAC 流程仍需人工验收。
+
 M5 授权任务通道的使用规则：
 
 - Client 在命令输入框中提交命令后，Server 必须在前台确认对话框中明确批准；运行中可从 Client 取消。
-- 两端可通过 **File > Send file** 发起文件传输；接收端必须明确选择保存位置，文件先写入 `.rds.part`，校验成功后才原子替换目标文件。
+- 两端可通过 **File > Send file** 发起文件传输。接收端选择保存位置后，已有文件需要另行确认覆盖；文件先写入 `.rds.part`，校验成功后才提交。
 - 任务审计写入 `%LOCALAPPDATA%\RemoteDesktopCourseProject\task-audit.jsonl`，只记录会话、请求、状态和结果，不记录命令正文、输出或文件内容。
 - `RDS_TASK_AUTO_APPROVE` 和 `RDS_TASK_RECEIVE_DIRECTORY` 只允许用于自动化测试，不得用于日常运行或生产部署。
 
@@ -99,23 +103,32 @@ M5 授权任务通道的使用规则：
 ./tools/test-ui-rdp-integration.ps1 -TestTasks
 ```
 
-## 局域网阶段
+## 公网双机联调
 
-在完成端点认证前，仅限受控实验网络：
+建议使用一台带公网 IPv4 的 Linux amd64 ECS 运行 `kturn`，两台 Windows 10/11 运行被控端与主控端。
+Windows 7 只用于单独验收 Loopback 兼容性。两端均主动连接中继，无需在 Windows 端开放入站 RDP 端口。
 
-- 显式绑定测试机局域网 IP，不默认绑定所有网卡。
-- Windows 防火墙只开放 Relay TCP 端口。
-- 保存系统版本、地址、commit 和测试时段。
-- 测试结束后撤销防火墙规则并停止进程。
+1. 用 DNS A 记录将域名解析到 ECS 公网 IPv4。仅部署 IPv4 时，避免同名 AAAA 指向未开通的入口。
+   准备该域名的受信任证书全链与私钥。安全组和系统防火墙入站放行
+   `50031/TCP`、`50033/UDP`。来源可先限制为两台测试机的公网出口 IP。
+   若另用端口转发，两种协议都须映射到由同一个 `kturn` 实例监听的端口，TLS 走四层透传。
+   [阿里云公网接入](https://help.aliyun.com/zh/ecs/user-guide/best-practices-for-configuring-public-bandwidth/) ·
+   [安全组规则](https://help.aliyun.com/zh/ecs/user-guide/security-group-rules)
+2. 上传发布包中的 `linux-amd64/kturn`，以普通用户运行。把示例域名和证书路径换成实际值。
 
-## 公网阶段的前置条件
+   ```sh
+   chmod +x kturn
+   ./kturn -control-address 0.0.0.0:50031 \
+     -data-address 0.0.0.0:50033 -data-public-address relay.example.com:50033 \
+     -tls-cert /path/fullchain.pem -tls-key /path/privkey.pem
+   ```
 
-当前版本禁止直接公网部署。必须先完成：
+3. 两台自有测试机用同一版本的 `remote_server.exe` 和 `remote_client.exe`，填写中继域名与 TCP 端口 `50031`。
+   使用系统证书校验，保留默认 Direct 后端。两端可先各执行 `$env:RDS_TRANSPORT_MODE = 'kcp'`，再从同一
+   PowerShell 启动应用。配对时人工比对首次验证码，确认 Viewer 进入只读 KCP Streaming，再验证被控端批准和撤销键鼠控制。
+   另用 `tcp` 重连验证 TCP，再用 `auto` 验证默认配置。`Test-NetConnection 域名 -Port 50031` 只检查 TCP，
+   UDP/KCP 以强制 KCP 的实际连接结果为准。
+4. 记录发布 commit、两端系统及网络、实际传输类型、画面、授权键鼠与主动断开结果。此项需实际公网中继
+   和两台 Windows，宜使用不同的接入网络。局域网联调可使用同样流程，把中继地址和证书改为局域网测试配置。
 
-- 已完成 TLS 和 Relay 服务端身份校验；仍需真实公网证书续期、告警和双机验收。
-- 已完成 Client/Server 本地设备身份固定与撤销；仍需独立密码审计、集中撤销/恢复策略和双机验收。
-- 已有单进程速率/连接数/会话限制；仍需分布式配额、容量压测、告警和审计策略。
-- 被控端授权 UI 和立即断开。
-- 密钥与日志安全复核。
-
-域名不替代公网主机、证书、认证或防火墙。
+公网双机仍待实测。生产证书运维、容量压测和安全审查见 [已知限制](known-limitations.md)。

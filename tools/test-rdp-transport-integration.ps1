@@ -26,7 +26,8 @@ param(
 	[ValidateSet("direct", "loopback")]
 	[string]$Backend = "direct",
 	[ValidateRange(1024, 65535)]
-	[int]$DataPort = 39201
+	[int]$DataPort = 39201,
+	[string]$ResultDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -74,15 +75,22 @@ if ($FallbackAfterAckTimeout -and (-not $Kcp -or $WithholdClientReady -or $Withh
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $relayDirectory = Join-Path $repositoryRoot "relay-go"
-$relayExecutable = Join-Path $relayDirectory "relay.exe"
-$relayTarget = "./cmd/relay"
-if ($Kcp)
+$resultDirectory = if ([string]::IsNullOrEmpty($ResultDirectory))
 {
-	$relayExecutable = Join-Path $relayDirectory "kturn.exe"
-	$relayTarget = "./cmd/kturn"
+	Join-Path $repositoryRoot "out\test-results\rdp-transport"
 }
+elseif ([IO.Path]::IsPathRooted($ResultDirectory))
+{
+	$ResultDirectory
+}
+else
+{
+	Join-Path $repositoryRoot $ResultDirectory
+}
+$relayName = if ($Kcp) { "kturn.exe" } else { "relay.exe" }
+$relayExecutable = Join-Path $resultDirectory $relayName
+$relayTarget = if ($Kcp) { "./cmd/kturn" } else { "./cmd/relay" }
 $probeExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\$Configuration\rdp_transport_probe.exe"
-$resultDirectory = Join-Path $repositoryRoot "out\test-results\rdp-transport"
 $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $clientOutput = Join-Path $resultDirectory "client-output.log"

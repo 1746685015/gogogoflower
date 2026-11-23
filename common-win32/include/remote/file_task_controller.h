@@ -60,7 +60,7 @@ private:
 	RDSFileTaskController(const RDSFileTaskController &) = delete;
 	RDSFileTaskController &operator=(const RDSFileTaskController &) = delete;
 
-	std::wstring chooseTargetPath(const RDSFileOffer &offer) const;
+	std::wstring chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const;
 	void sendFileWorker(std::uint64_t requestId, std::uint64_t offset);
 	HRESULT sendCancel(std::uint64_t requestId, const std::wstring &reason);
 	HRESULT startPreparation(bool scan);

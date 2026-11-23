@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class RDSWindowTestNative
 {
@@ -23,6 +24,18 @@ public static class RDSWindowTestNative
 
 	[DllImport("user32.dll")]
 	private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetClassName(IntPtr window, StringBuilder className, int maximum);
+
+	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+	private static extern int GetWindowText(IntPtr window, StringBuilder title, int maximum);
+
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetMenu(IntPtr window);
+
+	[DllImport("user32.dll")]
+	private static extern uint GetMenuState(IntPtr menu, uint identifier, uint flags);
 
 	[DllImport("user32.dll")]
 	private static extern bool PostMessage(IntPtr window, uint message, IntPtr wordParameter, IntPtr longParameter);
@@ -36,10 +49,33 @@ public static class RDSWindowTestNative
 			GetWindowThreadProcessId(window, out processId);
 			if (processId != expectedProcessId)
 				return true;
+			var className = new StringBuilder(256);
+			if (GetClassName(window, className, className.Capacity) == 0
+				|| className.ToString() != "RDSRelayApplicationWindow")
+				return true;
 			result = window;
 			return false;
 		}, IntPtr.Zero);
 		return result;
+	}
+
+	public static bool HasExpectedPrivilegeControls(IntPtr window, bool server)
+	{
+		var title = new StringBuilder(256);
+		if (GetWindowText(window, title, title.Capacity) == 0)
+			return false;
+		bool elevated = title.ToString().EndsWith("[Administrator]", StringComparison.Ordinal);
+		bool standard = title.ToString().EndsWith("[Standard privileges]", StringComparison.Ordinal);
+		uint state = GetMenuState(GetMenu(window), 2022, 0);
+		return (elevated || standard) && state != uint.MaxValue
+			&& ((state & 3) == 0) == (server && standard);
+	}
+
+	public static string DescribePrivilegeControls(IntPtr window)
+	{
+		var title = new StringBuilder(256);
+		GetWindowText(window, title, title.Capacity);
+		return title.ToString() + "; restart menu state=" + GetMenuState(GetMenu(window), 2022, 0);
 	}
 
 	public static bool RequestClose(IntPtr window)
@@ -96,6 +132,18 @@ foreach ($relativePath in $applicationPaths)
 		if ($windowHandle -eq [IntPtr]::Zero)
 		{
 			throw "UI application did not create a main window: $applicationPath"
+		}
+		$isServer = [IO.Path]::GetFileName($applicationPath) -eq "remote_server.exe"
+		$privilegeControlsReady = $false
+		for ($attempt = 0; $attempt -lt 50; ++$attempt)
+		{
+			$privilegeControlsReady = [RDSWindowTestNative]::HasExpectedPrivilegeControls($windowHandle, $isServer)
+			if ($privilegeControlsReady) { break }
+			Start-Sleep -Milliseconds 100
+		}
+		if (-not $privilegeControlsReady)
+		{
+			throw "UI privilege controls were incorrect: $applicationPath; $([RDSWindowTestNative]::DescribePrivilegeControls($windowHandle))"
 		}
 		if (-not [RDSWindowTestNative]::RequestClose($windowHandle))
 		{

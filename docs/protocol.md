@@ -97,6 +97,8 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 8 | `STREAM_STARTUP` | Viewer 实际认证与 Server 观看权限确认屏障 |
 | 9 | `TRANSPORT_RESTART` | 撤销旧 KCP route，以新 session 重建 TLS/TCP RDP |
 | 10 | `DATA_LEASE` | 控制心跳续租当前 KCP route，双方更新有效期 |
+| 11 | `LOOPBACK_BRIDGE` | 支持受限 invitation 改写与本地 TCP bridge |
+| 12 | `KEY_ROTATION` | 支持会话内双向 traffic-key 更新与认证确认 |
 
 端点必须至少提供 bits 2、3、4、7、8，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
 registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有的 `TLS_TCP_FALLBACK`；无共同 transport
@@ -115,9 +117,9 @@ registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有�
 双方提供 `DATA_LEASE` 时，Client 的当前 session 心跳可在半个 TTL 后续租已激活 route。
 心跳间隔按初始 TTL 的三分之一计算，范围为 1–30 秒。Relay 向双方发送同一 route/generation 的
 新期限。端点拒绝错误上下文、过期值和已停止 worker 的续租。UDP 数据不能续租，控制连接断开仍撤销 route。
-续租保持现有数据密钥，独立的 key epoch 轮换仍待实现。
-KCP worker 默认每 15 秒重发当前认证 HELLO，为已绑定来源维持 NAT 映射。READY 保活响应不会重置
-发送侧 ACK 进展计时。来源地址变化仍会被拒绝，后续需要单独实现重绑定协议。
+续租不改变密钥。双方协商 `KEY_ROTATION` 后，时间、字节或包数阈值可触发独立的 epoch 更新。
+KCP worker 默认每五秒重发当前认证 HELLO。READY 保活响应不会重置发送侧 ACK 进展计时。
+来源变化必须先完成五秒有效期的随机挑战与 HMAC 证明，验证前保留旧映射；拒绝重放和错误来源。
 
 ### DATA_OFFER v1 payload
 
@@ -130,7 +132,7 @@ KCP worker 默认每 15 秒重发当前认证 HELLO，为已绑定来源维持 N
 | 5 | 1 | 角色：Server=1，Client=2 |
 | 6 | 2 | 地址长度 |
 | 8 | 2 | 最大 UDP datagram（当前 1200） |
-| 10 | 2 | 保留，必须为 0 |
+| 10 | 2 | Flags：bit 0 为已协商的 traffic-key 更新，其他位必须为 0 |
 | 12 | 4 | KCP `conv_id` |
 | 16 | 8 | Route generation |
 | 24 | 8 | 过期 Unix 秒 |
@@ -143,6 +145,12 @@ kturn 模式先发送 `DATA_OFFER`，再发送 `PAIR_OK`，让两端在创建 RD
 `DATA_HELLO` 和 `DATA_READY` 使用 Relay 绑定 HMAC；只有双方确认端到端验证码后才启动 KCP。
 KCP DATA 使用 AES-256-GCM，完整 `RDU2` 头为 AAD，`flags` 承载 key epoch，nonce 为每方向
 32-bit 前缀加严格递增的 64-bit sequence。每次 KCP output（包括重传）分配新的外层 sequence。
+
+UDP type 4/5 为绑定密钥认证的挑战/证明，payload 为 role(1)、nonce(16)、HMAC(32)。
+type 6/7 为 AEAD 保护的 `KEY_UPDATE`/`KEY_UPDATE_ACK`。每个方向以当前 key/prefix、route、generation
+和相邻 epoch 经 HKDF 派生后继密钥；发送方收到认证确认后切换，接收方在首个有效新 epoch 包后提交。
+旧接收 epoch 最多保留三秒，跨 epoch 仍保持 sequence 单调且拒绝重放。更新每 250 ms 重试，15 秒失败关闭。
+具体向量和边界见 `key_exchange_tests`、`kcp_channel_tests` 与 ADR-007。
 
 KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=1(1)、Direct COM backend=1(1)、
 发送方 role(1)、保留零(1)、key epoch(2)、保留零(2)、generation(8)、session(16)、route(16)。整数均为网络序。
@@ -207,17 +215,22 @@ Connected -> HELLO -> HELLO_OK -> CONNECT -> PAIR_OK or PAIR_FAILED -> Paired ->
 - `COMMAND_OFFER` 只允许 Client 发起；Server 必须逐次显示命令并批准或拒绝。批准不继承键鼠控制权。
 - 命令最长 4096 UTF-8 字节，执行超时 1-300 秒；输出分块回传，结果包含完成/超时/取消/失败和退出码。
 - `COMMAND_CANCEL` 会终止 Windows Job Object 中的整棵任务进程树。
-- 文件名不允许路径分隔符或 Windows 保留字符，目标路径由接收方选择。
+- 文件名拒绝路径分隔符、控制字符、Windows 设备名和尾随点/空格别名，目标路径由接收方选择。
 - `FILE_ACCEPT` 的偏移用于 `.rds.part` 断点续传；隐藏 `.meta` 将部分文件绑定到 offer 摘要，不同 offer 会从零开始。错误/交叠偏移拒绝，完整文件经 SHA-256 校验后才原子提交。
 - 相同命令请求 ID 会拒绝；重复文件 offer 返回当前确认偏移。断线会取消活动任务，重新连接后必须重新授权。
 - Relay 只校验消息方向、session 和长度，不解析命令或文件内容。
+- 文件通道的发送窗口和接收队列各为 512 KiB；Relay 按 session 轮转有界队列。写盘失败回滚到已确认偏移，
+  回滚失败则使部分文件失效。未授权覆盖时，即使目标在准备后才出现，提交也不会替换它。
 
 ## M6 高级任务边界
 
 - 交互终端必须由 Server 逐次批准；默认 900 秒，最长 3600 秒，总输出限制为 16 MiB，关闭/超时会终止 Job Object 进程树。
-- 诊断请求用位掩码选择系统容量、显示器几何和应用会话计数；当前不采集屏幕像素、主机名、token、命令输出或文件内容。
+- 诊断请求用位掩码选择系统容量、显示器几何和应用会话计数。Server 可另外明确选择日志、错误报告或已有截图，
+  经文件通道作为附件回传；不自动截屏或将材料提交第三方 AI。
 - 文件列表和拉取只允许 Client 发起。Server 为每个 session 选择独立授权根目录；绝对路径、`.`/`..`、控制字符和重解析点拒绝。
 - 拉取文件仍走新的 `FILE_OFFER` 请求，因此接收端必须选择保存位置并完成 SHA-256 校验。
+- Server 的管理员重启入口先停止全部会话与任务，再交由本机 Windows UAC 确认；新进程生成新令牌，
+  不传递旧 token、invitation、命令行或权限。取消 UAC 后旧窗口保持断开，可用新令牌重新注册。
 
 ## 心跳与超时
 

@@ -6,7 +6,7 @@
 
 | V2 能力 | 当前实现 | 升级动作 | 初始状态 |
 | --- | --- | --- | --- |
-| 长期控制连接 | `RDSRelayConnection` + Go Relay | TLS + application v2 HELLO/能力协商；恢复状态机仍待完成 | Verified Local |
+| 长期控制连接 | `RDSRelayConnection` + Go Relay | TLS/HELLO；KCP 受控重建，控制断开撤销旧状态后重新配对 | Verified Local |
 | 128-bit session | C++/Go v1 固定头 | v2 保留 session 并增加 generation | Verified Local |
 | TCP fallback | `TUNNEL_DATA` | 保持现有协议语义 | Verified Local |
 | UDP Envelope | Go/C++ `RDU2` codec + golden vector | 保持 1200-byte datagram 上限 | Verified Local |
@@ -38,6 +38,6 @@
 
 ## 下一阶段
 
-1. 对端到端握手做独立密码协议评审，并增加长期设备身份或经过审查的 PAKE 方案。
+1. 对已实现的长期设备签名与 SAS 握手做独立密码协议评审。
 2. 执行真实 Server/Client/kturn 三进程 RDP 画面验收与 TCP/KCP A/B。
 3. 完成独立双机弱网、长稳和人工演示证据。

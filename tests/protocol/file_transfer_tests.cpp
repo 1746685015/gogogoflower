@@ -251,6 +251,39 @@ bool TestUnavailableTargetPath()
 	DeleteFileW(sourcePath.c_str());
 	return rejected;
 }
+
+bool TestTargetAppearingBeforeCommit()
+{
+	const std::wstring sourcePath = TemporaryPath(L"commit-source.bin");
+	const std::wstring targetPath = TemporaryPath(L"commit-target.bin");
+	const std::vector<std::uint8_t> originalBytes(12000, 0x31);
+	if (!WriteBytes(sourcePath, originalBytes))
+		return false;
+	DeleteFileW(targetPath.c_str());
+	remote::RDSFileSource source;
+	remote::RDSFileSink sink;
+	if (FAILED(source.open(sourcePath))
+		|| FAILED(sink.prepare(targetPath, source.offer(), false, false))
+		|| !TransferRemaining(&source, &sink))
+		return false;
+	const std::vector<std::uint8_t> competingBytes(31, 0x42);
+	if (!WriteBytes(targetPath, competingBytes) || SUCCEEDED(sink.finalize()))
+		return false;
+	remote::RDSFileSource competing;
+	if (FAILED(competing.open(targetPath)) || competing.offer().fileSize != competingBytes.size())
+		return false;
+	remote::RDSFileChunk chunk;
+	if (FAILED(competing.readChunk(0, 4096, &chunk)) || chunk.data != competingBytes)
+		return false;
+	sink.cancel(true);
+	if (FAILED(sink.prepare(targetPath, source.offer(), true, true))
+		|| sink.confirmedOffset() != originalBytes.size()
+		|| FAILED(sink.finalize()) || !SameFileHash(sourcePath, targetPath))
+		return false;
+	DeleteFileW(sourcePath.c_str());
+	DeleteFileW(targetPath.c_str());
+	return true;
+}
 }
 
 int main()
@@ -299,6 +332,11 @@ int main()
 	{
 		std::cerr << "Unavailable target path test failed.\n";
 		return 6;
+	}
+	if (!TestTargetAppearingBeforeCommit())
+	{
+		std::cerr << "Concurrent target creation or approved overwrite test failed.\n";
+		return 7;
 	}
 	std::cout << "File transfer tests passed.\n";
 	return 0;

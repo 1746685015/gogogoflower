@@ -33,6 +33,7 @@
 
 Direct 后端使用 `IRDPSRAPISharingSession2::ConnectUsingTransportStream`，最低系统版本为 Windows 10 / Windows Server 2016。
 Loopback 后端已实现本地 TCP bridge 和 invitation 地址映射，仍需 Windows 7 实机验证其系统组件与运行库兼容性。
+公网双机可先用 Windows 10/11 和 Linux kturn 验收，课程 C1 的 Windows 7 兼容性另行验收。
 
 M4 为每个 Viewer 使用唯一 invitation group 和 transport group，以满足 Microsoft 对同一 sharing session 内 group 名称唯一性的要求：
 

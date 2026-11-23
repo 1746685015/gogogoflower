@@ -407,17 +407,18 @@ HRESULT RDSFileTaskController::handleMessage(
 		const auto sessionId = m_sessionId;
 		m_receiverRequestId = requestId;
 		m_receiverAwaitingApproval = true;
-		const std::wstring targetPath = chooseTargetPath(offer);
-		m_receiverAwaitingApproval = false;
+		bool overwriteApproved = false;
+		const std::wstring targetPath = chooseTargetPath(offer, &overwriteApproved);
 		if (m_connection != connection || m_sessionId != sessionId || m_receiverRequestId != requestId)
 			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+		m_receiverAwaitingApproval = false;
 		if (targetPath.empty())
 		{
 			m_receiverRequestId = 0;
 			*status = L"Incoming file was denied by the local user.";
 			return sendCancel(requestId, L"receiver denied the file offer");
 		}
-		HRESULT result = m_sink.prepare(targetPath, offer, true, true);
+		HRESULT result = m_sink.prepare(targetPath, offer, true, overwriteApproved);
 		if (FAILED(result))
 		{
 			m_receiverRequestId = 0;
@@ -702,10 +703,14 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 	}
 }
 
-std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer) const
+std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const
 {
+	*overwriteApproved = false;
 	if (AutoApproveTasks())
+	{
+		*overwriteApproved = true;
 		return AutomaticReceivePath(offer);
+	}
 	std::vector<wchar_t> path(32768, L'\0');
 	if (offer.fileName.size() >= path.size())
 		return std::wstring();
@@ -716,9 +721,24 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer) 
 	dialog.lpstrFile = path.data();
 	dialog.nMaxFile = static_cast<DWORD>(path.size());
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
-	dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-	dialog.lpstrTitle = L"Approve incoming file and choose its destination";
-	return GetSaveFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring();
+	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+	const std::wstring title = L"Approve incoming file (" + std::to_wstring(offer.fileSize)
+		+ L" bytes) and choose its destination";
+	dialog.lpstrTitle = title.c_str();
+	if (!GetSaveFileNameW(&dialog))
+		return std::wstring();
+	const DWORD attributes = GetFileAttributesW(path.data());
+	if (attributes != INVALID_FILE_ATTRIBUTES)
+	{
+		if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+			return std::wstring();
+		const std::wstring prompt = L"Replace the existing file after verification?\n\n" + std::wstring(path.data());
+		if (MessageBoxW(m_owner, prompt.c_str(), L"Approve file replacement",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return std::wstring();
+		*overwriteApproved = true;
+	}
+	return std::wstring(path.data());
 }
 
 void RDSFileTaskController::sendFileWorker(

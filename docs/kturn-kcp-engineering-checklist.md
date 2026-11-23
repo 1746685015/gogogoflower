@@ -1,6 +1,7 @@
 # kturn/KCP 工程化升级技术清单
 
-状态：Implementation tracking。勾选项表示代码与本机测试均已完成；未勾选项不得写成已交付。
+本页保留设计阶段的目标清单。最新实现与验收状态以
+[需求追踪矩阵](requirements-traceability.md) 和 [测试报告](test-report.md) 为准，历史未勾选项不代表当前代码缺失。
 
 本文以老师给出的 `srv / kturn / cli` 三方连接流程为主线，结合当前仓库已经完成的
 Go Relay、Win32 UI、RDP Sharing、自定义 Transport Stream、多人权限、任务通道和 M6

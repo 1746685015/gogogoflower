@@ -76,5 +76,6 @@ target_link_libraries(
 		Comctl32
 		Comdlg32
 		Gdi32
+		Shell32
 		User32
 )

@@ -21,7 +21,7 @@
 | B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
 | B1 | 文件映射 | Implemented / boundary confirmation required | authorized remote browser / ADR-005 | 根目录授权、相对列表、穿越拒绝和校验下载；非盘符映射 |
 | B1 | 备份上传 | Implemented / core verified | backup archive + file task | 用户选范围、文件数/字节确认、流式归档与 SHA-256 通道 |
-| B1 | 权限切换 | Not Started | 计划 permission/session | 低权限与授权重连 |
+| B1 | 权限切换 | Implemented / UAC acceptance pending | Server 本机管理员重启入口 | 权限指示和入口可用性烟测；UAC 前关闭旧会话，新进程重新配对和授权，完整流程待人工验收 |
 | B2 | 录屏 | Implemented / core verified | `RDSScreenRecorder` | 显式确认、可见状态、AVI 生成/终止/磁盘检查；人工回放待验收 |
 | B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |
 | B2 | 双屏 | Implemented / multi-monitor test pending | Sharing `SetDesktopSharedRect` | 枚举、单屏/虚拟桌面切换与显示变化刷新；当前机器缺双屏证据 |
@@ -30,7 +30,7 @@
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
 | C4 | 差环境 | Not Started | compatibility tests | 至少一种受限环境 |
-| C5 | 弱网 | In Progress | `test-kcp-weak-network.ps1` | 本机 KCP 延迟/丢包矩阵已有数据，RDP 交互与 TCP A/B 待验收 |
+| C5 | 弱网 | In Progress | `test-kcp-weak-network.ps1`、`test-rdp-transport-comparison.ps1` | 已有 KCP 延迟/丢包矩阵及本机 TCP/KCP 建连对照，RDP 交互弱网待验收 |
 | C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
 | C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED、Win32 UI | Relay 连接错误和状态在 UI 可见；后续功能错误待补 |
 | C8 | 中转规模 | In Progress | Relay | 单/多隔离逻辑已有；缺压力数据 |
@@ -106,7 +106,7 @@
 | 双向 Relay 文件传输 | Verified on this machine | `test-task-channel-integration.ps1`，覆盖空文件、1.5 MiB、100 MiB 与 x86 每方向 1 GiB |
 | SHA-256 完整性 | Verified on this machine | 双向 probe 对源文件和接收文件重新计算摘要 |
 | 断点续传与取消 | Verified on this machine | `.rds.part` resume 单元测试；取消清理/保留测试 |
-| 文件覆盖授权 | Implemented | 交互式 `GetSaveFileName` + `OFN_OVERWRITEPROMPT` |
+| 文件覆盖授权 | Implemented / UI acceptance pending | 选定文件后单独确认覆盖，未授权时原子提交拒绝新出现的目标；冲突分支由 `file_transfer_tests` 验证 |
 
 ## M6 追踪
 
@@ -134,7 +134,7 @@
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
 | KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败及无 ACK 后重建；网络切换待补 |
-| KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，在线 route 跨过初始 TTL 后仍传输真实 RDP；网络切换和 key epoch 轮换待补 |
+| KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，持续 RDP 经在线续租、key epoch 轮换和代理 NAT 映射切换通过；公网切网待验收 |
 | UDP NAT 重绑定 | Verified core | 五秒 MAC 挑战/应答、来源/nonce/上下文/过期/重放拒绝；本机代理切换映射后真实 KCP/RDP 保持原 session |
 | 会话内 key epoch 轮换 | Verified core | 双向 HKDF 更新、AEAD 确认、三秒过渡、时间/字节/包数上限；CNG/Python/Go 独立向量，真实 RDP 连同续租与 NAT 重绑定通过 |
 | 控制面 TLS 与 Relay 身份 | Verified on this machine | Go `crypto/tls`、Schannel、缺证书/错误指纹 fail closed；公网 CA 双机验收待完成 |
