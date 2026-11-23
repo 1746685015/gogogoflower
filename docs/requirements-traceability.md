@@ -100,6 +100,7 @@
 | --- | --- | --- |
 | 命令提交与逐次授权 | Verified on this machine | `test-ui-rdp-integration.ps1 -TestTasks` 与 M5 截图 |
 | 输出、退出码、超时和取消 | Verified on this machine | `command_task_runner_tests`；Job Object 进程树终止 |
+| 被控端停止执行任务 | Implemented | 本地 Tools 菜单可请求停止命令或终端，观察方仍可收到终止结果 |
 | 任务审计 | Verified on this machine | `%LOCALAPPDATA%/RemoteDesktopCourseProject/task-audit.jsonl`；不含任务内容 |
 | 文件消息与方向权限 | Verified | Go Relay 方向测试、C++ payload round-trip |
 | 分块、偏移、重复块与损坏拒绝 | Verified on this machine | `file_transfer_tests` |
@@ -134,6 +135,7 @@
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |
 | 丢包下加密双向流 | Verified on this machine | 真实本机 UDP Relay、1/9 DATA 丢包、128 KiB 双向 |
 | KCP 失败后受控 TLS/TCP 降级 | Verified core | 新 session/旧 route 撤销、方向与隔离测试、真实 RDP 就绪失败及无 ACK 后重建；网络切换待补 |
+| Relay 异常断线后的注册恢复 | Verified core | Server 显式启用、同一 TLS 端点有限重试和新令牌。本机模拟中继重启后注册成功；Viewer 重新配对和授权待验收 |
 | KCP ACK 检测与路由续租 | Verified core | UDP DATA 丢弃后降级，持续 RDP 经在线续租、key epoch 轮换和代理 NAT 映射切换通过；公网切网待验收 |
 | UDP NAT 重绑定 | Verified core | 五秒 MAC 挑战/应答、来源/nonce/上下文/过期/重放拒绝；本机代理切换映射后真实 KCP/RDP 保持原 session |
 | 会话内 key epoch 轮换 | Verified core | 双向 HKDF 更新、AEAD 确认、三秒过渡、时间/字节/包数上限；CNG/Python/Go 独立向量，真实 RDP 连同续租与 NAT 重绑定通过 |

@@ -13,6 +13,11 @@ const (
 	maximumForwardMessages     = 256
 	maximumSessionForwardBytes = 1024 * 1024
 	maximumSessionForwardCount = 32
+	maximumBulkForwardBytes    = 6 * 1024 * 1024
+	maximumBulkForwardCount    = 192
+	maximumSessionBulkBytes    = 768 * 1024
+	maximumSessionBulkCount    = 24
+	interactiveBurst           = 4
 )
 
 var errForwardCapacity = errors.New("endpoint forwarding queue capacity reached")
@@ -24,24 +29,41 @@ type forwardMessage struct {
 }
 
 type sessionForwardQueue struct {
-	messages []forwardMessage
-	bytes    int
+	interactive []forwardMessage
+	bulk        []forwardMessage
+	bytes       int
+	bulkBytes   int
+	burst       int
 }
 
 type forwardQueue struct {
-	mutex    sync.Mutex
-	sessions map[[16]byte]*sessionForwardQueue
-	ready    [][16]byte
-	bytes    int
-	count    int
-	wake     chan struct{}
-	stopped  chan struct{}
-	closed   bool
+	mutex     sync.Mutex
+	sessions  map[[16]byte]*sessionForwardQueue
+	ready     [][16]byte
+	bytes     int
+	count     int
+	bulkBytes int
+	bulkCount int
+	wake      chan struct{}
+	stopped   chan struct{}
+	closed    bool
 }
 
 func newForwardQueue() *forwardQueue {
 	return &forwardQueue{sessions: make(map[[16]byte]*sessionForwardQueue),
 		wake: make(chan struct{}, 1), stopped: make(chan struct{})}
+}
+
+func isBulkForward(messageType protocol.MessageType) bool {
+	switch messageType {
+	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
+		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify, protocol.TypeFileCancel,
+		protocol.TypeFileListRequest, protocol.TypeFileListResult, protocol.TypeFilePullRequest,
+		protocol.TypeDiagnosticRequest, protocol.TypeDiagnosticResult:
+		return true
+	default:
+		return false
+	}
 }
 
 func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, client *endpoint) error {
@@ -52,10 +74,16 @@ func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, c
 	}
 	current := queue.sessions[message.SessionID]
 	size := len(message.Payload) + protocol.HeaderSize
+	bulk := isBulkForward(message.Type)
 	if size > maximumForwardBytes-queue.bytes || queue.count >= maximumForwardMessages ||
 		size > maximumSessionForwardBytes ||
-		(current != nil && (len(current.messages) >= maximumSessionForwardCount ||
+		(current != nil && (len(current.interactive)+len(current.bulk) >= maximumSessionForwardCount ||
 			size > maximumSessionForwardBytes-current.bytes)) {
+		return errForwardCapacity
+	}
+	if bulk && (size > maximumBulkForwardBytes-queue.bulkBytes || queue.bulkCount >= maximumBulkForwardCount ||
+		size > maximumSessionBulkBytes ||
+		(current != nil && (len(current.bulk) >= maximumSessionBulkCount || size > maximumSessionBulkBytes-current.bulkBytes))) {
 		return errForwardCapacity
 	}
 	if current == nil {
@@ -65,7 +93,15 @@ func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, c
 	}
 	message.Payload = append([]byte(nil), message.Payload...)
 	source.addPending()
-	current.messages = append(current.messages, forwardMessage{message: message, client: client, source: source})
+	queued := forwardMessage{message: message, client: client, source: source}
+	if bulk {
+		current.bulk = append(current.bulk, queued)
+		current.bulkBytes += size
+		queue.bulkBytes += size
+		queue.bulkCount++
+	} else {
+		current.interactive = append(current.interactive, queued)
+	}
 	current.bytes += size
 	queue.bytes += size
 	queue.count++
@@ -85,14 +121,28 @@ func (queue *forwardQueue) take() (forwardMessage, bool) {
 	id := queue.ready[0]
 	queue.ready = queue.ready[1:]
 	current := queue.sessions[id]
-	message := current.messages[0]
-	current.messages[0] = forwardMessage{}
-	current.messages = current.messages[1:]
+	// Preserve order within each lane and leave room for file progress under sustained RDP traffic.
+	bulk := len(current.bulk) != 0 && (len(current.interactive) == 0 || current.burst >= interactiveBurst)
+	lane := &current.interactive
+	if bulk {
+		lane = &current.bulk
+		current.burst = 0
+	} else if len(current.bulk) != 0 {
+		current.burst++
+	}
+	message := (*lane)[0]
+	(*lane)[0] = forwardMessage{}
+	*lane = (*lane)[1:]
 	size := len(message.message.Payload) + protocol.HeaderSize
+	if bulk {
+		current.bulkBytes -= size
+		queue.bulkBytes -= size
+		queue.bulkCount--
+	}
 	current.bytes -= size
 	queue.bytes -= size
 	queue.count--
-	if len(current.messages) != 0 {
+	if len(current.interactive) != 0 || len(current.bulk) != 0 {
 		queue.ready = append(queue.ready, id)
 	} else {
 		delete(queue.sessions, id)
@@ -108,14 +158,18 @@ func (queue *forwardQueue) close() {
 	}
 	queue.closed = true
 	for _, session := range queue.sessions {
-		for _, message := range session.messages {
-			message.source.completePending()
+		for _, lane := range [2][]forwardMessage{session.interactive, session.bulk} {
+			for _, message := range lane {
+				message.source.completePending()
+			}
 		}
 	}
 	queue.sessions = nil
 	queue.ready = nil
 	queue.count = 0
 	queue.bytes = 0
+	queue.bulkCount = 0
+	queue.bulkBytes = 0
 	close(queue.stopped)
 }
 

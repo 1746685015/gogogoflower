@@ -68,6 +68,7 @@ struct RDSRelayEvent
 	std::uint64_t durationMilliseconds;
 	int errorCode;
 	bool stageCompleted;
+	bool retryableConnectionLoss;
 };
 
 class IRDSRelayConnectionObserver

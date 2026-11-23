@@ -40,6 +40,9 @@ constexpr UINT RELAY_TASK_MESSAGE = WM_APP + 4U;
 constexpr UINT RELAY_DATA_OFFER_MESSAGE = WM_APP + 5U;
 constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
 constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
+constexpr UINT_PTR REGISTRATION_RETRY_TIMER_ID = 2U;
+constexpr UINT REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS = 2000U;
+constexpr unsigned int MAXIMUM_REGISTRATION_RETRIES = 3U;
 constexpr int CONNECT_CONTROL_ID = 1001;
 constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int SUBMIT_COMMAND_ID = 1003;
@@ -66,6 +69,8 @@ constexpr int VIEW_TRUSTED_DEVICES_MENU_ID = 2019;
 constexpr int REVOKE_TRUSTED_DEVICES_MENU_ID = 2020;
 constexpr int CANCEL_FILE_TASKS_MENU_ID = 2021;
 constexpr int RESTART_ELEVATED_MENU_ID = 2022;
+constexpr int REGISTRATION_RECOVERY_MENU_ID = 2023;
+constexpr int CANCEL_EXECUTION_MENU_ID = 2024;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
 
 struct RDSRelayInvitationEvent
@@ -264,6 +269,14 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_isElevated(false)
 	, m_privilegeStatusKnown(false)
 	, m_elevationPending(false)
+	, m_stoppingSession(false)
+	, m_connectionActive(false)
+	, m_registered(false)
+	, m_registrationAttempted(false)
+	, m_registrationRecoveryEnabled(false)
+	, m_registrationRetry(0)
+	, m_registeredRelayAddress()
+	, m_registeredRelayPort(0)
 {
 	m_connection.setDataOfferObserver(this);
 	m_connection.setInvitationObserver(this);
@@ -473,7 +486,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	{
 	case WM_COMMAND:
 	{
-		if (m_elevationPending)
+		if (m_elevationPending || m_stoppingSession)
 			return 0;
 		const int command = LOWORD(wordParameter);
 		if (command == CONNECT_CONTROL_ID || command == CONNECT_MENU_ID)
@@ -523,6 +536,10 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			performApplicationAction(RDSApplicationAction::CancelFileTasksApplicationAction);
 		else if (command == RESTART_ELEVATED_MENU_ID)
 			restartWithElevation();
+		else if (command == REGISTRATION_RECOVERY_MENU_ID)
+			toggleRegistrationRecovery();
+		else if (command == CANCEL_EXECUTION_MENU_ID)
+			performApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction);
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
 		{
 			performApplicationAction(
@@ -563,12 +580,14 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	case WM_TIMER:
 		if (wordParameter == CONTROL_LEASE_TIMER_ID)
 			handleControlLeaseTimer();
+		else if (wordParameter == REGISTRATION_RETRY_TIMER_ID)
+			retryRegistration();
 		return 0;
 	case RELAY_EVENT_MESSAGE:
 	{
 		std::unique_ptr<RDSRelayEvent> event(
 			reinterpret_cast<RDSRelayEvent *>(longParameter));
-		if (event)
+		if (event && m_connectionActive)
 			handleRelayEvent(*event);
 		return 0;
 	}
@@ -576,7 +595,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	{
 		std::unique_ptr<RDSRelayDataOfferEvent> offerEvent(
 			reinterpret_cast<RDSRelayDataOfferEvent *>(longParameter));
-		if (offerEvent)
+		if (offerEvent && m_connectionActive)
 			handleDataOffer(offerEvent->sessionId, offerEvent->offer);
 		return 0;
 	}
@@ -584,15 +603,17 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	{
 		std::unique_ptr<RDSRelayInvitationEvent> invitation(
 			reinterpret_cast<RDSRelayInvitationEvent *>(longParameter));
-		if (invitation)
+		if (invitation && m_connectionActive)
 			handleInvitation(invitation->sessionId, &invitation->invitation);
+		else if (invitation && !invitation->invitation.empty())
+			SecureZeroMemory(invitation->invitation.data(), invitation->invitation.size());
 		return 0;
 	}
 	case RELAY_CONTROL_MESSAGE:
 	{
 		std::unique_ptr<RDSRelayControlEvent> controlEvent(
 			reinterpret_cast<RDSRelayControlEvent *>(longParameter));
-		if (controlEvent)
+		if (controlEvent && m_connectionActive)
 			handleControlMessage(
 				controlEvent->messageType,
 				controlEvent->sessionId);
@@ -602,7 +623,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	{
 		std::unique_ptr<RDSRelayTaskEvent> taskEvent(
 			reinterpret_cast<RDSRelayTaskEvent *>(longParameter));
-		if (taskEvent)
+		if (taskEvent && m_connectionActive)
 		{
 			handleTaskMessage(
 				taskEvent->messageType,
@@ -617,9 +638,9 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		return 0;
 	case WM_DESTROY:
 		KillTimer(m_window, CONTROL_LEASE_TIMER_ID);
-		if (m_controller != nullptr)
-			m_controller->stop();
-		m_connection.stop();
+		KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
+		m_registrationRetry = 0;
+		stopRelaySession();
 		PostQuitMessage(0);
 		return 0;
 	default:
@@ -788,6 +809,8 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		L"Create and send &backup...");
 	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"&Connect / Register");
 	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
+	if (m_role == RDSRelayRole::ServerRelayRole)
+		AppendMenuW(sessionMenu, MF_STRING, REGISTRATION_RECOVERY_MENU_ID, L"Retry registration after Relay loss");
 	AppendMenuW(
 		toolsMenu,
 		m_role == RDSRelayRole::ServerRelayRole && m_privilegeStatusKnown && !m_isElevated
@@ -795,6 +818,11 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		RESTART_ELEVATED_MENU_ID,
 		L"Restart Server as &administrator...");
 	AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+	if (m_controller != nullptr
+		&& m_controller->supportsApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction))
+	{
+		AppendMenuW(toolsMenu, MF_STRING, CANCEL_EXECUTION_MENU_ID, L"Stop active command / terminal");
+	}
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
@@ -994,7 +1022,7 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 
 void RDSRelayAppWindow::toggleConnection()
 {
-	if (m_connection.isRunning())
+	if (m_connectionActive || m_registrationRetry != 0)
 		disconnectFromRelay();
 	else
 		connectToRelay();
@@ -1002,28 +1030,56 @@ void RDSRelayAppWindow::toggleConnection()
 
 void RDSRelayAppWindow::connectToRelay()
 {
-	const std::wstring address = WindowText(m_addressEdit);
-	const std::wstring portText = WindowText(m_portEdit);
-	const std::wstring key = WindowText(m_keyEdit);
-	wchar_t *end = nullptr;
-	const unsigned long parsedPort = std::wcstoul(portText.c_str(), &end, 10);
-	if (address.empty() || portText.empty() || end == nullptr || *end != L'\0'
-		|| parsedPort == 0 || parsedPort > 65535)
+	const bool retrying = m_registrationRetry != 0;
+	std::wstring address = m_registeredRelayAddress;
+	std::uint16_t port = m_registeredRelayPort;
+	if (!retrying)
 	{
-		MessageBoxW(m_window, L"Enter a valid Relay address and port.", L"Invalid input", MB_OK | MB_ICONWARNING);
-		return;
+		address = WindowText(m_addressEdit);
+		const std::wstring portText = WindowText(m_portEdit);
+		wchar_t *end = nullptr;
+		const unsigned long parsedPort = std::wcstoul(portText.c_str(), &end, 10);
+		if (address.empty() || portText.empty() || end == nullptr || *end != L'\0'
+			|| parsedPort == 0 || parsedPort > 65535)
+		{
+			MessageBoxW(m_window, L"Enter a valid Relay address and port.",
+				L"Invalid input", MB_OK | MB_ICONWARNING);
+			return;
+		}
+		port = static_cast<std::uint16_t>(parsedPort);
 	}
 
-	const int result = m_connection.start(
-		m_role,
-		address,
-		static_cast<std::uint16_t>(parsedPort),
-		key);
+	std::wstring token = WindowText(m_keyEdit);
+	const bool server = m_role == RDSRelayRole::ServerRelayRole;
+	int result = ERROR_SUCCESS;
+	if (server && (m_registrationAttempted || token.empty()))
+	{
+		SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+		result = GeneratePairingToken(&token);
+	}
+	if (result == ERROR_SUCCESS)
+		result = m_connection.start(m_role, address, port, token);
+	m_connectionActive = result == ERROR_SUCCESS;
+	if (result == ERROR_SUCCESS && server)
+	{
+		m_registrationAttempted = true;
+		m_registeredRelayAddress = address;
+		m_registeredRelayPort = port;
+		SetWindowTextW(m_keyEdit, token.c_str());
+	}
+	SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
 	if (result != ERROR_SUCCESS)
 	{
+		if (retrying)
+		{
+			disconnectFromRelay();
+			setStatus(L"Could not restart Relay registration. Check local settings and register again.");
+			return;
+		}
 		MessageBoxW(
 			m_window,
-			L"Connection could not start. Use a 64-character one-time token generated by the Server.",
+			server ? L"Registration could not start. Check the Relay endpoint, token and local settings."
+				: L"Connection could not start. Use a 64-character one-time token generated by the Server.",
 			L"Connection error",
 			MB_OK | MB_ICONERROR);
 		return;
@@ -1036,37 +1092,112 @@ void RDSRelayAppWindow::connectToRelay()
 
 void RDSRelayAppWindow::disconnectFromRelay()
 {
+	KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
+	m_registrationRetry = 0;
+	stopRelaySession();
+	setStatus(L"Disconnected");
+}
+
+void RDSRelayAppWindow::stopRelaySession()
+{
+	if (m_stoppingSession)
+		return;
+	m_stoppingSession = true;
+	const bool wasActive = m_connectionActive;
+	m_connectionActive = false;
+	m_registered = false;
 	if (m_controller != nullptr)
 		m_controller->stop();
 	m_connection.stop();
+	// Drop events left by the joined worker before a new connection can reuse these observers.
+	MSG pending = {};
+	while (PeekMessageW(&pending, m_window, RELAY_EVENT_MESSAGE, RELAY_DATA_OFFER_MESSAGE, PM_REMOVE))
+	{
+		if (pending.message == WM_QUIT)
+		{
+			PostQuitMessage(static_cast<int>(pending.wParam));
+			break;
+		}
+		DispatchMessageW(&pending);
+	}
+	if (wasActive)
+		SetWindowTextW(m_keyEdit, L"");
+	m_recordingActive = false;
 	setConnectionControlsEnabled(true);
-	SetWindowTextW(
-		m_connectButton,
-		m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
-	setStatus(L"Disconnected");
+	const bool server = m_role == RDSRelayRole::ServerRelayRole;
+	SetWindowTextW(m_connectButton, server ? L"Register" : L"Connect");
+	SetWindowTextW(m_controlButton, server ? L"Approve request" : L"Request control");
+	m_stoppingSession = false;
+}
+
+void RDSRelayAppWindow::toggleRegistrationRecovery()
+{
+	if (m_role != RDSRelayRole::ServerRelayRole)
+		return;
+	m_registrationRecoveryEnabled = !m_registrationRecoveryEnabled;
+	CheckMenuItem(GetMenu(m_window), REGISTRATION_RECOVERY_MENU_ID,
+		MF_BYCOMMAND | (m_registrationRecoveryEnabled ? MF_CHECKED : MF_UNCHECKED));
+	if (!m_registrationRecoveryEnabled && m_registrationRetry != 0)
+		disconnectFromRelay();
+	const wchar_t *status = m_registrationRecoveryEnabled
+		? L"Server can retry registration up to three times after a network loss. New pairing is required."
+		: L"Automatic Relay registration recovery disabled.";
+	appendLog(status);
+	setStatus(status);
+}
+
+void RDSRelayAppWindow::scheduleRegistrationRetry()
+{
+	const UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS << m_registrationRetry;
+	++m_registrationRetry;
+	if (SetTimer(m_window, REGISTRATION_RETRY_TIMER_ID, delay, nullptr) == 0)
+	{
+		m_registrationRetry = 0;
+		setStatus(L"Could not schedule Relay retry. Register again with a fresh token.");
+		return;
+	}
+	setConnectionControlsEnabled(false);
+	SetWindowTextW(m_connectButton, L"Cancel retry");
+	const std::wstring status = L"Relay lost. Registration retry " + std::to_wstring(m_registrationRetry)
+		+ L"/" + std::to_wstring(MAXIMUM_REGISTRATION_RETRIES) + L" scheduled; old sessions ended.";
+	appendLog(status);
+	setStatus(status);
+}
+
+void RDSRelayAppWindow::retryRegistration()
+{
+	if (m_elevationPending || m_stoppingSession)
+		return;
+	KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
+	if (m_registrationRecoveryEnabled && m_registrationRetry != 0 && !m_connectionActive)
+		connectToRelay();
 }
 
 void RDSRelayAppWindow::restartWithElevation()
 {
 	if (m_role != RDSRelayRole::ServerRelayRole || !m_privilegeStatusKnown || m_isElevated)
 		return;
+	m_elevationPending = true;
 	if (MessageBoxW(m_window,
 		L"Close all current sessions and tasks, then ask Windows to restart this Server as administrator? "
 		L"The local user must approve the Windows UAC prompt. The new Server creates a fresh token; "
 		L"viewers must pair again and request permission. If UAC is cancelled, this window remains disconnected.",
 		L"Restart with administrator privileges", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+	{
+		m_elevationPending = false;
 		return;
+	}
 
 	std::vector<wchar_t> executable(32768, L'\0');
 	const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
 	if (length == 0 || length >= executable.size())
 	{
+		m_elevationPending = false;
 		setStatus(L"Could not resolve the application path; restart cancelled.");
 		return;
 	}
 	const std::wstring path(executable.data(), length);
 	const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
-	m_elevationPending = true;
 	// Revoke remote input and stop tasks before Windows displays the local consent prompt.
 	disconnectFromRelay();
 	generatePairingToken();
@@ -1097,7 +1228,18 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 {
 	appendLog(FormatRelayEvent(event));
 	setStatus(event.message);
-	if (event.type == RDSRelayEventType::PairedRelayEventType
+	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
+	{
+		m_registered = true;
+		if (m_registrationRetry != 0)
+		{
+			m_registrationRetry = 0;
+			const wchar_t *status = L"Relay registration recovered. Share the fresh token for a new session.";
+			appendLog(status);
+			setStatus(status);
+		}
+	}
+	else if (event.type == RDSRelayEventType::PairedRelayEventType
 		&& m_controller != nullptr)
 	{
 		const HRESULT result = m_controller->onPaired(
@@ -1106,7 +1248,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		if (FAILED(result))
 		{
 			appendLog(HresultMessage(L"RDP session setup", result));
-			setStatus(L"RDP session setup failed.");
+			setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+				? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
+				: L"RDP session setup failed.");
 		}
 		else if (result == S_FALSE)
 		{
@@ -1139,13 +1283,19 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	}
 	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
 	{
-		if (m_controller != nullptr)
-			m_controller->stop();
-		m_connection.stop();
-		setConnectionControlsEnabled(true);
-		SetWindowTextW(
-			m_connectButton,
-			m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect");
+		const bool wasRetrying = m_registrationRetry != 0;
+		const bool retry = m_role == RDSRelayRole::ServerRelayRole && !m_elevationPending
+			&& m_registrationRecoveryEnabled && event.retryableConnectionLoss
+			&& (m_registered || wasRetrying) && m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES;
+		stopRelaySession();
+		if (retry)
+		{
+			scheduleRegistrationRetry();
+			return;
+		}
+		m_registrationRetry = 0;
+		if (wasRetrying)
+			setStatus(L"Relay registration recovery ended. Register again with a fresh token.");
 	}
 }
 
@@ -1186,8 +1336,12 @@ void RDSRelayAppWindow::handleInvitation(
 
 	if (FAILED(result))
 	{
-		appendLog(L"RDP invitation was rejected or could not be opened.");
-		setStatus(L"Remote desktop connection failed.");
+		appendLog(HresultMessage(L"RDP Viewer setup", result));
+		const std::wstring status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+			? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
+			: L"Remote desktop connection failed. Check that both endpoints use the same RDP backend.";
+		appendLog(status);
+		setStatus(status);
 		return;
 	}
 	appendLog(L"RDP Viewer connection requested; waiting for authentication and streaming confirmation.");
@@ -1249,7 +1403,7 @@ void RDSRelayAppWindow::handleTaskMessage(
 
 void RDSRelayAppWindow::handleControlLeaseTimer()
 {
-	if (m_controller == nullptr)
+	if (m_controller == nullptr || m_stoppingSession)
 		return;
 
 	std::wstring status;
@@ -1426,6 +1580,11 @@ void RDSRelayAppWindow::generatePairingToken()
 {
 	if (m_role != RDSRelayRole::ServerRelayRole)
 		return;
+	if (m_registrationRetry != 0)
+	{
+		setStatus(L"Wait for registration to recover before rotating its token.");
+		return;
+	}
 
 	std::wstring token;
 	const int generationResult = GeneratePairingToken(&token);
@@ -1573,7 +1732,7 @@ void RDSRelayAppWindow::revokeTrustedDevices()
 		setStatus(L"Trusted device revocation failed.");
 		return;
 	}
-	if (m_connection.isRunning())
+	if (m_connectionActive || m_registrationRetry != 0)
 		disconnectFromRelay();
 	if (m_role == RDSRelayRole::ServerRelayRole)
 		generatePairingToken();
@@ -1639,7 +1798,7 @@ void RDSRelayAppWindow::forgetPersistentConnection()
 		L"Revoke saved pairing",
 		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 		return;
-	if (m_connection.isRunning())
+	if (m_connectionActive || m_registrationRetry != 0)
 		disconnectFromRelay();
 	const HRESULT deleteResult = DeletePersistentConnection(
 		m_role == RDSRelayRole::ServerRelayRole);
@@ -1749,9 +1908,10 @@ int RunRelayApplication(
 	const int result = application.init(instance, showCommand);
 	if (result != ERROR_SUCCESS)
 	{
+		const std::wstring message = HresultMessage(L"Application startup", static_cast<HRESULT>(result));
 		MessageBoxW(
 			nullptr,
-			L"The application window could not be initialized.",
+			message.c_str(),
 			L"Startup error",
 			MB_OK | MB_ICONERROR);
 		return result;

@@ -111,6 +111,14 @@ HRESULT RDSSharingProbe::open()
 	return result;
 }
 
+HRESULT RDSSharingProbe::checkTransportStreamSupport() const
+{
+	if (!m_session)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession2> session2;
+	return m_session.As(&session2);
+}
+
 HRESULT RDSSharingProbe::createInvitation(std::wstring *connectionString)
 {
 	return createInvitation(L"M0Probe", connectionString);

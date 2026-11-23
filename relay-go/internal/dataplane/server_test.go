@@ -100,6 +100,69 @@ func TestUDPServerForwardsOnlyActiveRoute(t *testing.T) {
 	}
 }
 
+func TestGlobalUDPBudgetLimitsPeerPacketsAndPreservesBinding(t *testing.T) {
+	registry := NewRegistry()
+	dataServer, err := NewServerWithConfig(registry, nil, ServerConfig{GlobalPacketBurst: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataServer.globalLimiter.now = func() time.Time { return time.Unix(3000, 0) }
+	relayConnection := listenUDP(t)
+	defer relayConnection.Close()
+	bindRoute := func() (BindingCredential, *net.UDPConn, *net.UDPConn) {
+		t.Helper()
+		serverCredential, clientCredential, err := registry.Create(time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, destination := listenUDP(t), listenUDP(t)
+		t.Cleanup(func() {
+			source.Close()
+			destination.Close()
+		})
+		dataServer.handlePacket(relayConnection, source.LocalAddr().(*net.UDPAddr), mustHello(t, serverCredential, 1))
+		dataServer.handlePacket(relayConnection, destination.LocalAddr().(*net.UDPAddr), mustHello(t, clientCredential, 1))
+		verifyReadyPacket(t, readUDP(t, source), serverCredential)
+		verifyReadyPacket(t, readUDP(t, destination), clientCredential)
+		return serverCredential, source, destination
+	}
+	makePacket := func(credential BindingCredential, kind PacketType, sequence uint64) []byte {
+		t.Helper()
+		packet, err := Encode(Envelope{
+			Type:       kind,
+			RouteID:    credential.RouteID,
+			Generation: credential.Generation,
+			Sequence:   sequence,
+			Payload:    []byte("opaque"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return packet
+	}
+	first, source, destination := bindRoute()
+	dataServer.handlePacket(relayConnection, relayConnection.LocalAddr().(*net.UDPAddr), makePacket(first, TypeData, 2))
+	for index, kind := range []PacketType{TypeData, TypeKeyUpdate} {
+		packet := makePacket(first, kind, uint64(index)+2)
+		dataServer.handlePacket(relayConnection, destination.LocalAddr().(*net.UDPAddr), packet)
+		if received := readUDP(t, source); string(received) != string(packet) {
+			t.Fatalf("available aggregate budget did not forward packet type %v", kind)
+		}
+	}
+
+	second, source, _ := bindRoute()
+	for index, kind := range []PacketType{TypeData, TypeKeyUpdate, TypeKeyUpdateAck} {
+		packet := makePacket(second, kind, uint64(index)+2)
+		dataServer.handlePacket(relayConnection, source.LocalAddr().(*net.UDPAddr), packet)
+	}
+
+	statistics := dataServer.Statistics()
+	if statistics.GlobalRateLimited != 3 || statistics.RateLimited != 0 ||
+		statistics.Dropped != 4 || statistics.Forwarded != 2 || statistics.Bound != 4 {
+		t.Fatalf("unexpected aggregate UDP statistics: %#v", statistics)
+	}
+}
+
 func verifyReadyPacket(t *testing.T, packet []byte, credential BindingCredential) {
 	t.Helper()
 	envelope, err := Decode(packet)

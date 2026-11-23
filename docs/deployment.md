@@ -58,12 +58,18 @@ kturn 的 `-data-address` 是 UDP 监听地址，`-data-public-address`（或 `K
 - `*_ALLOW_LEGACY_PAIRING`：默认 `false`；只允许在显式回环 listener 上为旧测试客户端开启，公网禁止。
 - `KTURN_DATA_MAX_PACKETS_PER_SECOND`、`KTURN_DATA_MAX_BYTES_PER_SECOND` 及两个 burst 参数：
   单 UDP Route 令牌桶，默认 5000 包/s、10 MiB/s、1000 包和 2 MiB 突发。
+- `KTURN_DATA_GLOBAL_MAX_PACKETS_PER_SECOND`、`KTURN_DATA_GLOBAL_MAX_BYTES_PER_SECOND` 及对应的
+  `KTURN_DATA_GLOBAL_PACKET_BURST`、`KTURN_DATA_GLOBAL_BYTE_BURST` 限制整个实例的 UDP 转发。
+  默认 20,000 包/s、16 MiB/s、4000 包和 4 MiB 突发，可按 ECS 带宽调整。
 
 单 IP 判断基于直接 TCP peer 地址；同一 NAT 后的用户共享连接和会话额度。若前置四层代理或负载均衡器，
 不能盲目信任应用头中的来源地址，必须在完成可信代理设计后重新制定限流边界。当前限流状态只在单个
 进程内，不是跨实例全局配额。
 
 3. 用 Ctrl+C 停止；服务通过 Context 关闭 listener 和活动连接。
+
+kturn 可用 `-health-address 127.0.0.1:50034` 开启本地 `/livez`、`/readyz` 和 `/stats`。默认关闭，
+只允许绑定回环 IP。`/readyz` 同时检查 TCP 与 UDP 服务，`/stats` 只返回汇总计数。
 
 可使用 `config.example` 中的环境变量。示例不含真实 token、证书私钥或设备凭据。
 
@@ -82,6 +88,8 @@ cmake --build --preset windows-x64-debug
 token 成功使用一次即失效；下一位 Viewer 连接前由 Server 选择 **Generate / rotate one-time token**。
 只有被控端用户点击 **Grant control** 后，参与者才会升为键鼠交互权限；点击 **Pause control** 或
 **Disconnect** 可立即撤回。
+Server 可在 **Session > Retry registration after Relay loss** 启用本次运行的有限重注册。异常断开会结束旧会话，
+每次通过 TLS 重试注册时生成新令牌，Viewer 需重新配对并授权。主动断开会取消重试。
 
 需要管理员权限时，由被控端用户选择 **Tools > Restart Server as administrator**。系统提示 UAC 前会
 停止旧会话和任务；取消后旧窗口保持断开，批准后新进程须使用新令牌重新配对并授权。
@@ -89,7 +97,8 @@ token 成功使用一次即失效；下一位 Viewer 连接前由 Server 选择 
 
 M5 授权任务通道的使用规则：
 
-- Client 在命令输入框中提交命令后，Server 必须在前台确认对话框中明确批准；运行中可从 Client 取消。
+- Client 在命令输入框中提交命令后，Server 必须在前台确认对话框中明确批准。运行期间两端均可停止任务，
+  Server 使用 **Tools > Stop active command / terminal**。
 - 两端可通过 **File > Send file** 发起文件传输。接收端选择保存位置后，已有文件需要另行确认覆盖；文件先写入 `.rds.part`，校验成功后才提交。
 - 任务审计写入 `%LOCALAPPDATA%\RemoteDesktopCourseProject\task-audit.jsonl`，只记录会话、请求、状态和结果，不记录命令正文、输出或文件内容。
 - `RDS_TASK_AUTO_APPROVE` 和 `RDS_TASK_RECEIVE_DIRECTORY` 只允许用于自动化测试，不得用于日常运行或生产部署。

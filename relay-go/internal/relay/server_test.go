@@ -88,6 +88,15 @@ func TestOneTimePairingTokenCanRotateWithoutDroppingSessions(t *testing.T) {
 	firstToken := "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 	secondToken := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
 
+	rejectRegister := func(requestID uint64, token string) {
+		t.Helper()
+		sendTokenMessage(t, serverConnection, protocol.TypeRegister, requestID, token, 60, 1)
+		frame := readTestMessage(t, serverConnection)
+		if frame.RequestID != requestID || decodeErrorResponse(t, frame).Code != "INVALID_REGISTER_REQUEST" {
+			t.Fatalf("register request %d was not rejected with INVALID_REGISTER_REQUEST", requestID)
+		}
+	}
+	rejectRegister(0, firstToken)
 	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, firstToken, 60, 1)
 	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
 		t.Fatalf("register response type = %d, want TypeRegisterOK", result.Type)
@@ -99,6 +108,8 @@ func TestOneTimePairingTokenCanRotateWithoutDroppingSessions(t *testing.T) {
 		t.Fatal("first one-time token did not pair")
 	}
 
+	// A duplicate request must not make its consumed token usable again.
+	rejectRegister(1, firstToken)
 	sendTokenMessage(t, secondClient, protocol.TypeConnect, 3, firstToken, 0, 0)
 	if response := decodeErrorResponse(t, readTestMessage(t, secondClient)); response.Code != "SERVER_UNAVAILABLE" {
 		t.Fatalf("reused token error code = %q, want SERVER_UNAVAILABLE", response.Code)
@@ -107,6 +118,9 @@ func TestOneTimePairingTokenCanRotateWithoutDroppingSessions(t *testing.T) {
 	if result := readTestMessage(t, serverConnection); result.Type != protocol.TypeRegisterOK {
 		t.Fatalf("rotation response type = %d, want TypeRegisterOK", result.Type)
 	}
+	// Neither an older request nor different data with the same ID may replace the new token.
+	rejectRegister(1, firstToken)
+	rejectRegister(4, firstToken)
 	sendTokenMessage(t, secondClient, protocol.TypeConnect, 5, secondToken, 0, 0)
 	secondServerPair := readTestMessage(t, serverConnection)
 	secondClientPair := readTestMessage(t, secondClient)

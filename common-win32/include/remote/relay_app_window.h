@@ -71,6 +71,10 @@ private:
 	void toggleConnection();
 	void connectToRelay();
 	void disconnectFromRelay();
+	void stopRelaySession();
+	void toggleRegistrationRecovery();
+	void scheduleRegistrationRetry();
+	void retryRegistration();
 	void restartWithElevation();
 	void handleRelayEvent(const RDSRelayEvent &event);
 	void handleDataOffer(
@@ -134,6 +138,14 @@ private:
 	bool m_isElevated;
 	bool m_privilegeStatusKnown;
 	bool m_elevationPending;
+	bool m_stoppingSession;
+	bool m_connectionActive;
+	bool m_registered;
+	bool m_registrationAttempted;
+	bool m_registrationRecoveryEnabled;
+	unsigned int m_registrationRetry;
+	std::wstring m_registeredRelayAddress;
+	std::uint16_t m_registeredRelayPort;
 };
 
 int RunRelayApplication(

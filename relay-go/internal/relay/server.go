@@ -71,10 +71,16 @@ type ErrorResponse struct {
 	Message string
 }
 
+type Statistics struct {
+	ActiveConnections   int    `json:"active_connections"`
+	AcceptedConnections uint64 `json:"accepted_connections_total"`
+}
+
 type Server struct {
 	config     Config
 	logger     *log.Logger
 	sessions   *session.Manager
+	serving    atomic.Bool
 	nextID     atomic.Uint64
 	endpoints  sync.Map
 	waitGroup  sync.WaitGroup
@@ -105,6 +111,9 @@ type endpoint struct {
 	pendingMutex    sync.Mutex
 	pendingCount    int
 	pendingIdle     chan struct{}
+
+	// Only the endpoint read loop applies REGISTER requests.
+	lastRegisterRequestID uint64
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -248,10 +257,17 @@ func (server *Server) ListenAndServe(ctx context.Context) error {
 func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 	stopContextClose := context.AfterFunc(ctx, func() {
 		_ = listener.Close()
-		server.closeAllEndpoints()
 	})
-	defer stopContextClose()
-	defer server.waitGroup.Wait()
+	server.serving.Store(true)
+	defer func() {
+		server.serving.Store(false)
+		if stopContextClose() {
+			_ = listener.Close()
+		}
+		// No new endpoints can enter the map once the accept loop has exited.
+		server.closeAllEndpoints()
+		server.waitGroup.Wait()
+	}()
 
 	server.logger.Printf("relay listening on %s", listener.Addr())
 	for {
@@ -261,6 +277,10 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 				return nil
 			}
 			return fmt.Errorf("accept relay connection: %w", err)
+		}
+		if ctx.Err() != nil {
+			_ = connection.Close()
+			return nil
 		}
 		addressKey, admitted := server.admission.acquire(connection.RemoteAddr())
 		if !admitted {
@@ -277,6 +297,19 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 		server.endpoints.Store(currentEndpoint.id, currentEndpoint)
 		server.waitGroup.Add(1)
 		go server.serveEndpoint(currentEndpoint)
+	}
+}
+
+func (server *Server) Ready() bool {
+	return server.serving.Load()
+}
+
+func (server *Server) Statistics() Statistics {
+	server.admission.mutex.Lock()
+	defer server.admission.mutex.Unlock()
+	return Statistics{
+		ActiveConnections:   server.admission.activeConnections,
+		AcceptedConnections: server.nextID.Load(),
 	}
 }
 
@@ -471,6 +504,11 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 		server.sendError(currentEndpoint, message.RequestID, "ALREADY_REGISTERED", "endpoint already completed registration")
 		return nil
 	}
+	if message.RequestID <= currentEndpoint.lastRegisterRequestID {
+		server.sendError(currentEndpoint, message.RequestID, "INVALID_REGISTER_REQUEST",
+			"REGISTER requires a new, increasing request ID")
+		return nil
+	}
 	authenticationKey := currentEndpoint.addressKey + "|register"
 	if allowed, _ := server.admission.authenticationAllowed(authenticationKey); !allowed {
 		server.sendError(currentEndpoint, message.RequestID, "RATE_LIMITED", "too many authentication failures; retry later")
@@ -507,6 +545,7 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 	currentEndpoint.known = true
 	currentEndpoint.serverRole = true
 	currentEndpoint.registeredAt = time.Now()
+	currentEndpoint.lastRegisterRequestID = message.RequestID
 	return currentEndpoint.send(server.config, protocol.Message{
 		Type:      protocol.TypeRegisterOK,
 		RequestID: message.RequestID,

@@ -48,6 +48,24 @@ constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
 constexpr unsigned long DEFAULT_PAIRING_TOKEN_MAXIMUM_USES = 1;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_USES = 8;
 
+bool IsRetryableRelayNetworkError(int errorCode)
+{
+	switch (errorCode)
+	{
+	case WSAECONNRESET:
+	case WSAECONNREFUSED:
+	case WSAENETDOWN:
+	case WSAENETRESET:
+	case WSAENETUNREACH:
+	case WSAEHOSTUNREACH:
+	case WSAETIMEDOUT:
+	case WSATRY_AGAIN:
+		return true;
+	default:
+		return false;
+	}
+}
+
 struct RDSAddressInfoDeleter
 {
 	void operator()(ADDRINFOA *addressInfo) const
@@ -264,6 +282,7 @@ RDSRelayEvent::RDSRelayEvent()
 	, durationMilliseconds(0)
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
+	, retryableConnectionLoss(false)
 {
 }
 
@@ -277,6 +296,7 @@ RDSRelayEvent::RDSRelayEvent(
 	, durationMilliseconds(0)
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
+	, retryableConnectionLoss(false)
 
 {
 }
@@ -292,6 +312,7 @@ RDSRelayEvent::RDSRelayEvent(
 	, durationMilliseconds(0)
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
+	, retryableConnectionLoss(false)
 {
 }
 
@@ -409,6 +430,7 @@ private:
 	std::set<RDSRelaySessionId> m_pendingTlsSessions;
 	RDSRelayConnectionStage m_stage;
 	std::chrono::steady_clock::time_point m_stageStarted;
+	bool m_retryableConnectionLoss;
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
 	IRDSRelayDataOfferObserver *m_dataOfferObserver;
 	IRDSRelayInvitationObserver *m_invitationObserver;
@@ -443,6 +465,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_pendingTlsSessions()
 	, m_stage(RDSRelayConnectionStage::IdleRelayConnectionStage)
 	, m_stageStarted()
+	, m_retryableConnectionLoss(false)
 	, m_dataObservers()
 	, m_dataOfferObserver(nullptr)
 	, m_invitationObserver(nullptr)
@@ -498,6 +521,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_pendingTlsSessions.clear();
 	m_stage = RDSRelayConnectionStage::IdleRelayConnectionStage;
 	m_stageStarted = std::chrono::steady_clock::now();
+	m_retryableConnectionLoss = false;
 	m_stopRequested.store(false);
 	m_running.store(true);
 	try
@@ -797,6 +821,8 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 
 	if (result != ERROR_SUCCESS && !m_stopRequested.load())
 	{
+		m_retryableConnectionLoss = m_stage != RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage
+			&& IsRetryableRelayNetworkError(result);
 		completeStage(
 			m_stage,
 			RDSRelayEventType::ErrorRelayEventType,
@@ -886,7 +912,7 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 			FD_SET(candidate, &exceptionSet);
 			timeval timeout = {CONNECT_TIMEOUT_SECONDS, 0};
 			const int selection = select(0, nullptr, &writeSet, &exceptionSet, &timeout);
-			if (selection <= 0 || FD_ISSET(candidate, &exceptionSet))
+			if (selection <= 0)
 			{
 				result = selection == 0 ? WSAETIMEDOUT : WSAGetLastError();
 				closeSocket();
@@ -900,10 +926,15 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 				SOL_SOCKET,
 				SO_ERROR,
 				reinterpret_cast<char *>(&socketError),
-				&socketErrorSize) == SOCKET_ERROR
-				|| socketError != ERROR_SUCCESS)
+				&socketErrorSize) == SOCKET_ERROR)
 			{
-				result = socketError == ERROR_SUCCESS ? WSAGetLastError() : socketError;
+				result = WSAGetLastError();
+				closeSocket();
+				continue;
+			}
+			if (socketError != ERROR_SUCCESS || FD_ISSET(candidate, &exceptionSet))
+			{
+				result = socketError == ERROR_SUCCESS ? WSAECONNREFUSED : socketError;
 				closeSocket();
 				continue;
 			}
@@ -1272,7 +1303,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		*shouldClose = true;
 		break;
 	case RDSRelayMessageType::ErrorRelayMessageType:
-		*shouldClose = !m_paired.load();
+		// The relay sends connection-wide timeout and protocol errors without a request ID.
+		*shouldClose = frame.requestId == 0 || !m_paired.load();
 		if (*shouldClose)
 		{
 			completeStage(
@@ -1447,6 +1479,8 @@ void RDSRelayConnection::RDSRelayConnectionData::completeStage(
 		: static_cast<std::uint64_t>(elapsed);
 	event.errorCode = errorCode;
 	event.stageCompleted = true;
+	event.retryableConnectionLoss = type == RDSRelayEventType::DisconnectedRelayEventType
+		&& m_retryableConnectionLoss && !m_stopRequested.load();
 	m_observer->onRelayEvent(event);
 }
 

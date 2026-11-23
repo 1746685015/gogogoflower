@@ -44,6 +44,39 @@ func TestForwardQueueFairnessLimitsAndOwnership(t *testing.T) {
 	}
 }
 
+func TestBulkForwardingReservesInteractiveCapacity(t *testing.T) {
+	queue := newForwardQueue()
+	defer queue.close()
+	source := &endpoint{}
+	sessionID := [16]byte{1}
+	for index := 0; index < maximumSessionBulkCount; index++ {
+		messageType := protocol.TypeFileChunk
+		if index == 0 {
+			messageType = protocol.TypeFileOffer
+		}
+		if err := queue.enqueue(protocol.Message{Type: messageType, SessionID: sessionID,
+			RequestID: uint64(index + 1)}, source, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if queue.enqueue(protocol.Message{Type: protocol.TypeFileFinish, SessionID: sessionID}, source, nil) == nil {
+		t.Fatal("file queue consumed the interactive reserve")
+	}
+	for index := 0; index <= interactiveBurst; index++ {
+		if err := queue.enqueue(protocol.Message{Type: protocol.TypeTunnelData, SessionID: sessionID,
+			RequestID: uint64(100 + index)}, source, nil); err != nil {
+			t.Fatalf("full file queue rejected RDP traffic: %v", err)
+		}
+	}
+	for _, expected := range []uint64{100, 101, 102, 103, 1, 104, 2} {
+		item, ok := queue.take()
+		if !ok || item.message.RequestID != expected {
+			t.Fatalf("next frame should be %d, got %d", expected, item.message.RequestID)
+		}
+		item.source.completePending()
+	}
+}
+
 func TestSlowViewerDoesNotBlockAnotherViewer(t *testing.T) {
 	server, err := NewServer(Config{Address: "127.0.0.1:0", MaximumPayload: testMaximumPayload,
 		PairTimeout: time.Minute, IdleTimeout: time.Minute, WriteTimeout: 3 * time.Second}, nil)

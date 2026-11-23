@@ -118,6 +118,7 @@ private:
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
 	};
+	HRESULT ensureSharingOpen();
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -143,6 +144,8 @@ private:
 		const RDSRelaySessionId &sessionId,
 		RDSTransportFailureReason reason,
 		std::wstring *status);
+	bool confirmExecution(const std::wstring &prompt, const wchar_t *title);
+	const wchar_t *recordTaskRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
 		std::uint64_t requestId,
@@ -164,6 +167,7 @@ private:
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;
 	RDSCommandTaskRunner m_commandRunner;
+	bool m_executionApprovalPending;
 	RDSScreenRecorder m_screenRecorder;
 	std::thread m_commandWorker;
 	std::atomic<bool> m_commandCancelRequested;

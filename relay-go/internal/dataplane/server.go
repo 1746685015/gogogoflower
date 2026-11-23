@@ -10,22 +10,27 @@ import (
 )
 
 type Statistics struct {
-	Received    uint64
-	Bound       uint64
-	Forwarded   uint64
-	Dropped     uint64
-	RateLimited uint64
+	Received          uint64 `json:"received_packets_total"`
+	Bound             uint64 `json:"authenticated_bind_packets_total"`
+	Forwarded         uint64 `json:"forwarded_packets_total"`
+	Dropped           uint64 `json:"dropped_packets_total"`
+	RateLimited       uint64 `json:"rate_limited_packets_total"`
+	GlobalRateLimited uint64 `json:"global_rate_limited_packets_total"`
+	TrackedRoutes     int    `json:"tracked_routes"`
 }
 
 type Server struct {
-	registry    *Registry
-	logger      *log.Logger
-	received    atomic.Uint64
-	bound       atomic.Uint64
-	forwarded   atomic.Uint64
-	dropped     atomic.Uint64
-	rateLimited atomic.Uint64
-	rateLimiter *routeRateLimiter
+	registry          *Registry
+	logger            *log.Logger
+	serving           atomic.Bool
+	received          atomic.Uint64
+	bound             atomic.Uint64
+	forwarded         atomic.Uint64
+	dropped           atomic.Uint64
+	rateLimited       atomic.Uint64
+	rateLimiter       *routeRateLimiter
+	globalRateLimited atomic.Uint64
+	globalLimiter     *globalRateLimiter
 }
 
 func NewServer(registry *Registry, logger *log.Logger) (*Server, error) {
@@ -44,9 +49,10 @@ func NewServerWithConfig(registry *Registry, logger *log.Logger, config ServerCo
 		logger = log.New(io.Discard, "", 0)
 	}
 	return &Server{
-		registry:    registry,
-		logger:      logger,
-		rateLimiter: newRouteRateLimiter(normalizedConfig),
+		registry:      registry,
+		logger:        logger,
+		rateLimiter:   newRouteRateLimiter(normalizedConfig),
+		globalLimiter: newGlobalRateLimiter(normalizedConfig),
 	}, nil
 }
 
@@ -57,7 +63,13 @@ func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error 
 	stopContextClose := context.AfterFunc(ctx, func() {
 		_ = connection.Close()
 	})
-	defer stopContextClose()
+	server.serving.Store(true)
+	defer func() {
+		server.serving.Store(false)
+		if stopContextClose() {
+			_ = connection.Close()
+		}
+	}()
 
 	server.logger.Printf("data plane listening on %s", connection.LocalAddr())
 	buffer := make([]byte, MaximumDatagramSize+1)
@@ -80,13 +92,22 @@ func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error 
 	}
 }
 
+func (server *Server) Ready() bool {
+	return server.serving.Load()
+}
+
 func (server *Server) Statistics() Statistics {
+	server.registry.mutex.Lock()
+	trackedRoutes := len(server.registry.routes)
+	server.registry.mutex.Unlock()
 	return Statistics{
-		Received:    server.received.Load(),
-		Bound:       server.bound.Load(),
-		Forwarded:   server.forwarded.Load(),
-		Dropped:     server.dropped.Load(),
-		RateLimited: server.rateLimited.Load(),
+		Received:          server.received.Load(),
+		Bound:             server.bound.Load(),
+		Forwarded:         server.forwarded.Load(),
+		Dropped:           server.dropped.Load(),
+		RateLimited:       server.rateLimited.Load(),
+		GlobalRateLimited: server.globalRateLimited.Load(),
+		TrackedRoutes:     trackedRoutes,
 	}
 }
 
@@ -137,6 +158,13 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 		}
 		if !server.rateLimiter.allow(envelope.RouteID, len(packet)) {
 			server.rateLimited.Add(1)
+			server.dropped.Add(1)
+			return
+		}
+		// Relay cannot independently authenticate an opaque key message, so all
+		// peer-forwarded packets share the same aggregate budget.
+		if !server.globalLimiter.allow(len(packet)) {
+			server.globalRateLimited.Add(1)
 			server.dropped.Add(1)
 			return
 		}

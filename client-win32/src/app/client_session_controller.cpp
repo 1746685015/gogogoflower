@@ -460,8 +460,18 @@ HRESULT RDSClientSessionController::onInvitation(
 		}
 		else
 		{
-			result = m_viewer.connectUsingTransportStream(
-				m_stream.Get(), connectionString, ParticipantName(m_sessionId));
+			result = m_viewer.setTransportStream(m_stream.Get());
+			if (SUCCEEDED(result))
+			{
+				result = m_viewer.connect(connectionString, ParticipantName(m_sessionId));
+			}
+			else
+			{
+				m_viewer.disconnect();
+				if (result == E_NOINTERFACE || result == E_NOTIMPL
+					|| result == DISP_E_MEMBERNOTFOUND || result == DISP_E_UNKNOWNNAME)
+					result = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+			}
 		}
 	}
 	ClearSensitiveString(&connectionString);

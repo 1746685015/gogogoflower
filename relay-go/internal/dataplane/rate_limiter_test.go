@@ -54,3 +54,25 @@ func TestRouteRateLimiterIsolatesAndBoundsRoutes(t *testing.T) {
 		t.Fatal("idle route buckets were not pruned")
 	}
 }
+
+func TestGlobalRateLimiterEnforcesPacketAndByteBudgets(t *testing.T) {
+	limiter := newGlobalRateLimiter(ServerConfig{
+		GlobalPacketsPerSecond: 2,
+		GlobalBytesPerSecond:   10,
+		GlobalPacketBurst:      2,
+		GlobalByteBurst:        10,
+	})
+	currentTime := time.Unix(3000, 0)
+	limiter.now = func() time.Time { return currentTime }
+	if !limiter.allow(6) || limiter.allow(5) || !limiter.allow(4) {
+		t.Fatal("aggregate byte limit did not retain the unused packet token")
+	}
+	currentTime = currentTime.Add(500 * time.Millisecond)
+	if !limiter.allow(1) || limiter.allow(1) {
+		t.Fatal("aggregate packet limit did not apply with byte tokens still available")
+	}
+	currentTime = currentTime.Add(time.Second)
+	if !limiter.allow(10) {
+		t.Fatal("aggregate burst did not refill")
+	}
+}

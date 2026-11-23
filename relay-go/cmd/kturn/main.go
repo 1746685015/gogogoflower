@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"log"
@@ -59,6 +60,11 @@ func main() {
 		"data-public-address",
 		envString("KTURN_DATA_PUBLIC_ADDRESS", ""),
 		"UDP host:port advertised to endpoints, defaults to a non-wildcard data listener",
+	)
+	healthAddress := flag.String(
+		"health-address",
+		envString("KTURN_HEALTH_ADDRESS", ""),
+		"optional loopback IP:port for local health and aggregate statistics",
 	)
 	maximumPayload := flag.Uint(
 		"max-payload",
@@ -185,9 +191,33 @@ func main() {
 		envInt("KTURN_DATA_BYTE_BURST", defaultDataByteBurst),
 		"maximum UDP byte burst for one route",
 	)
+	dataGlobalPacketsPerSecond := flag.Int(
+		"data-global-max-packets-per-second",
+		envInt("KTURN_DATA_GLOBAL_MAX_PACKETS_PER_SECOND", dataplane.DefaultGlobalPacketsPerSecond),
+		"maximum sustained peer-forwarded UDP packets per second across all routes",
+	)
+	dataGlobalBytesPerSecond := flag.Int(
+		"data-global-max-bytes-per-second",
+		envInt("KTURN_DATA_GLOBAL_MAX_BYTES_PER_SECOND", dataplane.DefaultGlobalBytesPerSecond),
+		"maximum sustained peer-forwarded UDP bytes per second across all routes, including the envelope",
+	)
+	dataGlobalPacketBurst := flag.Int(
+		"data-global-packet-burst",
+		envInt("KTURN_DATA_GLOBAL_PACKET_BURST", dataplane.DefaultGlobalPacketBurst),
+		"maximum peer-forwarded UDP packet burst across all routes",
+	)
+	dataGlobalByteBurst := flag.Int(
+		"data-global-byte-burst",
+		envInt("KTURN_DATA_GLOBAL_BYTE_BURST", dataplane.DefaultGlobalByteBurst),
+		"maximum peer-forwarded UDP byte burst across all routes, including the envelope",
+	)
 	flag.Parse()
 
 	logger := log.New(os.Stdout, "kturn ", log.Ldate|log.Ltime|log.LUTC)
+	healthEndpoint, err := parseHealthAddress(*healthAddress)
+	if err != nil {
+		logger.Fatalf("health address configuration error: %v", err)
+	}
 	advertisedAddress, err := advertisedDataAddress(*dataAddress, *dataPublicAddress)
 	if err != nil {
 		logger.Fatalf("UDP address configuration error: %v", err)
@@ -210,6 +240,10 @@ func main() {
 			MaximumBytesPerSecond:   *dataMaximumBytesPerSecond,
 			PacketBurst:             *dataPacketBurst,
 			ByteBurst:               *dataByteBurst,
+			GlobalPacketsPerSecond:  *dataGlobalPacketsPerSecond,
+			GlobalBytesPerSecond:    *dataGlobalBytesPerSecond,
+			GlobalPacketBurst:       *dataGlobalPacketBurst,
+			GlobalByteBurst:         *dataGlobalByteBurst,
 		},
 	)
 	if err != nil {
@@ -260,22 +294,39 @@ func main() {
 	if tlsConfig == nil {
 		logger.Print("test-only plaintext control listener enabled on loopback")
 	}
-	errorsChannel := make(chan error, 2)
+	logger.Printf("starting instance %s", rand.Text())
+	var healthListener net.Listener
+	serverCount := 2
+	if healthEndpoint != nil {
+		healthListener, err = net.ListenTCP("tcp", healthEndpoint)
+		if err != nil {
+			logger.Fatalf("listen for local health queries: %v", err)
+		}
+		serverCount++
+	}
+	errorsChannel := make(chan error, serverCount)
 	go func() {
 		errorsChannel <- controlServer.ListenAndServe(ctx)
 	}()
 	go func() {
 		errorsChannel <- dataServer.Serve(ctx, udpConnection)
 	}()
-
-	firstError := <-errorsChannel
-	cancel()
-	secondError := <-errorsChannel
-	if firstError != nil {
-		logger.Fatalf("kturn stopped with error: %v", firstError)
+	if healthListener != nil {
+		logger.Printf("health listening on %s", healthListener.Addr())
+		go func() {
+			errorsChannel <- serveHealth(ctx, healthListener, controlServer, dataServer)
+		}()
 	}
-	if secondError != nil {
-		logger.Fatalf("kturn stopped with error: %v", secondError)
+
+	serveError := <-errorsChannel
+	cancel()
+	for remaining := serverCount - 1; remaining > 0; remaining-- {
+		if err := <-errorsChannel; serveError == nil {
+			serveError = err
+		}
+	}
+	if serveError != nil {
+		logger.Fatalf("kturn stopped with error: %v", serveError)
 	}
 	logger.Print("kturn stopped")
 }

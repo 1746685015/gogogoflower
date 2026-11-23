@@ -24,6 +24,7 @@ public:
 	~RDSSharingProbe();
 
 	HRESULT init();
+	HRESULT checkTransportStreamSupport() const;
 	HRESULT open();
 	HRESULT createInvitation(std::wstring *connectionString);
 	HRESULT createInvitation(

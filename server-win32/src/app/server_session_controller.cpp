@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cwchar>
 #include <iomanip>
@@ -40,6 +41,23 @@ namespace
 constexpr unsigned long DEFAULT_CONTROL_LEASE_SECONDS = 300;
 constexpr unsigned long MAXIMUM_CONTROL_LEASE_SECONDS = 3600;
 constexpr std::uint64_t KEY_EXCHANGE_REQUEST_ID = 1;
+constexpr std::size_t MAXIMUM_RECORDED_TASK_IDS = 4096U;
+
+HRESULT RejectTaskRequest(
+	remote::RDSRelayConnection *connection,
+	remote::RDSRelayMessageType replyType,
+	const remote::RDSRelaySessionId &sessionId,
+	std::uint64_t requestId,
+	const wchar_t *reason,
+	std::wstring *status)
+{
+	std::vector<std::uint8_t> payload;
+	if (remote::EncodeTaskText(reason, &payload) != remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
+		return E_UNEXPECTED;
+	const int result = connection->sendTaskMessage(replyType, requestId, sessionId, payload);
+	*status = std::wstring(L"Task rejected: ") + reason + L".";
+	return result == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(result);
+}
 
 std::wstring ChooseDiagnosticMaterial(HWND owner)
 {
@@ -254,6 +272,7 @@ RDSServerSessionController::RDSServerSessionController()
 	, m_controlLeaseDuration(ControlLeaseDuration())
 	, m_controlLeaseExpires()
 	, m_commandRunner()
+	, m_executionApprovalPending(false)
 	, m_screenRecorder()
 	, m_commandWorker()
 	, m_commandCancelRequested(false)
@@ -286,7 +305,20 @@ HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 	if (!LoadLoopbackBackend(&m_loopback))
 		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
+	return S_OK;
+}
+
+HRESULT RDSServerSessionController::ensureSharingOpen()
+{
+	if (m_sharing.isOpen())
+		return S_OK;
 	HRESULT result = m_sharing.init();
+	if (SUCCEEDED(result) && !m_loopback)
+	{
+		result = m_sharing.checkTransportStreamSupport();
+		if (result == E_NOINTERFACE)
+			return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+	}
 	if (SUCCEEDED(result))
 		result = m_sharing.open();
 	return result;
@@ -311,7 +343,10 @@ HRESULT RDSServerSessionController::onPaired(
 	RDSTransportReadiness readiness;
 	if (!readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole))
 		return E_INVALIDARG;
-	return openParticipant(connection, sessionId, nullptr, readiness);
+	const HRESULT result = openParticipant(connection, sessionId, nullptr, readiness);
+	if (FAILED(result))
+		connection->closeSession(sessionId);
+	return result;
 }
 
 HRESULT RDSServerSessionController::openParticipant(
@@ -327,13 +362,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (kcpSession && kcpSession->state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
-	HRESULT result = S_OK;
-	if (!m_sharing.isOpen())
-	{
-		result = m_sharing.init();
-		if (SUCCEEDED(result))
-			result = m_sharing.open();
-	}
+	HRESULT result = ensureSharingOpen();
 	if (FAILED(result))
 		return result;
 	m_connection = connection;
@@ -652,7 +681,9 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		if (FAILED(result))
 		{
 			m_connection->closeSession(sessionId);
-			*status = ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
+			*status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+				? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
+				: ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
 			return S_OK;
 		}
 		m_participants.at(sessionId).peerFingerprint = fingerprint;
@@ -1096,12 +1127,13 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (DecodeTerminalOpen(payload, &timeoutSeconds)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		if (!m_seenTaskIds[sessionId].insert(requestId).second)
-			return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
-		bool busy = false;
+		if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
+			return RejectTaskRequest(connection, RDSRelayMessageType::TerminalRejectRelayMessageType,
+				sessionId, requestId, reason, status);
+		bool busy = m_executionApprovalPending;
 		{
 			std::lock_guard<std::mutex> commandLock(m_commandMutex);
-			busy = m_commandActive;
+			busy = busy || m_commandActive;
 		}
 		{
 			std::lock_guard<std::mutex> terminalLock(m_terminalMutex);
@@ -1123,12 +1155,9 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			L"command shell for up to " + std::to_wstring(timeoutSeconds)
 			+ L" seconds. Every input remains visible in the task status and can be "
 				L"interrupted; content is not written to the audit log. Approve?";
-		const bool approved = AutoApproveTasks()
-			|| MessageBoxW(
-				GetParent(m_sessionHost),
-				prompt.c_str(),
-				L"Approve interactive terminal",
-				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		const bool approved = confirmExecution(prompt, L"Approve interactive terminal");
+		if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
+			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 		if (!approved)
 		{
 			std::vector<std::uint8_t> reason;
@@ -1199,8 +1228,9 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (DecodeDiagnosticRequest(payload, &categories)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		if (!m_seenTaskIds[sessionId].insert(requestId).second)
-			return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+		if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
+			return RejectTaskRequest(connection, RDSRelayMessageType::TaskErrorRelayMessageType,
+				sessionId, requestId, reason, status);
 		const bool approved = AutoApproveTasks()
 			|| MessageBoxW(
 				GetParent(m_sessionHost),
@@ -1295,17 +1325,9 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	if (DecodeCommandOffer(payload, &offer)
 		!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-	if (!m_seenTaskIds[sessionId].insert(requestId).second)
-	{
-		std::vector<std::uint8_t> reason;
-		EncodeTaskText(L"duplicate request ID", &reason);
-		connection->sendTaskMessage(
-			RDSRelayMessageType::CommandRejectRelayMessageType,
-			requestId,
-			sessionId,
-			reason);
-		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
-	}
+	if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
+		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
+			sessionId, requestId, reason, status);
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
 		bool terminalActive = false;
@@ -1313,7 +1335,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			std::lock_guard<std::mutex> terminalLock(m_terminalMutex);
 			terminalActive = m_terminalActive;
 		}
-		if (m_commandActive || terminalActive)
+		if (m_executionApprovalPending || m_commandActive || terminalActive)
 		{
 			std::vector<std::uint8_t> reason;
 			EncodeTaskText(L"another command task is active", &reason);
@@ -1332,12 +1354,9 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		+ L"\n\nRun it for at most "
 		+ std::to_wstring(offer.timeoutSeconds)
 		+ L" seconds? The result will be audited.";
-	const bool approved = AutoApproveTasks()
-		|| MessageBoxW(
-			GetParent(m_sessionHost),
-			prompt.c_str(),
-			L"Approve remote command",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+	const bool approved = confirmExecution(prompt, L"Approve remote command");
+	if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
+		return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 	if (!approved)
 	{
 		std::vector<std::uint8_t> reason;
@@ -1390,6 +1409,31 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	}
 	*status = L"Command task approved and visibly running in the task channel.";
 	return S_OK;
+}
+
+const wchar_t *RDSServerSessionController::recordTaskRequest(
+	const RDSRelaySessionId &sessionId,
+	std::uint64_t requestId)
+{
+	auto &seen = m_seenTaskIds[sessionId];
+	if (seen.find(requestId) != seen.end())
+		return L"duplicate request ID";
+	if (seen.size() >= MAXIMUM_RECORDED_TASK_IDS)
+		return L"session task limit reached; pair again for new tasks";
+	seen.insert(requestId);
+	return nullptr;
+}
+
+bool RDSServerSessionController::confirmExecution(const std::wstring &prompt, const wchar_t *title)
+{
+	if (AutoApproveTasks())
+		return true;
+	// The modal message loop can dispatch requests from another Viewer before this prompt returns.
+	m_executionApprovalPending = true;
+	const bool approved = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), title,
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+	m_executionApprovalPending = false;
+	return approved;
 }
 
 void RDSServerSessionController::runCommandTask(
@@ -1835,7 +1879,8 @@ bool RDSServerSessionController::supportsApplicationAction(
 		|| action == RDSApplicationAction::RefreshSharedDisplayApplicationAction
 		|| action == RDSApplicationAction::ToggleRecordingApplicationAction
 		|| action == RDSApplicationAction::OfferBackupApplicationAction
-		|| action == RDSApplicationAction::CancelFileTasksApplicationAction;
+		|| action == RDSApplicationAction::CancelFileTasksApplicationAction
+		|| action == RDSApplicationAction::CancelExecutionApplicationAction;
 }
 
 HRESULT RDSServerSessionController::performApplicationAction(
@@ -1846,6 +1891,28 @@ HRESULT RDSServerSessionController::performApplicationAction(
 	UNREFERENCED_PARAMETER(argument);
 	if (status == nullptr)
 		return E_POINTER;
+	if (action == RDSApplicationAction::CancelExecutionApplicationAction)
+	{
+		bool stopping = false;
+		{
+			std::lock_guard<std::mutex> lock(m_commandMutex);
+			if (m_commandActive && m_commandCanReply.load())
+			{
+				m_commandCancelRequested.store(true);
+				stopping = true;
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_terminalMutex);
+			if (m_terminalActive && m_terminalCanReply.load())
+			{
+				m_terminalCancelRequested.store(true);
+				stopping = true;
+			}
+		}
+		*status = stopping ? L"Stopping the active command or terminal." : L"No active command or terminal.";
+		return S_OK;
+	}
 	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
 	{
 		for (auto &participant : m_participants)
@@ -1902,7 +1969,9 @@ HRESULT RDSServerSessionController::performApplicationAction(
 				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		RECT bounds = {};
-		HRESULT result = m_sharing.getSharedDesktopRect(&bounds);
+		HRESULT result = ensureSharingOpen();
+		if (SUCCEEDED(result))
+			result = m_sharing.getSharedDesktopRect(&bounds);
 		if (FAILED(result))
 			return result;
 		result = m_screenRecorder.start(argument, bounds);
@@ -1920,9 +1989,17 @@ HRESULT RDSServerSessionController::performApplicationAction(
 	std::wstring display;
 	HRESULT result = E_NOTIMPL;
 	if (action == RDSApplicationAction::CycleSharedDisplayApplicationAction)
-		result = m_sharing.selectNextSharedDisplay(&display);
+	{
+		result = ensureSharingOpen();
+		if (SUCCEEDED(result))
+			result = m_sharing.selectNextSharedDisplay(&display);
+	}
 	else if (action == RDSApplicationAction::RefreshSharedDisplayApplicationAction)
+	{
+		if (!m_sharing.isOpen())
+			return S_FALSE;
 		result = m_sharing.refreshSharedDisplay(&display);
+	}
 	if (FAILED(result))
 		return result;
 	*status = L"Shared desktop region: " + display + L".";
