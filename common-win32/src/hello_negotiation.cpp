@@ -262,9 +262,21 @@ RDSHelloNegotiationResult ValidateHelloResponse(
 	std::uint32_t offeredMaximumPayload,
 	std::uint32_t *negotiatedMaximumPayload)
 {
-	if (negotiatedMaximumPayload == nullptr)
+	std::uint64_t capabilities = 0;
+	return ValidateHelloResponse(payload, expectedNonce, offeredMaximumPayload, negotiatedMaximumPayload, &capabilities);
+}
+
+RDSHelloNegotiationResult ValidateHelloResponse(
+	const std::vector<std::uint8_t> &payload,
+	const std::string &expectedNonce,
+	std::uint32_t offeredMaximumPayload,
+	std::uint32_t *negotiatedMaximumPayload,
+	std::uint64_t *negotiatedCapabilities)
+{
+	if (negotiatedMaximumPayload == nullptr || negotiatedCapabilities == nullptr)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	*negotiatedMaximumPayload = 0;
+	*negotiatedCapabilities = 0;
 	if (!IsValidNonce(expectedNonce) || offeredMaximumPayload == 0)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	const std::string text(payload.begin(), payload.end());
@@ -291,6 +303,7 @@ RDSHelloNegotiationResult ValidateHelloResponse(
 		return RDSHelloNegotiationResult::PayloadLimitHelloNegotiationResult;
 	}
 	*negotiatedMaximumPayload = static_cast<std::uint32_t>(response.maximumPayload);
+	*negotiatedCapabilities = response.capabilities;
 	return RDSHelloNegotiationResult::SuccessHelloNegotiationResult;
 }
 }

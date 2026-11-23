@@ -33,7 +33,7 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 1 | REGISTER | Server → Relay | JSON `{"Token":"...","ExpiresInSeconds":300,"MaximumUses":1}`；已注册 Server 可发送新令牌完成原子轮换 |
 | 2 | REGISTER_OK | Relay → Server | 空 |
 | 3 | CONNECT | Client → Relay | JSON `{"Token":"..."}`；不得自行声明有效期或使用次数 |
-| 4 | PAIR_OK | Relay → 两端 | 空；session ID 在头中 |
+| 4 | PAIR_OK | Relay → 两端 | session ID 在头中；可选 1 字节 RDP 后端 |
 | 5 | PAIR_FAILED | Relay → Client | 错误 JSON |
 | 6 | PING | Endpoint → Relay | 空 |
 | 7 | PONG | Relay → Endpoint | 空 |
@@ -99,6 +99,9 @@ protocol version 2。这样新增能力不会改变 36 字节固定头，同时�
 | 10 | `DATA_LEASE` | 控制心跳续租当前 KCP route，双方更新有效期 |
 | 11 | `LOOPBACK_BRIDGE` | 支持受限 invitation 改写与本地 TCP bridge |
 | 12 | `KEY_ROTATION` | 支持会话内双向 traffic-key 更新与认证确认 |
+| 13 | `BACKEND_AGREEMENT` | 支持由 Relay 在 `PAIR_OK` 选择 RDP 后端 |
+| 14 | `BACKEND_DIRECT` | 当前连接允许 Direct COM |
+| 15 | `BACKEND_LOOPBACK` | 当前连接允许 Loopback |
 
 端点必须至少提供 bits 2、3、4、7、8，三个程序需同步升级。普通 Relay 配对要求双方提供 `TLS_TCP_FALLBACK`；配置 UDP data
 registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有的 `TLS_TCP_FALLBACK`；无共同 transport
@@ -106,11 +109,15 @@ registry 的 kturn 优先选择双方共有的 `KCP_DATA`，否则选择共有�
 未定义 bit 不会被 Relay 回显；当前 JSON schema 不允许
 未知字段，新增字段必须提升 application version 或先定义兼容规则。
 
+双方都提供 bit 13 时，Relay 在共有后端中优先选 Direct COM。`PAIR_OK` 的后端字节 `1` 为 Direct COM，
+`2` 为 Loopback。没有共同后端时返回 `INCOMPATIBLE_BACKEND`，配对令牌保持可用。任一端或 Relay 版本
+缺少该扩展时沿用空 payload，两端需使用相同的本地后端设置。旧 bit 2、11 继续用于基础兼容性。
+
 ### 受控 TLS/TCP 降级
 
 仅已有 KCP route 且双方均允许 TLS/TCP 与 restart 时接受 `TRANSPORT_RESTART`，每个会话链只允许一次。
 端点先停止旧 KCP/COM stream；Relay 原子替换 session ID、撤销旧 UDP route，并在双方新 `PAIR_OK`
-之前发送 `SESSION_RESET`。同一 Viewer 的转发与重建串行，其他 Viewer 独立。旧 session 消息全部拒绝。
+之前发送 `SESSION_RESET`，保持原 RDP 后端。同一 Viewer 的转发与重建串行，其他 Viewer 独立。旧 session 消息全部拒绝。
 两端清理旧权限/任务，新 Viewer 重新经过认证和 `VIEWER_READY/STREAMING`，控制权必须重新批准。
 恢复等待有 15 秒上限；强制 KCP 或协商拒绝则关闭该 Viewer。此过程会重建桌面会话，不保证无感迁移。
 
@@ -152,7 +159,7 @@ type 6/7 为 AEAD 保护的 `KEY_UPDATE`/`KEY_UPDATE_ACK`。每个方向以当�
 旧接收 epoch 最多保留三秒，跨 epoch 仍保持 sequence 单调且拒绝重放。更新每 250 ms 重试，15 秒失败关闭。
 具体向量和边界见 `key_exchange_tests`、`kcp_channel_tests` 与 ADR-007。
 
-KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=1(1)、Direct COM backend=1(1)、
+KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=1(1)、RDP 流类型=1(1)、
 发送方 role(1)、保留零(1)、key epoch(2)、保留零(2)、generation(8)、session(16)、route(16)。整数均为网络序。
 双方必须同时满足本地激活和对端上下文匹配，Server 才创建 invitation，Client 才调用 Viewer Connect。
 重复匹配消息不重置状态；错误角色、旧 generation/epoch、跨 session/route 或错误长度均拒绝。等待上限 15 秒，

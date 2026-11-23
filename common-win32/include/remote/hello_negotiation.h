@@ -29,6 +29,9 @@ constexpr std::uint64_t HELLO_CAPABILITY_TRANSPORT_RESTART = 1ULL << 9U;
 constexpr std::uint64_t HELLO_CAPABILITY_DATA_LEASE = 1ULL << 10U;
 constexpr std::uint64_t HELLO_CAPABILITY_LOOPBACK_BRIDGE = 1ULL << 11U;
 constexpr std::uint64_t HELLO_CAPABILITY_KEY_ROTATION = 1ULL << 12U;
+constexpr std::uint64_t HELLO_CAPABILITY_BACKEND_AGREEMENT = 1ULL << 13U;
+constexpr std::uint64_t HELLO_CAPABILITY_BACKEND_DIRECT = 1ULL << 14U;
+constexpr std::uint64_t HELLO_CAPABILITY_BACKEND_LOOPBACK = 1ULL << 15U;
 constexpr std::uint64_t HELLO_ENDPOINT_CAPABILITIES =
 	HELLO_CAPABILITY_KCP_DATA | HELLO_CAPABILITY_TLS_TCP_FALLBACK
 	| HELLO_CAPABILITY_DIRECT_STREAM | HELLO_CAPABILITY_E2E_AEAD
@@ -67,6 +70,12 @@ RDSHelloNegotiationResult ValidateHelloResponse(
 	const std::string &expectedNonce,
 	std::uint32_t offeredMaximumPayload,
 	std::uint32_t *negotiatedMaximumPayload);
+RDSHelloNegotiationResult ValidateHelloResponse(
+	const std::vector<std::uint8_t> &payload,
+	const std::string &expectedNonce,
+	std::uint32_t offeredMaximumPayload,
+	std::uint32_t *negotiatedMaximumPayload,
+	std::uint64_t *negotiatedCapabilities);
 }
 
 #endif // REMOTE_HELLO_NEGOTIATION_H_

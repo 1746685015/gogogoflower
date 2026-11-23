@@ -263,7 +263,6 @@ RDSServerSessionController::RDSServerSessionController()
 	: m_sessionHost(nullptr)
 	, m_connection(nullptr)
 	, m_sharing()
-	, m_loopback(false)
 	, m_participants()
 	, m_pendingSecureSessions()
 	, m_pendingTransports()
@@ -302,18 +301,14 @@ HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 {
 	if (sessionHost == nullptr)
 		return E_INVALIDARG;
-	if (!LoadLoopbackBackend(&m_loopback))
-		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
 	return S_OK;
 }
 
-HRESULT RDSServerSessionController::ensureSharingOpen()
+HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 {
-	if (m_sharing.isOpen())
-		return S_OK;
 	HRESULT result = m_sharing.init();
-	if (SUCCEEDED(result) && !m_loopback)
+	if (SUCCEEDED(result) && directRequested)
 	{
 		result = m_sharing.checkTransportStreamSupport();
 		if (result == E_NOINTERFACE)
@@ -326,7 +321,8 @@ HRESULT RDSServerSessionController::ensureSharingOpen()
 
 HRESULT RDSServerSessionController::onPaired(
 	RDSRelayConnection *connection,
-	const RDSRelaySessionId &sessionId)
+	const RDSRelaySessionId &sessionId,
+	RDSRdpBackend backend)
 {
 	if (connection == nullptr || sessionId == RDSRelaySessionId())
 		return E_INVALIDARG;
@@ -337,13 +333,17 @@ HRESULT RDSServerSessionController::onPaired(
 	if (m_pendingTransports.find(sessionId) != m_pendingTransports.end())
 		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
 	m_connection = connection;
+	const bool loopback = backend == RDSRdpBackend::LoopbackRdpBackend;
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending != m_pendingSecureSessions.end())
+	{
+		pending->second.loopback = loopback;
 		return beginKeyExchange(connection, sessionId, &pending->second);
+	}
 	RDSTransportReadiness readiness;
 	if (!readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole))
 		return E_INVALIDARG;
-	const HRESULT result = openParticipant(connection, sessionId, nullptr, readiness);
+	const HRESULT result = openParticipant(connection, sessionId, nullptr, readiness, loopback);
 	if (FAILED(result))
 		connection->closeSession(sessionId);
 	return result;
@@ -353,7 +353,8 @@ HRESULT RDSServerSessionController::openParticipant(
 	RDSRelayConnection *connection,
 	const RDSRelaySessionId &sessionId,
 	std::unique_ptr<RDSKcpUdpSession> kcpSession,
-	const RDSTransportReadiness &readiness)
+	const RDSTransportReadiness &readiness,
+	bool loopback)
 {
 	if (connection == nullptr || sessionId == RDSRelaySessionId())
 		return E_INVALIDARG;
@@ -362,7 +363,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (kcpSession && kcpSession->state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
-	HRESULT result = ensureSharingOpen();
+	HRESULT result = ensureSharingOpen(!loopback);
 	if (FAILED(result))
 		return result;
 	m_connection = connection;
@@ -377,7 +378,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	result = m_sharing.createInvitation(participantName, &connectionString);
 	std::uint16_t localPort = 0;
 	std::wstring localAddress;
-	if (SUCCEEDED(result) && m_loopback)
+	if (SUCCEEDED(result) && loopback)
 		result = GetInvitationTcpEndpoint(connectionString, &localAddress, &localPort);
 	if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
 		result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -407,7 +408,7 @@ HRESULT RDSServerSessionController::openParticipant(
 		result = E_OUTOFMEMORY;
 	if (SUCCEEDED(result))
 	{
-		if (m_loopback)
+		if (loopback)
 		{
 			participant.bridge = std::make_unique<RDSLoopbackBridge>();
 			result = participant.bridge->connect(participant.stream.Get(), localAddress, localPort);
@@ -633,6 +634,7 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 		return HRESULT_FROM_WIN32(startResult);
 	transport.session = std::move(session);
 	transport.peerFingerprint = peerFingerprint;
+	transport.loopback = pending->second.loopback;
 	m_pendingTransports.emplace(sessionId, std::move(transport));
 	m_pendingSecureSessions.erase(pending);
 	*status = L"Device identity verified; waiting for both authenticated KCP transports before RDP startup.";
@@ -675,14 +677,15 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 			continue;
 		const std::wstring fingerprint = transport.peerFingerprint;
 		const RDSTransportReadiness readiness = transport.readiness;
+		const bool loopback = transport.loopback;
 		auto session = std::move(transport.session);
 		m_pendingTransports.erase(pending);
-		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness);
+		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness, loopback);
 		if (FAILED(result))
 		{
 			m_connection->closeSession(sessionId);
 			*status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-				? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
+				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
 				: ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
 			return S_OK;
 		}
@@ -1969,7 +1972,7 @@ HRESULT RDSServerSessionController::performApplicationAction(
 				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		RECT bounds = {};
-		HRESULT result = ensureSharingOpen();
+		HRESULT result = ensureSharingOpen(false);
 		if (SUCCEEDED(result))
 			result = m_sharing.getSharedDesktopRect(&bounds);
 		if (FAILED(result))
@@ -1990,7 +1993,7 @@ HRESULT RDSServerSessionController::performApplicationAction(
 	HRESULT result = E_NOTIMPL;
 	if (action == RDSApplicationAction::CycleSharedDisplayApplicationAction)
 	{
-		result = ensureSharingOpen();
+		result = ensureSharingOpen(false);
 		if (SUCCEEDED(result))
 			result = m_sharing.selectNextSharedDisplay(&display);
 	}

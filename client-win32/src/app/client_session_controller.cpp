@@ -187,15 +187,14 @@ HRESULT RDSClientSessionController::initialize(HWND sessionHost)
 {
 	if (sessionHost == nullptr)
 		return E_INVALIDARG;
-	if (!LoadLoopbackBackend(&m_loopback))
-		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
 	return S_OK;
 }
 
 HRESULT RDSClientSessionController::onPaired(
 	RDSRelayConnection *connection,
-	const RDSRelaySessionId &sessionId)
+	const RDSRelaySessionId &sessionId,
+	RDSRdpBackend backend)
 {
 	if (connection == nullptr || m_sessionHost == nullptr)
 		return E_INVALIDARG;
@@ -205,6 +204,7 @@ HRESULT RDSClientSessionController::onPaired(
 	stop();
 	m_connection = connection;
 	m_sessionId = sessionId;
+	m_loopback = backend == RDSRdpBackend::LoopbackRdpBackend;
 	m_fileTasks.initialize(GetParent(m_sessionHost), connection, sessionId);
 	if (hasDataOffer)
 	{

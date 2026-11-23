@@ -48,6 +48,59 @@ constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
 constexpr unsigned long DEFAULT_PAIRING_TOKEN_MAXIMUM_USES = 1;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_USES = 8;
 
+std::uint64_t BackendCapabilities(remote::RDSRdpBackendPolicy policy)
+{
+	using remote::RDSRdpBackendPolicy;
+	switch (policy)
+	{
+	case RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy:
+		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_DIRECT;
+	case RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy:
+		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_LOOPBACK;
+	case RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy:
+		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_DIRECT
+			| remote::HELLO_CAPABILITY_BACKEND_LOOPBACK;
+	default:
+		return 0;
+	}
+}
+
+bool GetPairedBackend(
+	const std::vector<std::uint8_t> &payload,
+	remote::RDSRdpBackendPolicy policy,
+	std::uint64_t negotiatedCapabilities,
+	remote::RDSRdpBackend *backend)
+{
+	using remote::RDSRdpBackend;
+	using remote::RDSRdpBackendPolicy;
+	if (payload.empty())
+	{
+		// Older peers keep the explicitly configured backend on a legacy pair.
+		switch (policy)
+		{
+		case RDSRdpBackendPolicy::LegacyRdpBackendPolicy:
+			*backend = RDSRdpBackend::UnspecifiedRdpBackend;
+			break;
+		case RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy:
+			*backend = RDSRdpBackend::LoopbackRdpBackend;
+			break;
+		default:
+			*backend = RDSRdpBackend::DirectRdpBackend;
+			break;
+		}
+		return true;
+	}
+	if (payload.size() != 1 || (negotiatedCapabilities & remote::HELLO_CAPABILITY_BACKEND_AGREEMENT) == 0)
+		return false;
+	const auto selected = static_cast<RDSRdpBackend>(payload[0]);
+	const std::uint64_t needed = selected == RDSRdpBackend::DirectRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_DIRECT
+		: selected == RDSRdpBackend::LoopbackRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_LOOPBACK : 0;
+	if (needed == 0 || (negotiatedCapabilities & BackendCapabilities(policy) & needed) == 0)
+		return false;
+	*backend = selected;
+	return true;
+}
+
 bool IsRetryableRelayNetworkError(int errorCode)
 {
 	switch (errorCode)
@@ -283,6 +336,7 @@ RDSRelayEvent::RDSRelayEvent()
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
 	, retryableConnectionLoss(false)
+	, rdpBackend(RDSRdpBackend::UnspecifiedRdpBackend)
 {
 }
 
@@ -297,6 +351,7 @@ RDSRelayEvent::RDSRelayEvent(
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
 	, retryableConnectionLoss(false)
+	, rdpBackend(RDSRdpBackend::UnspecifiedRdpBackend)
 
 {
 }
@@ -313,6 +368,7 @@ RDSRelayEvent::RDSRelayEvent(
 	, errorCode(ERROR_SUCCESS)
 	, stageCompleted(false)
 	, retryableConnectionLoss(false)
+	, rdpBackend(RDSRdpBackend::UnspecifiedRdpBackend)
 {
 }
 
@@ -338,7 +394,8 @@ public:
 		RDSRelayRole role,
 		const std::wstring &host,
 		std::uint16_t port,
-		const std::wstring &token);
+		const std::wstring &token,
+		RDSRdpBackendPolicy backendPolicy);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(
@@ -404,6 +461,13 @@ private:
 		const std::wstring &message,
 		int errorCode = ERROR_SUCCESS,
 		const RDSRelaySessionId &sessionId = RDSRelaySessionId());
+	void completeStage(
+		RDSRelayConnectionStage stage,
+		RDSRelayEventType type,
+		const std::wstring &message,
+		int errorCode,
+		const RDSRelaySessionId &sessionId,
+		RDSRdpBackend backend);
 
 	IRDSRelayConnectionObserver *m_observer;
 	std::atomic<bool> m_running;
@@ -415,11 +479,13 @@ private:
 	std::thread m_worker;
 	RDSRelayRole m_role;
 	RDSTransportMode m_transportMode;
+	RDSRdpBackendPolicy m_backendPolicy;
 	std::wstring m_host;
 	std::uint16_t m_port;
 	std::wstring m_token;
 	std::string m_helloNonce;
 	std::uint64_t m_helloRequestId;
+	std::uint64_t m_negotiatedCapabilities;
 	std::atomic<std::uint32_t> m_maximumPayload;
 	RDSTlsClientOptions m_tlsOptions;
 	RDSTlsClientStream m_tlsStream;
@@ -450,11 +516,13 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_worker()
 	, m_role(RDSRelayRole::ClientRelayRole)
 	, m_transportMode(RDSTransportMode::AutomaticTransportMode)
+	, m_backendPolicy(RDSRdpBackendPolicy::LegacyRdpBackendPolicy)
 	, m_host()
 	, m_port(0)
 	, m_token()
 	, m_helloNonce()
 	, m_helloRequestId(0)
+	, m_negotiatedCapabilities(0)
 	, m_maximumPayload(RELAY_DEFAULT_MAXIMUM_PAYLOAD)
 	, m_tlsOptions()
 	, m_tlsStream()
@@ -483,7 +551,8 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	RDSRelayRole role,
 	const std::wstring &host,
 	std::uint16_t port,
-	const std::wstring &token)
+	const std::wstring &token,
+	RDSRdpBackendPolicy backendPolicy)
 {
 	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidPairingToken(token))
 		return ERROR_INVALID_PARAMETER;
@@ -506,12 +575,14 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 
 	m_role = role;
 	m_transportMode = transportMode;
+	m_backendPolicy = backendPolicy;
 	m_host = host;
 	m_port = port;
 	ClearSensitiveString(&m_token);
 	m_token = token;
 	ClearSensitiveUtf8String(&m_helloNonce);
 	m_helloRequestId = 0;
+	m_negotiatedCapabilities = 0;
 	m_maximumPayload.store(RELAY_DEFAULT_MAXIMUM_PAYLOAD);
 	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
@@ -985,7 +1056,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendHello()
 		m_role == RDSRelayRole::ServerRelayRole,
 		utf8Nonce,
 		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
-		TransportCapabilities(m_transportMode),
+		TransportCapabilities(m_transportMode) | BackendCapabilities(m_backendPolicy),
 		&frame.payload) != RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
 	{
 		ClearSensitiveUtf8String(&utf8Nonce);
@@ -1123,7 +1194,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			frame.payload,
 			m_helloNonce,
 			RELAY_DEFAULT_MAXIMUM_PAYLOAD,
-			&negotiatedMaximumPayload)
+			&negotiatedMaximumPayload,
+			&m_negotiatedCapabilities)
 			!= RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
 		{
 			ClearSensitiveUtf8String(&m_helloNonce);
@@ -1167,19 +1239,28 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::PairOkRelayMessageType:
 	{
 		const bool isTlsRestart = m_pendingTlsSessions.erase(frame.sessionId) != 0;
-		if (frame.sessionId == RDSRelaySessionId() || !frame.payload.empty())
+		RDSRdpBackend backend = RDSRdpBackend::UnspecifiedRdpBackend;
+		if (frame.sessionId == RDSRelaySessionId()
+			|| !GetPairedBackend(frame.payload, m_backendPolicy, m_negotiatedCapabilities, &backend))
 			return WSAEPROTONOSUPPORT;
 		if (m_role == RDSRelayRole::ClientRelayRole && m_paired.load() && !isTlsRestart)
 			return WSAEPROTONOSUPPORT;
 		m_sessionId = frame.sessionId;
 		m_paired.store(true);
+		std::wstring message = isTlsRestart
+			? L"[TLS/TCP Fallback] New session paired; control approval is required again."
+			: L"Relay pairing completed.";
+		if (backend == RDSRdpBackend::LoopbackRdpBackend)
+			message += L" RDP backend: Loopback.";
+		else if (backend == RDSRdpBackend::DirectRdpBackend)
+			message += L" RDP backend: Direct COM.";
 		completeStage(
 			RDSRelayConnectionStage::PairedRelayConnectionStage,
 			RDSRelayEventType::PairedRelayEventType,
-			isTlsRestart ? L"[TLS/TCP Fallback] New session paired; control approval is required again."
-				: L"Relay pairing completed.",
+			message,
 			ERROR_SUCCESS,
-			frame.sessionId);
+			frame.sessionId,
+			backend);
 		break;
 	}
 	case RDSRelayMessageType::SessionResetRelayMessageType:
@@ -1465,6 +1546,17 @@ void RDSRelayConnection::RDSRelayConnectionData::completeStage(
 	int errorCode,
 	const RDSRelaySessionId &sessionId)
 {
+	completeStage(stage, type, message, errorCode, sessionId, RDSRdpBackend::UnspecifiedRdpBackend);
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::completeStage(
+	RDSRelayConnectionStage stage,
+	RDSRelayEventType type,
+	const std::wstring &message,
+	int errorCode,
+	const RDSRelaySessionId &sessionId,
+	RDSRdpBackend backend)
+{
 	const auto now = std::chrono::steady_clock::now();
 	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
 		now - m_stageStarted).count();
@@ -1481,6 +1573,7 @@ void RDSRelayConnection::RDSRelayConnectionData::completeStage(
 	event.stageCompleted = true;
 	event.retryableConnectionLoss = type == RDSRelayEventType::DisconnectedRelayEventType
 		&& m_retryableConnectionLoss && !m_stopRequested.load();
+	event.rdpBackend = backend;
 	m_observer->onRelayEvent(event);
 }
 
@@ -1497,7 +1590,17 @@ int RDSRelayConnection::start(
 	std::uint16_t port,
 	const std::wstring &token)
 {
-	return m_data->start(role, host, port, token);
+	return start(role, host, port, token, RDSRdpBackendPolicy::LegacyRdpBackendPolicy);
+}
+
+int RDSRelayConnection::start(
+	RDSRelayRole role,
+	const std::wstring &host,
+	std::uint16_t port,
+	const std::wstring &token,
+	RDSRdpBackendPolicy backendPolicy)
+{
+	return m_data->start(role, host, port, token, backendPolicy);
 }
 
 void RDSRelayConnection::stop()

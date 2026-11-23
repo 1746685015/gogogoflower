@@ -19,6 +19,7 @@ target_compile_options(rdp_host_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(rdp_host_probe PRIVATE remote_rdp_host)
 
 add_executable(remote_server WIN32
+	../common-win32/resources/desktop_compatibility.manifest
 	resources/remote_server.rc
 	src/command/command_task_runner.cpp
 	src/command/command_task_runner.h

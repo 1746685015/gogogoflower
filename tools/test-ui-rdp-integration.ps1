@@ -12,10 +12,21 @@ param(
 	[ValidateRange(0, 3600)]
 	[int]$ControlLeaseSeconds = 0,
 	[switch]$TestTasks,
+	[ValidateSet("auto", "direct", "loopback")]
+	[string]$ServerBackend = "auto",
+	[ValidateSet("auto", "direct", "loopback")]
+	[string]$ClientBackend = "auto",
+	[ValidateSet("direct", "loopback", "")]
+	[string]$ExpectedBackend = "",
+	[switch]$SecondClientLoopback,
 	[string]$EvidenceDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
+if ($SecondClientLoopback -and $ClientCount -ne 2)
+{
+	throw "The Loopback override requires two Clients."
+}
 . (Join-Path $PSScriptRoot "relay-tls-test-helpers.ps1")
 
 Add-Type -TypeDefinition @'
@@ -148,6 +159,11 @@ public static class RDSRdpUiTestNative
 			0x0111,
 			new IntPtr(identifier),
 			button);
+	}
+
+	public static bool SelectMenuItem(IntPtr parent, int identifier)
+	{
+		return PostMessage(parent, 0x0111, new IntPtr(identifier), IntPtr.Zero);
 	}
 
 	public static bool SetControlTextById(IntPtr parent, int identifier, string value)
@@ -382,6 +398,7 @@ try
 			$previousControlLease = $env:RDS_CONTROL_LEASE_SECONDS
 			$previousTaskAutoApprove = $env:RDS_TASK_AUTO_APPROVE
 			$previousPairingTokenMaximumUses = $env:RDS_PAIRING_TOKEN_MAXIMUM_USES
+			$previousBackend = $env:RDS_RDP_BACKEND
 			if ($ControlLeaseSeconds -gt 0)
 			{
 				$env:RDS_CONTROL_LEASE_SECONDS = $ControlLeaseSeconds.ToString()
@@ -393,6 +410,7 @@ try
 			$env:RDS_PAIRING_TOKEN_MAXIMUM_USES = $ClientCount.ToString()
 			try
 			{
+				$env:RDS_RDP_BACKEND = $ServerBackend
 				$serverProcess = Start-Process `
 					-FilePath $serverExecutable `
 					-PassThru `
@@ -400,6 +418,7 @@ try
 			}
 			finally
 			{
+				Restore-RDSEnvironmentVariable -Name "RDS_RDP_BACKEND" -Value $previousBackend
 				if ($null -eq $previousControlLease)
 				{
 					Remove-Item Env:RDS_CONTROL_LEASE_SECONDS -ErrorAction SilentlyContinue
@@ -444,14 +463,29 @@ try
 
 			for ($clientIndex = 1; $clientIndex -le $ClientCount; ++$clientIndex)
 			{
-				$clientProcess = Start-Process `
-					-FilePath $clientExecutable `
-					-PassThru `
-					-WindowStyle $applicationWindowStyle
+				try
+				{
+					$env:RDS_RDP_BACKEND = $ClientBackend
+					$clientProcess = Start-Process -FilePath $clientExecutable -PassThru -WindowStyle $applicationWindowStyle
+				}
+				finally
+				{
+					Restore-RDSEnvironmentVariable -Name "RDS_RDP_BACKEND" -Value $previousBackend
+				}
 				$clientWindow = Wait-RDSWindow -Process $clientProcess
 				$clients += @{
 					Process = $clientProcess
 					Window = $clientWindow
+				}
+				$backend = $ExpectedBackend
+				if ($SecondClientLoopback -and $clientIndex -eq 2)
+				{
+					if (-not [RDSRdpUiTestNative]::SelectMenuItem($clientWindow, 2027) -or
+						-not (Wait-RDSText -Window $clientWindow -Expected "RDP backend: Loopback for the next connection."))
+					{
+						throw "The Client session menu did not select Loopback."
+					}
+					$backend = "loopback"
 				}
 				if (-not [RDSRdpUiTestNative]::SetConnectionFields(
 					$clientWindow,
@@ -475,6 +509,17 @@ try
 				if (-not [RDSRdpUiTestNative]::HasDescendantClass($clientWindow, "AtlAxWin"))
 				{
 					throw "Client $clientIndex did not host the RDP Viewer ActiveX control."
+				}
+				if ($backend)
+				{
+					$expected = if ($backend -eq "direct") { "Direct COM" } else { "Loopback" }
+					foreach ($window in @($serverWindow, $clientWindow))
+					{
+						if (-not ([RDSRdpUiTestNative]::ReadAllText($window).Contains("RDP backend: $expected.")))
+						{
+							throw "Endpoint did not record the negotiated $expected backend."
+						}
+					}
 				}
 			}
 

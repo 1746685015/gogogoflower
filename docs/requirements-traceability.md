@@ -130,6 +130,7 @@
 | 认证 UDP route | Verified on this machine | `data_plane_auth_tests`、Go dataplane tests |
 | 两端 KCP、Relay 只转发 | Verified on this machine | `kcp_channel_tests`、`kcp_udp_session_tests`、ADR-006 |
 | 老师兼容 Loopback 后端 | Verified core | 受限 XML、进程归属、单次回环监听、可取消 pump；真实 RDP 的 TLS/TCP、KCP 和 ACK 超时降级通过 |
+| 每会话 RDP 后端协商 | Verified on this machine | 同一 Server 同时接入 Direct COM 和 Loopback Viewer，控制权切换及任务验证通过；冲突配置拒绝且保留令牌 |
 | 临时 P-256 ECDH 与人工 SAS | Verified core / UI acceptance pending | `key_exchange_tests`、ADR-007 |
 | HKDF 方向密钥与 AES-256-GCM | Verified on this machine | RFC 5869/独立 AEAD 向量、篡改测试 |
 | nonce 唯一性与防重放 | Verified on this machine | reuse、duplicate、out-of-order、old-window tests |

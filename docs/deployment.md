@@ -133,7 +133,7 @@ Windows 7 只用于单独验收 Loopback 兼容性。两端均主动连接中继
    ```
 
 3. 两台自有测试机用同一版本的 `remote_server.exe` 和 `remote_client.exe`，填写中继域名与 TCP 端口 `50031`。
-   使用系统证书校验，保留默认 Direct 后端。两端可先各执行 `$env:RDS_TRANSPORT_MODE = 'kcp'`，再从同一
+   使用系统证书校验，保留默认自动协商后端。两端可先各执行 `$env:RDS_TRANSPORT_MODE = 'kcp'`，再从同一
    PowerShell 启动应用。配对时人工比对首次验证码，确认 Viewer 进入只读 KCP Streaming，再验证被控端批准和撤销键鼠控制。
    另用 `tcp` 重连验证 TCP，再用 `auto` 验证默认配置。`Test-NetConnection 域名 -Port 50031` 只检查 TCP，
    UDP/KCP 以强制 KCP 的实际连接结果为准。

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "remote/data_offer.h"
+#include "remote/rdp_backend.h"
 #include "remote/relay_protocol.h"
 #include "remote/transport_policy.h"
 
@@ -69,6 +70,7 @@ struct RDSRelayEvent
 	int errorCode;
 	bool stageCompleted;
 	bool retryableConnectionLoss;
+	RDSRdpBackend rdpBackend;
 };
 
 class IRDSRelayConnectionObserver
@@ -134,6 +136,12 @@ public:
 		const std::wstring &host,
 		std::uint16_t port,
 		const std::wstring &token);
+	int start(
+		RDSRelayRole role,
+		const std::wstring &host,
+		std::uint16_t port,
+		const std::wstring &token,
+		RDSRdpBackendPolicy backendPolicy);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(

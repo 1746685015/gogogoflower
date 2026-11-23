@@ -104,6 +104,7 @@ type endpoint struct {
 	helloComplete   bool
 	helloRole       string
 	capabilities    uint64
+	rdpBackend      byte // Set under the Client endpoint routeMutex and retained during transport restart.
 	maximumPayload  uint32
 	forwardMutex    sync.Mutex
 	forwardQueue    *forwardQueue
@@ -597,7 +598,9 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 	}()
 	var serverEndpoint *endpoint
 	var useKCP bool
+	var rdpBackend byte
 	errIncompatible := errors.New("paired endpoints do not share a data transport")
+	errBackend := errors.New("endpoints do not share an allowed RDP backend")
 	sessionID, _, err := server.sessions.PairWithValidator(credential.value, currentEndpoint.id, func(serverID uint64) error {
 		serverValue, exists := server.endpoints.Load(serverID)
 		if !exists {
@@ -609,9 +612,24 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 			return errIncompatible
 		}
 		useKCP = common&capabilityKCPData != 0
+		commonBackends := currentEndpoint.capabilities & serverEndpoint.capabilities
+		if commonBackends&capabilityBackendAgreement != 0 {
+			switch {
+			case commonBackends&capabilityBackendDirect != 0:
+				rdpBackend = rdpBackendDirect
+			case commonBackends&capabilityBackendLoopback != 0:
+				rdpBackend = rdpBackendLoopback
+			default:
+				return errBackend
+			}
+		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errBackend) {
+			server.sendPairFailed(currentEndpoint, message.RequestID, "INCOMPATIBLE_BACKEND", err.Error())
+			return nil
+		}
 		if errors.Is(err, errIncompatible) {
 			server.sendPairFailed(currentEndpoint, message.RequestID, "INCOMPATIBLE_CAPABILITY", err.Error())
 			return nil
@@ -632,17 +650,14 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 
 	currentEndpoint.known = true
 	currentEndpoint.sessionAdmitted = true
+	currentEndpoint.rdpBackend = rdpBackend
 	currentEndpoint.paired.Store(true)
 	serverEndpoint.paired.Store(true)
 	if err := serverEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
 		return fmt.Errorf("extend paired server deadline: %w", err)
 	}
 
-	pairMessage := protocol.Message{
-		Type:      protocol.TypePairOK,
-		RequestID: message.RequestID,
-		SessionID: sessionID,
-	}
+	pairMessage := pairResponse(message.RequestID, sessionID, rdpBackend)
 	if useKCP {
 		if err := server.offerDataRoute(serverEndpoint, currentEndpoint, sessionID); err != nil {
 			return fmt.Errorf("offer data route: %w", err)
@@ -759,7 +774,7 @@ func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message 
 			return err
 		}
 	}
-	pair := protocol.Message{Type: protocol.TypePairOK, RequestID: message.RequestID, SessionID: newSessionID}
+	pair := pairResponse(message.RequestID, newSessionID, clientEndpoint.rdpBackend)
 	for _, receiver := range []*endpoint{currentEndpoint, peerEndpoint} {
 		if err := receiver.send(server.config, pair); err != nil {
 			clientEndpoint.close()

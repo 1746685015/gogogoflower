@@ -2,7 +2,7 @@
  * File: transport_readiness.cpp
  * Created by: Codex
  * Created on: 2026-11-09
- * Purpose: Validate the bounded Direct COM/KCP readiness control message.
+ * Purpose: Validate the bounded RDP stream readiness control message.
  * SPDX-License-Identifier: MIT
  */
 
@@ -18,7 +18,7 @@ constexpr char READY_MAGIC[] = "RTR2";
 constexpr char VIEWER_READY_MAGIC[] = "RVR2";
 constexpr char STREAMING_MAGIC[] = "RSS2";
 constexpr std::uint8_t READY_VERSION = 1;
-constexpr std::uint8_t DIRECT_COM_BACKEND = 1;
+constexpr std::uint8_t RDP_STREAM_CONTEXT = 1;
 }
 
 namespace remote
@@ -114,7 +114,7 @@ void RDSTransportReadiness::encodeContext(const char *magic, std::vector<std::ui
 	payload->assign(READY_PAYLOAD_SIZE, 0);
 	std::copy_n(magic, 4U, payload->begin());
 	(*payload)[4] = READY_VERSION;
-	(*payload)[5] = DIRECT_COM_BACKEND;
+	(*payload)[5] = RDP_STREAM_CONTEXT;
 	(*payload)[6] = static_cast<std::uint8_t>(m_role);
 	(*payload)[8] = static_cast<std::uint8_t>(m_keyEpoch >> 8U);
 	(*payload)[9] = static_cast<std::uint8_t>(m_keyEpoch & 0xFFU);
@@ -139,7 +139,7 @@ bool RDSTransportReadiness::matchesPeerContext(
 {
 	if (!m_initialized || hasExpired(std::chrono::steady_clock::now()) || payload.size() != READY_PAYLOAD_SIZE
 		|| !std::equal(magic, magic + 4, payload.begin())
-		|| payload[4] != READY_VERSION || payload[5] != DIRECT_COM_BACKEND
+		|| payload[4] != READY_VERSION || payload[5] != RDP_STREAM_CONTEXT
 		|| payload[7] != 0 || payload[10] != 0 || payload[11] != 0)
 	{
 		return false;

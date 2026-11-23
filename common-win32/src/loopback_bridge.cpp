@@ -393,18 +393,32 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 		m_signals->result.store(result);
 }
 
-bool LoadLoopbackBackend(bool *loopback)
+bool LoadRdpBackendPolicy(RDSRdpBackendPolicy *policy)
 {
-	if (loopback == nullptr)
+	if (policy == nullptr)
 		return false;
 	wchar_t value[16] = {};
 	const DWORD length = GetEnvironmentVariableW(L"RDS_RDP_BACKEND", value, static_cast<DWORD>(std::size(value)));
 	if (length >= std::size(value))
 		return false;
 	const std::wstring text(value);
-	if (!text.empty() && text != L"direct" && text != L"loopback")
+	if (text.empty() || text == L"auto")
+		*policy = RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy;
+	else if (text == L"direct")
+		*policy = RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy;
+	else if (text == L"loopback")
+		*policy = RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy;
+	else
 		return false;
-	*loopback = text == L"loopback";
+	return true;
+}
+
+bool LoadLoopbackBackend(bool *loopback)
+{
+	RDSRdpBackendPolicy policy = RDSRdpBackendPolicy::LegacyRdpBackendPolicy;
+	if (loopback == nullptr || !LoadRdpBackendPolicy(&policy))
+		return false;
+	*loopback = policy == RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy;
 	return true;
 }
 

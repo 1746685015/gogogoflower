@@ -37,7 +37,8 @@ public:
 	virtual HRESULT initialize(HWND sessionHost) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
-		const RDSRelaySessionId &sessionId) override;
+		const RDSRelaySessionId &sessionId,
+		RDSRdpBackend backend) override;
 	virtual HRESULT onDataOffer(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,

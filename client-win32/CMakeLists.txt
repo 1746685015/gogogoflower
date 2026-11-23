@@ -19,6 +19,7 @@ target_compile_options(rdp_viewer_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(rdp_viewer_probe PRIVATE remote_rdp_viewer)
 
 add_executable(remote_client WIN32
+	../common-win32/resources/desktop_compatibility.manifest
 	resources/remote_client.rc
 	src/app/client_session_controller.cpp
 	src/app/client_session_controller.h

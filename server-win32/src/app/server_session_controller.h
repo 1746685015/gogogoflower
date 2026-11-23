@@ -45,7 +45,8 @@ public:
 	virtual HRESULT initialize(HWND sessionHost) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
-		const RDSRelaySessionId &sessionId) override;
+		const RDSRelaySessionId &sessionId,
+		RDSRdpBackend backend) override;
 	virtual HRESULT onDataOffer(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -111,19 +112,22 @@ private:
 	{
 		RDSDataOffer offer;
 		std::unique_ptr<RDSKeyExchange> keyExchange;
+		bool loopback = false;
 	};
 	struct RDSPendingTransport
 	{
 		std::unique_ptr<RDSKcpUdpSession> session;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
+		bool loopback = false;
 	};
-	HRESULT ensureSharingOpen();
+	HRESULT ensureSharingOpen(bool directRequested);
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
 		std::unique_ptr<RDSKcpUdpSession> kcpSession,
-		const RDSTransportReadiness &readiness);
+		const RDSTransportReadiness &readiness,
+		bool loopback);
 	HRESULT beginKeyExchange(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -158,7 +162,6 @@ private:
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
 	RDSSharingProbe m_sharing;
-	bool m_loopback;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;

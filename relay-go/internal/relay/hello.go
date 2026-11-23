@@ -26,13 +26,18 @@ const (
 	capabilityDataLease        uint64 = 1 << 10
 	capabilityLoopbackBridge   uint64 = 1 << 11
 	capabilityKeyRotation      uint64 = 1 << 12
+	capabilityBackendAgreement uint64 = 1 << 13
+	capabilityBackendDirect    uint64 = 1 << 14
+	capabilityBackendLoopback  uint64 = 1 << 15
+	backendModeCapabilities           = capabilityBackendDirect | capabilityBackendLoopback
 
 	requiredEndpointCapabilities = capabilityDirectStream |
 		capabilityE2EAEAD | capabilityDeviceIdentityV2 | capabilityTransportReady | capabilityStreamStartup
 	relayCapabilities = capabilityKCPData | capabilityTLSTCPFallback |
 		capabilityDirectStream | capabilityE2EAEAD | capabilityDeviceIdentityV2 |
 		capabilityMultiViewer | capabilityTaskChannels | capabilityTransportReady | capabilityStreamStartup |
-		capabilityTransportRestart | capabilityDataLease | capabilityLoopbackBridge | capabilityKeyRotation
+		capabilityTransportRestart | capabilityDataLease | capabilityLoopbackBridge | capabilityKeyRotation |
+		capabilityBackendAgreement | backendModeCapabilities
 )
 
 type helloRequest struct {
@@ -77,6 +82,9 @@ func decodeHelloRequest(payload []byte, serverMaximumPayload uint32) (helloReque
 	}
 	if request.Capabilities&requiredEndpointCapabilities != requiredEndpointCapabilities {
 		return helloRequest{}, errors.New("required endpoint capability is missing")
+	}
+	if (request.Capabilities&capabilityBackendAgreement != 0) != (request.Capabilities&backendModeCapabilities != 0) {
+		return helloRequest{}, errors.New("backend agreement requires at least one allowed RDP backend")
 	}
 	if len(request.Nonce) != 64 {
 		return helloRequest{}, errors.New("HELLO nonce must contain 64 hexadecimal characters")

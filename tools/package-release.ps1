@@ -80,7 +80,7 @@ Linux amd64 中继运行前执行 chmod +x kturn。下面命令中的域名和�
 
 控制 TCP 和数据 UDP 端口分别为 50031、50033。端点验证域名与系统证书信任。
 Windows 中继使用同目录 kturn.exe 和相同参数。
-RDS_RDP_BACKEND 可设置 direct 或 loopback，RDS_TRANSPORT_MODE 可设置 auto、kcp 或 tcp。
+RDS_RDP_BACKEND 可设置 auto、direct 或 loopback，RDS_TRANSPORT_MODE 可设置 auto、kcp 或 tcp。
 
 源码版本、构建工具与签名状态记录在 build-info.json，各文件摘要记录在 SHA256SUMS。
 本包使用静态 MSVC CRT。公网 Windows 10/11 双机联调见 [部署说明](docs/deployment.md)，兼容性见 [已知限制](docs/known-limitations.md)。

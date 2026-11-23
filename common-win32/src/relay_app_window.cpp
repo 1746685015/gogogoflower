@@ -9,6 +9,7 @@
 #include "remote/relay_app_window.h"
 
 #include <windows.h>
+#include <VersionHelpers.h>
 #include <commdlg.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "remote/com_apartment.h"
+#include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
 #include "remote/trusted_device_store.h"
@@ -71,7 +73,23 @@ constexpr int CANCEL_FILE_TASKS_MENU_ID = 2021;
 constexpr int RESTART_ELEVATED_MENU_ID = 2022;
 constexpr int REGISTRATION_RECOVERY_MENU_ID = 2023;
 constexpr int CANCEL_EXECUTION_MENU_ID = 2024;
+constexpr int RDP_BACKEND_AUTO_MENU_ID = 2025;
+constexpr int RDP_BACKEND_DIRECT_MENU_ID = 2026;
+constexpr int RDP_BACKEND_LOOPBACK_MENU_ID = 2027;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
+
+struct RDSRdpBackendMenuItem
+{
+	UINT id;
+	const wchar_t *label;
+	remote::RDSRdpBackendPolicy policy;
+};
+
+constexpr RDSRdpBackendMenuItem RDP_BACKEND_MENU_ITEMS[] = {
+	{RDP_BACKEND_AUTO_MENU_ID, L"RDP backend: Automatic", remote::RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy},
+	{RDP_BACKEND_DIRECT_MENU_ID, L"RDP backend: Direct COM", remote::RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy},
+	{RDP_BACKEND_LOOPBACK_MENU_ID, L"RDP backend: Loopback", remote::RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy},
+};
 
 struct RDSRelayInvitationEvent
 {
@@ -261,11 +279,13 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_statusLabel(nullptr)
 	, m_sessionHost(nullptr)
 	, m_logEdit(nullptr)
+	, m_sessionMenu(nullptr)
 	, m_dpi(96)
 	, m_connection(this)
 	, m_controller(controller)
 	, m_recordingActive(false)
 	, m_autoConnect(autoConnect)
+	, m_backendPolicy(RDSRdpBackendPolicy::PreferDirectRdpBackendPolicy)
 	, m_isElevated(false)
 	, m_privilegeStatusKnown(false)
 	, m_elevationPending(false)
@@ -293,7 +313,7 @@ RDSRelayAppWindow::~RDSRelayAppWindow()
 
 int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 {
-	if (instance == nullptr)
+	if (instance == nullptr || !LoadRdpBackendPolicy(&m_backendPolicy))
 		return ERROR_INVALID_PARAMETER;
 	m_instance = instance;
 
@@ -538,6 +558,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			restartWithElevation();
 		else if (command == REGISTRATION_RECOVERY_MENU_ID)
 			toggleRegistrationRecovery();
+		else if (command >= RDP_BACKEND_AUTO_MENU_ID && command <= RDP_BACKEND_LOOPBACK_MENU_ID)
+			chooseRdpBackend(command);
 		else if (command == CANCEL_EXECUTION_MENU_ID)
 			performApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction);
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
@@ -811,6 +833,16 @@ bool RDSRelayAppWindow::createApplicationMenu()
 	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
 	if (m_role == RDSRelayRole::ServerRelayRole)
 		AppendMenuW(sessionMenu, MF_STRING, REGISTRATION_RECOVERY_MENU_ID, L"Retry registration after Relay loss");
+	AppendMenuW(sessionMenu, MF_SEPARATOR, 0, nullptr);
+	UINT selectedBackend = RDP_BACKEND_AUTO_MENU_ID;
+	for (const auto &item : RDP_BACKEND_MENU_ITEMS)
+	{
+		AppendMenuW(sessionMenu, MF_STRING, item.id, item.label);
+		if (m_backendPolicy == item.policy)
+			selectedBackend = item.id;
+	}
+	CheckMenuRadioItem(sessionMenu, RDP_BACKEND_AUTO_MENU_ID, RDP_BACKEND_LOOPBACK_MENU_ID,
+		selectedBackend, MF_BYCOMMAND);
 	AppendMenuW(
 		toolsMenu,
 		m_role == RDSRelayRole::ServerRelayRole && m_privilegeStatusKnown && !m_isElevated
@@ -917,7 +949,14 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(helpMenu),
 		L"&Help");
-	return SetMenu(m_window, applicationMenu) != FALSE;
+	if (SetMenu(m_window, applicationMenu) == FALSE)
+	{
+		DestroyMenu(applicationMenu);
+		return false;
+	}
+	m_sessionMenu = sessionMenu;
+	setConnectionControlsEnabled(true);
+	return true;
 }
 
 void RDSRelayAppWindow::layoutControls(int width, int height)
@@ -1030,6 +1069,16 @@ void RDSRelayAppWindow::toggleConnection()
 
 void RDSRelayAppWindow::connectToRelay()
 {
+	RDSRdpBackendPolicy backendPolicy = m_backendPolicy;
+	if (!IsWindows10OrGreater())
+	{
+		if (backendPolicy == RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy)
+		{
+			setStatus(L"Direct COM requires Windows 10 or later. Choose Loopback in the Session menu.");
+			return;
+		}
+		backendPolicy = RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy;
+	}
 	const bool retrying = m_registrationRetry != 0;
 	std::wstring address = m_registeredRelayAddress;
 	std::uint16_t port = m_registeredRelayPort;
@@ -1058,7 +1107,7 @@ void RDSRelayAppWindow::connectToRelay()
 		result = GeneratePairingToken(&token);
 	}
 	if (result == ERROR_SUCCESS)
-		result = m_connection.start(m_role, address, port, token);
+		result = m_connection.start(m_role, address, port, token, backendPolicy);
 	m_connectionActive = result == ERROR_SUCCESS;
 	if (result == ERROR_SUCCESS && server)
 	{
@@ -1096,6 +1145,23 @@ void RDSRelayAppWindow::disconnectFromRelay()
 	m_registrationRetry = 0;
 	stopRelaySession();
 	setStatus(L"Disconnected");
+}
+
+void RDSRelayAppWindow::chooseRdpBackend(UINT command)
+{
+	if (m_connectionActive || m_registrationRetry != 0 || m_sessionMenu == nullptr
+		|| (command == RDP_BACKEND_DIRECT_MENU_ID && !IsWindows10OrGreater()))
+		return;
+	for (const auto &item : RDP_BACKEND_MENU_ITEMS)
+	{
+		if (command != item.id)
+			continue;
+		m_backendPolicy = item.policy;
+		CheckMenuRadioItem(m_sessionMenu, RDP_BACKEND_AUTO_MENU_ID, RDP_BACKEND_LOOPBACK_MENU_ID,
+			command, MF_BYCOMMAND);
+		setStatus(std::wstring(item.label) + L" for the next connection.");
+		break;
+	}
 }
 
 void RDSRelayAppWindow::stopRelaySession()
@@ -1244,12 +1310,13 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	{
 		const HRESULT result = m_controller->onPaired(
 			&m_connection,
-			event.sessionId);
+			event.sessionId,
+			event.rdpBackend);
 		if (FAILED(result))
 		{
 			appendLog(HresultMessage(L"RDP session setup", result));
 			setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-				? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
+				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
 				: L"RDP session setup failed.");
 		}
 		else if (result == S_FALSE)
@@ -1338,8 +1405,8 @@ void RDSRelayAppWindow::handleInvitation(
 	{
 		appendLog(HresultMessage(L"RDP Viewer setup", result));
 		const std::wstring status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-			? L"Direct RDP is unavailable. Set RDS_RDP_BACKEND=loopback on both endpoints and reconnect."
-			: L"Remote desktop connection failed. Check that both endpoints use the same RDP backend.";
+			? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
+			: L"Remote desktop connection failed. Check the RDP error in the activity log.";
 		appendLog(status);
 		setStatus(status);
 		return;
@@ -1880,6 +1947,14 @@ void RDSRelayAppWindow::setConnectionControlsEnabled(bool enabled)
 	EnableWindow(m_addressEdit, enabled ? TRUE : FALSE);
 	EnableWindow(m_portEdit, enabled ? TRUE : FALSE);
 	EnableWindow(m_keyEdit, enabled ? TRUE : FALSE);
+	if (m_sessionMenu == nullptr)
+		return;
+	const bool directSupported = IsWindows10OrGreater();
+	for (const auto &item : RDP_BACKEND_MENU_ITEMS)
+	{
+		const bool available = enabled && (item.id != RDP_BACKEND_DIRECT_MENU_ID || directSupported);
+		EnableMenuItem(m_sessionMenu, item.id, MF_BYCOMMAND | (available ? MF_ENABLED : MF_GRAYED));
+	}
 }
 
 void RDSRelayAppWindow::setStatus(const std::wstring &status)

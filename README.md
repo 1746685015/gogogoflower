@@ -82,8 +82,9 @@ Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 
 降级会重建 RDP 会话，并重新申请控制授权。绑定失败或持续无 ACK 默认 15 秒超时。UDP 映射变化使用
 带 MAC 的五秒挑战/应答重新绑定，五秒 HELLO 保活；控制 TCP 连接断开仍需重新连接。
 
-`RDS_RDP_BACKEND=direct|loopback` 选择本机 RDP 接入方式，默认 `direct`。Loopback 使用临时回环端口、
-进程归属校验和受限 XML DOM，复现老师的本地 TCP 桥接流程。两种后端共用 TLS/KCP、认证和权限状态机。
+`RDS_RDP_BACKEND=auto|direct|loopback` 设置初始 RDP 后端。默认自动协商，双方允许时优先 Direct COM，
+低于 Windows 10 的端点在自动模式只提供 Loopback。断开后可在 **Session** 菜单选 Loopback，再用新令牌配对。
+Loopback 使用临时回环端口、进程归属校验和受限 XML DOM。两种后端共用 TLS/KCP、认证和权限状态机。
 可运行 `tools/test-rdp-transport-integration.ps1 -Backend loopback [-Kcp]` 验证。
 
 双方支持 `KEY_ROTATION` 时，KCP 方向密钥每 30 分钟、1 GiB 或 2²⁰ 包触发 HKDF 更新，认证 ACK 后切换。

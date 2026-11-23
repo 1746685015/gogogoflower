@@ -71,6 +71,7 @@ private:
 	void toggleConnection();
 	void connectToRelay();
 	void disconnectFromRelay();
+	void chooseRdpBackend(UINT command);
 	void stopRelaySession();
 	void toggleRegistrationRecovery();
 	void scheduleRegistrationRetry();
@@ -130,11 +131,13 @@ private:
 	HWND m_statusLabel;
 	HWND m_sessionHost;
 	HWND m_logEdit;
+	HMENU m_sessionMenu;
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
 	bool m_recordingActive;
 	bool m_autoConnect;
+	RDSRdpBackendPolicy m_backendPolicy;
 	bool m_isElevated;
 	bool m_privilegeStatusKnown;
 	bool m_elevationPending;

@@ -16,14 +16,15 @@ func TestKturnNegotiatesTCPForTCPOnlyPeer(t *testing.T) {
 	defer serverConnection.Close()
 	clientConnection := dialTestEndpoint(t, address)
 	defer clientConnection.Close()
-	sendTestHelloWithCapabilities(t, clientConnection, "client", relayCapabilities & ^capabilityKCPData)
+	sendTestHelloWithCapabilities(t, clientConnection, "client",
+		relayCapabilities & ^(capabilityKCPData|capabilityBackendAgreement|backendModeCapabilities))
 	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, strings.Repeat("a1", 32), 60, 1)
 	_ = readTestMessage(t, serverConnection)
 	sendTokenMessage(t, clientConnection, protocol.TypeConnect, 2, strings.Repeat("a1", 32), 0, 0)
 	serverPair := readTestMessage(t, serverConnection)
 	clientPair := readTestMessage(t, clientConnection)
 	if serverPair.Type != protocol.TypePairOK || clientPair.Type != protocol.TypePairOK ||
-		serverPair.SessionID != clientPair.SessionID {
+		serverPair.SessionID != clientPair.SessionID || len(serverPair.Payload) != 0 || len(clientPair.Payload) != 0 {
 		t.Fatalf("TCP pair = %v, %v", serverPair.Type, clientPair.Type)
 	}
 	writeTestMessage(t, clientConnection, protocol.Message{
@@ -62,6 +63,39 @@ func TestTransportMismatchPreservesOneTimeToken(t *testing.T) {
 	_ = readTestMessage(t, clientConnection)
 }
 
+func TestBackendMismatchPreservesOneTimeToken(t *testing.T) {
+	address, stop := startTestServer(t)
+	defer stop()
+	serverConnection := dialTestEndpoint(t, address)
+	defer serverConnection.Close()
+	sendTestHelloWithCapabilities(t, serverConnection, "server", relayCapabilities & ^capabilityBackendDirect)
+	token := strings.Repeat("a3", 32)
+	sendTokenMessage(t, serverConnection, protocol.TypeRegister, 1, token, 60, 1)
+	_ = readTestMessage(t, serverConnection)
+
+	badClient := dialTestEndpoint(t, address)
+	defer badClient.Close()
+	sendTestHelloWithCapabilities(t, badClient, "client", relayCapabilities & ^capabilityBackendLoopback)
+	sendTokenMessage(t, badClient, protocol.TypeConnect, 2, token, 0, 0)
+	if result := readTestMessage(t, badClient); result.Type != protocol.TypePairFailed ||
+		decodeErrorResponse(t, result).Code != "INCOMPATIBLE_BACKEND" {
+		t.Fatalf("backend mismatch pair = %v %s", result.Type, result.Payload)
+	}
+
+	clientConnection := dialTestEndpoint(t, address)
+	defer clientConnection.Close()
+	sendTokenMessage(t, clientConnection, protocol.TypeConnect, 3, token, 0, 0)
+	clientPair := readTestMessage(t, clientConnection)
+	if clientPair.Type != protocol.TypePairOK || !bytes.Equal(clientPair.Payload, []byte{rdpBackendLoopback}) {
+		t.Fatalf("compatible pair = %v %x", clientPair.Type, clientPair.Payload)
+	}
+	serverPair := readTestMessage(t, serverConnection)
+	if serverPair.Type != protocol.TypePairOK || serverPair.SessionID != clientPair.SessionID ||
+		!bytes.Equal(serverPair.Payload, clientPair.Payload) {
+		t.Fatal("the paired endpoints did not agree on Loopback")
+	}
+}
+
 func TestTLSRestartRevokesOldRouteAndIsolatesOtherViewer(t *testing.T) {
 	address, _, registry, stop := startDataOfferTestServer(t)
 	defer stop()
@@ -73,14 +107,23 @@ func TestTLSRestartRevokesOldRouteAndIsolatesOtherViewer(t *testing.T) {
 	for _, connection := range clients {
 		defer connection.Close()
 	}
+	sendTestHelloWithCapabilities(t, clients[0], "client", relayCapabilities & ^capabilityBackendDirect)
 	var sessions [][16]byte
 	var routes [][16]byte
-	for _, connection := range clients {
+	for index, connection := range clients {
 		sendKeyMessage(t, connection, protocol.TypeConnect, 2, "restart-isolation-key")
 		serverOffer := readTestMessage(t, serverConnection)
 		_ = readTestMessage(t, connection)
 		serverPair := readTestMessage(t, serverConnection)
-		_ = readTestMessage(t, connection)
+		clientPair := readTestMessage(t, connection)
+		expectedBackend := rdpBackendDirect
+		if index == 0 {
+			expectedBackend = rdpBackendLoopback
+		}
+		if serverPair.Type != protocol.TypePairOK || clientPair.Type != protocol.TypePairOK ||
+			!bytes.Equal(serverPair.Payload, []byte{expectedBackend}) || !bytes.Equal(clientPair.Payload, serverPair.Payload) {
+			t.Fatal("Viewer did not receive its negotiated backend")
+		}
 		sessions = append(sessions, serverPair.SessionID)
 		routes = append(routes, decodeDataOffer(t, serverOffer).RouteID)
 	}
@@ -97,6 +140,7 @@ func TestTLSRestartRevokesOldRouteAndIsolatesOtherViewer(t *testing.T) {
 	clientPair := readTestMessage(t, clients[0])
 	if serverPair.Type != protocol.TypePairOK || clientPair.Type != protocol.TypePairOK ||
 		serverPair.SessionID == sessions[0] || serverPair.SessionID != clientPair.SessionID ||
+		!bytes.Equal(serverPair.Payload, []byte{rdpBackendLoopback}) || !bytes.Equal(clientPair.Payload, serverPair.Payload) ||
 		len(serverReset.Payload) != 20 || !bytes.Equal(serverReset.Payload[4:], clientPair.SessionID[:]) {
 		t.Fatal("restart did not create a new correlated session")
 	}

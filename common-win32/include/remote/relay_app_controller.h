@@ -40,7 +40,8 @@ public:
 	virtual HRESULT initialize(HWND sessionHost) = 0;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
-		const RDSRelaySessionId &sessionId) = 0;
+		const RDSRelaySessionId &sessionId,
+		RDSRdpBackend backend) = 0;
 	virtual HRESULT onDataOffer(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,

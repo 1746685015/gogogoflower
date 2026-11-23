@@ -16,8 +16,11 @@
 #include <memory>
 #include <string>
 
+#include "remote/rdp_backend.h"
+
 namespace remote
 {
+bool LoadRdpBackendPolicy(RDSRdpBackendPolicy *policy);
 bool LoadLoopbackBackend(bool *loopback);
 
 class RDSLoopbackBridge final
