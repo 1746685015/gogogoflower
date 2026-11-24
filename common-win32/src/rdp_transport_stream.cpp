@@ -220,6 +220,8 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 	, m_sessionId(sessionId)
 	, m_callbacks()
 	, m_incomingData()
+	, m_incomingDataOffset(0)
+	, m_incomingDataBytes(0)
 	, m_pendingReads()
 	, m_readyReads()
 	, m_pendingWrites()
@@ -244,6 +246,8 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
 	, m_sessionId()
 	, m_callbacks()
 	, m_incomingData()
+	, m_incomingDataOffset(0)
+	, m_incomingDataBytes(0)
 	, m_pendingReads()
 	, m_readyReads()
 	, m_pendingWrites()
@@ -428,6 +432,11 @@ HRESULT RDSRdpTransportStream::Close()
 
 void RDSRdpTransportStream::onRelayData(const std::vector<std::uint8_t> &data)
 {
+	queueIncomingData(data);
+}
+
+void RDSRdpTransportStream::queueIncomingData(std::vector<std::uint8_t> data)
+{
 	if (data.empty())
 		return;
 
@@ -436,10 +445,12 @@ void RDSRdpTransportStream::onRelayData(const std::vector<std::uint8_t> &data)
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_acceptingData)
 			return;
-		overflow = data.size() > MAXIMUM_QUEUED_BYTES - m_incomingData.size();
+		overflow = data.size() > MAXIMUM_QUEUED_BYTES - m_incomingDataBytes;
 		if (!overflow)
 		{
-			m_incomingData.insert(m_incomingData.end(), data.begin(), data.end());
+			const std::size_t length = data.size();
+			m_incomingData.push_back(std::move(data));
+			m_incomingDataBytes += length;
 			scheduleReadLocked();
 		}
 	}
@@ -508,14 +519,22 @@ HRESULT RDSRdpTransportStream::completeRead(
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_open || m_incomingData.empty())
 			return S_FALSE;
-		copied = (std::min<std::size_t>)(
-			m_incomingData.size(),
-			static_cast<std::size_t>(storageSize));
-		for (std::size_t index = 0; index < copied; ++index)
+		const std::size_t capacity = static_cast<std::size_t>(storageSize);
+		while (copied < capacity && !m_incomingData.empty())
 		{
-			storage[index] = m_incomingData.front();
-			m_incomingData.pop_front();
+			const std::vector<std::uint8_t> &front = m_incomingData.front();
+			const std::size_t available = front.size() - m_incomingDataOffset;
+			const std::size_t length = (std::min)(available, capacity - copied);
+			std::copy_n(front.data() + m_incomingDataOffset, length, storage + copied);
+			copied += length;
+			m_incomingDataOffset += length;
+			if (m_incomingDataOffset == front.size())
+			{
+				m_incomingData.pop_front();
+				m_incomingDataOffset = 0;
+			}
 		}
+		m_incomingDataBytes -= copied;
 	}
 
 	result = buffer->put_PayloadOffset(0);
@@ -573,7 +592,9 @@ void RDSRdpTransportStream::runWorker()
 			const auto workReady = [this]()
 			{
 				return m_shutdown || FAILED(m_pendingCloseResult)
-					|| !m_readyReads.empty() || !m_pendingWrites.empty();
+					|| !m_readyReads.empty() || !m_pendingWrites.empty()
+					|| (m_open && m_kcpSession != nullptr && !m_pendingReads.empty()
+						&& m_incomingData.empty() && m_kcpSession->pendingReadBytes() != 0);
 			};
 			if (m_kcpSession != nullptr)
 			{
@@ -639,7 +660,7 @@ void RDSRdpTransportStream::runWorker()
 				0);
 			if (readResult == ERROR_SUCCESS && bytesRead != 0)
 			{
-				onRelayData(std::vector<std::uint8_t>(
+				queueIncomingData(std::vector<std::uint8_t>(
 					data.begin(),
 					data.begin() + bytesRead));
 			}
@@ -745,6 +766,8 @@ void RDSRdpTransportStream::clearBuffersLocked()
 	m_pendingWrites.clear();
 	m_pendingWriteBytes = 0;
 	m_incomingData.clear();
+	m_incomingDataOffset = 0;
+	m_incomingDataBytes = 0;
 }
 
 void RDSRdpTransportStream::closeWithResult(HRESULT result)

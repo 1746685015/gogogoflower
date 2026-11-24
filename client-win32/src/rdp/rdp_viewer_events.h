@@ -17,6 +17,8 @@
 
 namespace remote
 {
+constexpr UINT VIEWER_DESKTOP_SIZE_MESSAGE = WM_APP + 0x52U;
+
 enum class RDSViewerConnectionState
 {
 	IdleViewerConnectionState = 0,
@@ -32,10 +34,11 @@ class RDSViewerEvents final
 		Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, _IRDPSessionEvents>
 {
 public:
-	RDSViewerEvents();
+	explicit RDSViewerEvents(HWND layoutWindow);
 	void beginConnection();
 	RDSViewerConnectionState state() const;
 	HRESULT lastError() const;
+	SIZE desktopSize() const;
 	virtual HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT *count) override;
 	virtual HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT index, LCID locale, ITypeInfo **typeInfo) override;
 	virtual HRESULT STDMETHODCALLTYPE GetIDsOfNames(
@@ -45,8 +48,12 @@ public:
 		VARIANT *result, EXCEPINFO *exception, UINT *argumentError) override;
 
 private:
+	void updateDesktopSize(const SIZE &size);
+
+	const HWND m_layoutWindow;
 	std::atomic<RDSViewerConnectionState> m_state;
 	std::atomic<HRESULT> m_lastError;
+	std::atomic<SIZE> m_desktopSize;
 };
 }
 

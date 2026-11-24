@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,6 +37,17 @@ public:
 
 	int init(HINSTANCE instance, int showCommand);
 	int run();
+	void setOwnerWindow(HWND ownerWindow);
+	void show();
+	void close();
+	bool isOpen() const;
+	bool isRegistered() const;
+	bool isConnectionActive() const;
+	bool isTemporaryAccessConsumed() const;
+	std::wstring status() const;
+	int configureDeviceAccess(
+		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
+		const std::wstring &bindingKey, const std::wstring &expectedId, bool unattended, bool persistent);
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
 	virtual void onRelayDataOffer(
 		const RDSRelaySessionId &sessionId,
@@ -76,6 +88,7 @@ private:
 	void toggleRegistrationRecovery();
 	void scheduleRegistrationRetry();
 	void retryRegistration();
+	void renewDeviceAccess();
 	void restartWithElevation();
 	void handleRelayEvent(const RDSRelayEvent &event);
 	void handleDataOffer(
@@ -117,6 +130,7 @@ private:
 	RDSRelayRole m_role;
 	HINSTANCE m_instance;
 	HWND m_window;
+	HWND m_ownerWindow;
 	HWND m_addressLabel;
 	HWND m_addressEdit;
 	HWND m_portLabel;
@@ -149,6 +163,10 @@ private:
 	unsigned int m_registrationRetry;
 	std::wstring m_registeredRelayAddress;
 	std::uint16_t m_registeredRelayPort;
+	std::wstring m_deviceAccessToken;
+	bool m_deviceAccessPersistent;
+	bool m_temporaryAccessConsumed;
+	std::chrono::steady_clock::time_point m_deviceAccessEnabledAt;
 };
 
 int RunRelayApplication(

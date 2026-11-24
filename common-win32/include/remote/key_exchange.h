@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "remote/aead_codec.h"
+#include "remote/crypto_hash.h"
 #include "remote/data_offer.h"
 #include "remote/relay_protocol.h"
 
@@ -54,6 +55,12 @@ public:
 		const RDSRelaySessionId &sessionId,
 		const RDSDataOffer &offer,
 		std::uint16_t keyEpoch,
+		std::vector<std::uint8_t> *commitMessage);
+	RDSKeyExchangeResult initializeWithAccessBinding(
+		const RDSRelaySessionId &sessionId,
+		const RDSDataOffer &offer,
+		std::uint16_t keyEpoch,
+		const RDSSha256Digest &accessBinding,
 		std::vector<std::uint8_t> *commitMessage);
 	RDSKeyExchangeState state() const;
 	RDSKeyExchangeResult receiveCommit(

@@ -26,6 +26,7 @@
 #include "command/terminal_task_runner.h"
 #include "rdp/rdp_sharing_probe.h"
 #include "recording/screen_recorder.h"
+#include "remote/crypto_hash.h"
 #include "remote/file_task_controller.h"
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
@@ -43,6 +44,7 @@ public:
 	virtual ~RDSServerSessionController() override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
+	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &expectedId, bool unattended) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -105,6 +107,7 @@ private:
 		std::wstring authorizedFileRoot;
 		bool fileApprovalPending;
 		bool controlPending;
+		bool unattendedControl = false;
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
@@ -114,6 +117,9 @@ private:
 		RDSDataOffer offer;
 		std::unique_ptr<RDSKeyExchange> keyExchange;
 		bool loopback = false;
+		bool deviceAccess = false;
+		bool unattendedControl = false;
+		bool accessApprovalPending = false;
 	};
 	struct RDSPendingTransport
 	{
@@ -121,6 +127,7 @@ private:
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
 		bool loopback = false;
+		bool unattendedControl = false;
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	HRESULT openParticipant(
@@ -144,6 +151,10 @@ private:
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status);
+	HRESULT grantControl(
+		const RDSRelaySessionId &sessionId,
+		std::wstring *status,
+		std::wstring *nextButtonLabel);
 	HRESULT updatePendingTransports(std::wstring *status);
 	HRESULT recoverTransport(
 		const RDSRelaySessionId &sessionId,
@@ -162,6 +173,8 @@ private:
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
+	RDSSha256Digest m_deviceAccessBinding;
+	bool m_allowUnattendedAccess;
 	RDSSharingProbe m_sharing;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;

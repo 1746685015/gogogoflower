@@ -24,6 +24,7 @@ set_target_properties(kcp_vendor PROPERTIES FOLDER ThirdParty)
 add_subdirectory(common-win32)
 add_subdirectory(server-win32)
 add_subdirectory(client-win32)
+add_subdirectory(desktop-win32)
 
 add_executable(rdp_loopback_probe
 	tests/acceptance/rdp_loopback_probe.cpp
@@ -250,6 +251,11 @@ add_executable(relay_connection_probe
 target_compile_definitions(relay_connection_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(relay_connection_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(relay_connection_probe PRIVATE remote_relay)
+
+add_executable(device_access_probe tests/integration/device_access_probe.cpp)
+target_compile_definitions(device_access_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(device_access_probe PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(device_access_probe PRIVATE remote_client_controller remote_server_controller)
 
 # Only the integration probes link the file approval fixture.
 add_library(remote_file_task_fixture STATIC common-win32/src/file_task_controller.cpp)

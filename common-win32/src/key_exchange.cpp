@@ -246,6 +246,7 @@ public:
 		const RDSRelaySessionId &sessionId,
 		const RDSDataOffer &offer,
 		std::uint16_t keyEpoch,
+		const RDSSha256Digest &accessBinding,
 		std::vector<std::uint8_t> *commitMessage);
 	RDSKeyExchangeState state() const;
 	RDSKeyExchangeResult receiveCommit(
@@ -291,6 +292,7 @@ private:
 	bool m_hasPeerCommitment;
 	RDSSha256Digest m_transcriptHash;
 	RDSSha256Digest m_confirmationKey;
+	RDSSha256Digest m_accessBinding;
 	RDSAeadKeyMaterial m_keyMaterial;
 	std::wstring m_peerIdentityFingerprint;
 	bool m_localConfirmed;
@@ -309,6 +311,7 @@ RDSKeyExchange::RDSKeyExchangeData::RDSKeyExchangeData()
 	, m_hasPeerCommitment(false)
 	, m_transcriptHash()
 	, m_confirmationKey()
+	, m_accessBinding()
 	, m_keyMaterial()
 	, m_peerIdentityFingerprint()
 	, m_localConfirmed(false)
@@ -319,12 +322,14 @@ RDSKeyExchange::RDSKeyExchangeData::RDSKeyExchangeData()
 RDSKeyExchange::RDSKeyExchangeData::~RDSKeyExchangeData()
 {
 	ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
+	ClearSensitiveBytes(m_accessBinding.data(), m_accessBinding.size());
 }
 
 RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
 	const RDSRelaySessionId &sessionId,
 	const RDSDataOffer &offer,
 	std::uint16_t keyEpoch,
+	const RDSSha256Digest &accessBinding,
 	std::vector<std::uint8_t> *commitMessage)
 {
 	if (m_state != RDSKeyExchangeState::UninitializedKeyExchangeState)
@@ -337,6 +342,7 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
 	m_sessionId = sessionId;
 	m_offer = offer;
 	m_keyEpoch = keyEpoch;
+	m_accessBinding = accessBinding;
 
 	if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
 		&m_algorithm.value,
@@ -729,6 +735,16 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::buildConfirmation(
 		m_transcriptHash.begin(),
 		m_transcriptHash.end());
 	authenticatedData.push_back(static_cast<std::uint8_t>(role));
+	if (m_accessBinding != RDSSha256Digest{})
+	{
+		RDSSha256Digest accessProof{};
+		if (ComputeHmacSha256(m_accessBinding.data(), m_accessBinding.size(),
+			authenticatedData.data(), authenticatedData.size(), &accessProof)
+			!= RDSCryptoHashResult::SuccessCryptoHashResult)
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		authenticatedData.insert(authenticatedData.end(), accessProof.begin(), accessProof.end());
+		ClearSensitiveBytes(accessProof.data(), accessProof.size());
+	}
 	RDSSha256Digest mac{};
 	if (ComputeHmacSha256(
 		m_confirmationKey.data(),
@@ -865,7 +881,19 @@ RDSKeyExchangeResult RDSKeyExchange::initialize(
 	std::uint16_t keyEpoch,
 	std::vector<std::uint8_t> *commitMessage)
 {
-	return m_data->initialize(sessionId, offer, keyEpoch, commitMessage);
+	return m_data->initialize(sessionId, offer, keyEpoch, RDSSha256Digest{}, commitMessage);
+}
+
+RDSKeyExchangeResult RDSKeyExchange::initializeWithAccessBinding(
+	const RDSRelaySessionId &sessionId,
+	const RDSDataOffer &offer,
+	std::uint16_t keyEpoch,
+	const RDSSha256Digest &accessBinding,
+	std::vector<std::uint8_t> *commitMessage)
+{
+	if (accessBinding == RDSSha256Digest{})
+		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
+	return m_data->initialize(sessionId, offer, keyEpoch, accessBinding, commitMessage);
 }
 
 RDSKeyExchangeState RDSKeyExchange::state() const

@@ -40,7 +40,7 @@ public:
 	std::vector<std::uint8_t> receivedData() const;
 	int readCount() const;
 	int closeCount() const;
-	bool waitForRead(std::chrono::milliseconds timeout);
+	bool waitForRead(int count, std::chrono::milliseconds timeout);
 	bool waitForClose(std::chrono::milliseconds timeout);
 	bool callbacksOnSameThread() const;
 
@@ -119,10 +119,10 @@ int RDSStreamEvents::closeCount() const
 	return m_closeCount;
 }
 
-bool RDSStreamEvents::waitForRead(std::chrono::milliseconds timeout)
+bool RDSStreamEvents::waitForRead(int count, std::chrono::milliseconds timeout)
 {
 	std::unique_lock<std::mutex> lock(m_mutex);
-	return m_stateChanged.wait_for(lock, timeout, [this]() { return m_readCount > 0; });
+	return m_stateChanged.wait_for(lock, timeout, [this, count]() { return m_readCount >= count; });
 }
 
 bool RDSStreamEvents::waitForClose(std::chrono::milliseconds timeout)
@@ -153,7 +153,7 @@ bool TestPendingRead()
 		return false;
 	const bool readQueued = stream->ReadBuffer(buffer.Get()) == S_OK;
 	stream->onRelayData({1, 2, 3, 4});
-	const bool completed = events->waitForRead(std::chrono::seconds(2))
+	const bool completed = events->waitForRead(1, std::chrono::seconds(2))
 		&& events->readCount() == 1
 		&& events->receivedData() == std::vector<std::uint8_t>({1, 2, 3, 4})
 		&& stream->bytesReceived() == 4;
@@ -173,13 +173,18 @@ bool TestBufferedRead()
 	if (!stream || !events || FAILED(stream->Open(events.Get())))
 		return false;
 
-	stream->onRelayData({5, 6, 7});
+	stream->onRelayData({1, 2});
+	stream->onRelayData({3, 4, 5, 6});
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> buffer;
-	if (FAILED(stream->AllocBuffer(8, buffer.GetAddressOf())) || !buffer)
+	if (FAILED(stream->AllocBuffer(3, buffer.GetAddressOf())) || !buffer)
 		return false;
 	const bool completed = stream->ReadBuffer(buffer.Get()) == S_OK
-		&& events->waitForRead(std::chrono::seconds(2))
-		&& events->receivedData() == std::vector<std::uint8_t>({5, 6, 7});
+		&& events->waitForRead(1, std::chrono::seconds(2))
+		&& events->receivedData() == std::vector<std::uint8_t>({1, 2, 3})
+		&& stream->ReadBuffer(buffer.Get()) == S_OK
+		&& events->waitForRead(2, std::chrono::seconds(2))
+		&& events->receivedData() == std::vector<std::uint8_t>({4, 5, 6})
+		&& stream->bytesReceived() == 6;
 	stream->FreeBuffer(buffer.Get());
 	return completed;
 }
@@ -231,7 +236,7 @@ bool TestQueueLimits()
 	if (FAILED(stream->Open(events.Get())) || FAILED(stream->ReadBuffer(buffer.Get())))
 		return false;
 	stream->onRelayData({3});
-	const bool completed = events->waitForRead(std::chrono::seconds(2))
+	const bool completed = events->waitForRead(1, std::chrono::seconds(2))
 		&& events->receivedData() == std::vector<std::uint8_t>({3}) && events->closeCount() == 1
 		&& events->callbacksOnSameThread();
 	stream->shutdown();

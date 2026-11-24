@@ -86,6 +86,7 @@ private:
 		long payloadSize,
 		long *payloadStart);
 	void runWorker();
+	void queueIncomingData(std::vector<std::uint8_t> data);
 	void clearBuffersLocked();
 	void scheduleReadLocked();
 	void closeWithResult(HRESULT result);
@@ -96,7 +97,9 @@ private:
 	RDSKcpUdpSession *m_kcpSession;
 	RDSRelaySessionId m_sessionId;
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> m_callbacks;
-	std::deque<std::uint8_t> m_incomingData;
+	std::deque<std::vector<std::uint8_t>> m_incomingData;
+	std::size_t m_incomingDataOffset;
+	std::size_t m_incomingDataBytes;
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_pendingReads;
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_readyReads;
 	std::deque<RDSWriteRequest> m_pendingWrites;

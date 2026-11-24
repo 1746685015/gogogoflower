@@ -9,11 +9,13 @@
 #include "rdp/rdp_viewer_probe.h"
 
 #include <windows.h>
+#include <commctrl.h>
 #include <rdpencomapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <string>
 
 #include "remote/scoped_bstr.h"
@@ -22,6 +24,7 @@ namespace
 {
 using RDSAtlAxWinInitFunction = BOOL (WINAPI *)();
 using RDSAtlAxGetControlFunction = HRESULT (WINAPI *)(HWND, IUnknown **);
+constexpr UINT_PTR VIEWER_HOST_SUBCLASS_ID = 1U;
 
 HMODULE LoadSystemAtl()
 {
@@ -40,6 +43,25 @@ HMODULE LoadSystemAtl()
 
 namespace remote
 {
+RECT FitViewerToViewport(const SIZE &viewport, const SIZE &desktop)
+{
+	if (viewport.cx <= 0 || viewport.cy <= 0)
+		return RECT{};
+	if (desktop.cx <= 0 || desktop.cy <= 0)
+		return RECT{0, 0, viewport.cx, viewport.cy};
+
+	const std::int64_t widthTimesDesktopHeight = static_cast<std::int64_t>(viewport.cx) * desktop.cy;
+	const std::int64_t heightTimesDesktopWidth = static_cast<std::int64_t>(viewport.cy) * desktop.cx;
+	SIZE fitted = viewport;
+	if (widthTimesDesktopHeight <= heightTimesDesktopWidth)
+		fitted.cy = (std::max)(1L, static_cast<LONG>(widthTimesDesktopHeight / desktop.cx));
+	else
+		fitted.cx = (std::max)(1L, static_cast<LONG>(heightTimesDesktopWidth / desktop.cy));
+	const LONG left = (viewport.cx - fitted.cx) / 2;
+	const LONG top = (viewport.cy - fitted.cy) / 2;
+	return RECT{left, top, left + fitted.cx, top + fitted.cy};
+}
+
 RDSViewerProbe::RDSViewerProbe()
 	: m_viewer()
 	, m_connectionPoint()
@@ -67,7 +89,7 @@ HRESULT RDSViewerProbe::init()
 		CLSCTX_INPROC_SERVER,
 		IID_PPV_ARGS(m_viewer.ReleaseAndGetAddressOf()));
 	if (SUCCEEDED(result))
-		result = subscribeEvents();
+		result = configureViewer();
 	if (FAILED(result))
 		disconnect();
 	return result;
@@ -145,21 +167,31 @@ HRESULT RDSViewerProbe::initHosted(HWND parentWindow)
 	if (SUCCEEDED(result))
 		result = control.As(&m_viewer);
 	if (SUCCEEDED(result))
-		result = subscribeEvents();
+		result = configureViewer();
 	if (FAILED(result))
 		disconnect();
 	return result;
 }
 
-HRESULT RDSViewerProbe::subscribeEvents()
+HRESULT RDSViewerProbe::configureViewer()
 {
+	HRESULT result = m_viewer->put_SmartSizing(VARIANT_TRUE);
+	if (FAILED(result))
+		return result;
+	if (m_hostWindow != nullptr
+		&& !SetWindowSubclass(m_hostWindow, &RDSViewerProbe::viewerHostProcedure, VIEWER_HOST_SUBCLASS_ID,
+			reinterpret_cast<DWORD_PTR>(this)))
+	{
+		return E_FAIL;
+	}
+
 	Microsoft::WRL::ComPtr<IConnectionPointContainer> container;
-	HRESULT result = m_viewer.As(&container);
+	result = m_viewer.As(&container);
 	if (SUCCEEDED(result))
 		result = container->FindConnectionPoint(__uuidof(_IRDPSessionEvents), m_connectionPoint.GetAddressOf());
 	if (FAILED(result))
 		return result;
-	m_events = Microsoft::WRL::Make<RDSViewerEvents>();
+	m_events = Microsoft::WRL::Make<RDSViewerEvents>(m_hostWindow);
 	if (!m_events)
 		return E_OUTOFMEMORY;
 	return m_connectionPoint->Advise(m_events.Get(), &m_eventCookie);
@@ -246,18 +278,46 @@ HRESULT RDSViewerProbe::connectUsingTransportStream(
 	return result;
 }
 
-void RDSViewerProbe::resize(int width, int height)
+void RDSViewerProbe::resize(int, int)
+{
+	layoutViewer();
+}
+
+void RDSViewerProbe::layoutViewer()
 {
 	if (m_hostWindow == nullptr)
 		return;
+	RECT viewport = {};
+	if (!GetClientRect(GetParent(m_hostWindow), &viewport))
+		return;
+	const SIZE desktop = m_events ? m_events->desktopSize() : SIZE{};
+	const RECT bounds = FitViewerToViewport(SIZE{viewport.right, viewport.bottom}, desktop);
 	SetWindowPos(
 		m_hostWindow,
 		nullptr,
-		0,
-		0,
-		(std::max)(0, width),
-		(std::max)(0, height),
+		bounds.left,
+		bounds.top,
+		bounds.right - bounds.left,
+		bounds.bottom - bounds.top,
 		SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+LRESULT CALLBACK RDSViewerProbe::viewerHostProcedure(
+	HWND window, UINT message, WPARAM wordParameter, LPARAM longParameter,
+	UINT_PTR subclassId, DWORD_PTR referenceData)
+{
+	auto *viewer = reinterpret_cast<RDSViewerProbe *>(referenceData);
+	if (message == VIEWER_DESKTOP_SIZE_MESSAGE)
+	{
+		viewer->layoutViewer();
+		return 0;
+	}
+	if (message == WM_NCDESTROY)
+	{
+		RemoveWindowSubclass(window, &RDSViewerProbe::viewerHostProcedure, subclassId);
+		viewer->m_hostWindow = nullptr;
+	}
+	return DefSubclassProc(window, message, wordParameter, longParameter);
 }
 
 void RDSViewerProbe::disconnect()

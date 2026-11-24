@@ -28,10 +28,11 @@ try
 		if ($LASTEXITCODE -ne 0) { throw "Release configure failed. See $configureLog" }
 		$buildLog = Join-Path $binaryDirectory "release-build.log"
 		& $cmake.Source --build $binaryDirectory --config Release --parallel 6 `
-			--target remote_client remote_server vs_remote_debug_target *> $buildLog
+			--target remote_desktop remote_client remote_server vs_remote_debug_target *> $buildLog
 		if ($LASTEXITCODE -ne 0) { throw "Release build failed. See $buildLog" }
 		$destination = Join-Path $releaseRoot "windows-$architecture"
 		New-Item -ItemType Directory -Path $destination | Out-Null
+		Copy-Item -LiteralPath (Join-Path $binaryDirectory "desktop-win32\Release\remote_desktop.exe") -Destination $destination
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "client-win32\Release\remote_client.exe") -Destination $destination
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "server-win32\Release\remote_server.exe") -Destination $destination
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "Release\vs_remote_debug_target.exe") -Destination $destination

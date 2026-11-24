@@ -53,6 +53,7 @@ target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Iphlpapi Ncrypt Ole32 OleAut32 Secur32 Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
+	src/device_access.cpp
 	src/file_task_controller.cpp
 	src/persistent_config.cpp
 	src/relay_app_controller.cpp

@@ -426,7 +426,11 @@ bool ReceiveExact(
 	return received == expected;
 }
 
-bool TestRealUdpKcpStream(unsigned int delayMilliseconds, unsigned int dropEvery, bool printMetrics)
+bool TestRealUdpKcpStream(
+	unsigned int delayMilliseconds,
+	unsigned int dropEvery,
+	const remote::RDSKcpUdpSessionConfiguration &clientConfiguration,
+	bool printMetrics)
 {
 	remote::RDSDataOffer serverOffer =
 		TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
@@ -438,7 +442,7 @@ bool TestRealUdpKcpStream(unsigned int delayMilliseconds, unsigned int dropEvery
 		return false;
 
 	remote::RDSKcpUdpSession server;
-	remote::RDSKcpUdpSession client;
+	remote::RDSKcpUdpSession client(clientConfiguration);
 	remote::RDSAeadKeyMaterial serverKeys;
 	remote::RDSAeadKeyMaterial clientKeys;
 	if (!BuildTestKeys(serverOffer, &serverKeys, &clientKeys)
@@ -455,8 +459,19 @@ bool TestRealUdpKcpStream(unsigned int delayMilliseconds, unsigned int dropEvery
 	for (std::size_t index = 0; index < request.size(); ++index)
 		request[index] = static_cast<std::uint8_t>((index * 17U) & 0xFFU);
 	const auto started = std::chrono::steady_clock::now();
-	if (server.write(request.data(), request.size()) != ERROR_SUCCESS
-		|| !ReceiveExact(&client, request))
+	if (server.write(request.data(), request.size()) != ERROR_SUCCESS)
+		return false;
+	const std::size_t readLimit = clientConfiguration.maximumPendingReadBytes;
+	if (request.size() > readLimit)
+	{
+		// Stall the consumer to fill the queue at an unaligned byte boundary before draining it.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (client.pendingReadBytes() < readLimit && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		if (client.pendingReadBytes() != readLimit)
+			return false;
+	}
+	if (!ReceiveExact(&client, request))
 		return false;
 
 	const std::vector<std::uint8_t> response = {
@@ -607,6 +622,7 @@ int main(int argumentCount, char *arguments[])
 {
 	if (argumentCount == 2 && std::string(arguments[1]) == "--weak-network")
 	{
+		const remote::RDSKcpUdpSessionConfiguration configuration;
 		std::cout << "one_way_delay_ms,drop_every,verified_bytes,elapsed_ms,rtt_ms,rto_ms,timeout_retransmissions,"
 			"dropped_datagrams,sent_datagrams,result\n";
 		const std::array<std::array<unsigned int, 2>, 8> cases = {{
@@ -616,7 +632,7 @@ int main(int argumentCount, char *arguments[])
 		{
 			for (int iteration = 0; iteration < 3; ++iteration)
 			{
-				if (!TestRealUdpKcpStream(testCase[0], testCase[1], true))
+				if (!TestRealUdpKcpStream(testCase[0], testCase[1], configuration, true))
 				{
 					std::cerr << "Weak-network sample failed, delay=" << testCase[0]
 						<< ", drop_every=" << testCase[1] << ", iteration=" << iteration << '\n';
@@ -628,7 +644,9 @@ int main(int argumentCount, char *arguments[])
 	}
 	if (argumentCount != 1)
 		return 3;
-	if (!TestRealUdpKcpStream(0, 9, false) || !TestBlockedBindingTimesOut()
+	remote::RDSKcpUdpSessionConfiguration constrainedClient;
+	constrainedClient.maximumPendingReadBytes = 8191;
+	if (!TestRealUdpKcpStream(0, 9, constrainedClient, false) || !TestBlockedBindingTimesOut()
 		|| !TestIdleAndAcknowledgementTimeout() || !TestLeaseRenewal())
 	{
 		std::cerr << "Real UDP/KCP session test failed.\n";

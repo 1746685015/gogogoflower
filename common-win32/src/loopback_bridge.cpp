@@ -322,6 +322,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 	long sent = 0;
 	while (!m_stopping.load() && SUCCEEDED(m_signals->result.load()))
 	{
+		bool madeProgress = false;
 		bool readCompleted = false;
 		bool writeCompleted = false;
 		{
@@ -340,6 +341,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 			const int count = send(m_peer, reinterpret_cast<const char *>(readStorage + offset + sent), length - sent, 0);
 			if (count > 0)
 			{
+				madeProgress = true;
 				sent += count;
 				if (sent == length)
 				{
@@ -364,6 +366,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 			const int count = recv(m_peer, reinterpret_cast<char *>(writeStorage), BRIDGE_BUFFER_BYTES, 0);
 			if (count > 0)
 			{
+				madeProgress = true;
 				writeBuffer->put_PayloadOffset(0);
 				writeBuffer->put_PayloadSize(count);
 				{
@@ -379,7 +382,8 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 				return HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
 			}
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		if (!madeProgress)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	return m_signals->result.load();
 }
@@ -388,7 +392,14 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 {
 	HRESULT result = listener ? acceptPeer() : connectPeer(address);
 	if (SUCCEEDED(result) && !m_stopping.load())
-		result = pump();
+	{
+		const BOOL noDelay = TRUE;
+		if (setsockopt(m_peer, IPPROTO_TCP, TCP_NODELAY,
+			reinterpret_cast<const char *>(&noDelay), sizeof(noDelay)) == SOCKET_ERROR)
+			result = HRESULT_FROM_WIN32(WSAGetLastError());
+		else
+			result = pump();
+	}
 	if (!m_stopping.load())
 		m_signals->result.store(result);
 }

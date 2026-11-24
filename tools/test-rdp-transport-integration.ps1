@@ -21,6 +21,8 @@ param(
 	[int]$LiveHoldSeconds = 0,
 	[ValidateRange(0, 1024)]
 	[int]$FilePayloadMiB = 0,
+	[ValidateRange(0, 12)]
+	[int]$VisualSamples = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateSet("direct", "loopback")]
@@ -31,6 +33,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($VisualSamples -gt 0 -and ($LiveHoldSeconds -gt 0 -or $FilePayloadMiB -gt 0 -or $LeaseHoldSeconds -gt 0 -or
+	$WithholdClientReady -or $WithholdViewerReady -or $FallbackAfterKcpFailure -or $FallbackAfterAckTimeout -or
+	$RebindDataPort -or $RotateKeys -or $TransportMode -eq "auto" -or ($TransportMode -eq "kcp" -and -not $Kcp)))
+{
+	throw "Visual sampling requires an explicit transport and runs without separate holds or fault injection."
+}
 if ($FilePayloadMiB -gt 0 -and ($LiveHoldSeconds -lt 1 -or $FallbackAfterKcpFailure -or $FallbackAfterAckTimeout -or
 	$WithholdClientReady -or $WithholdViewerReady))
 {
@@ -149,6 +157,7 @@ $previousTestKeyRotation = $env:RDS_TEST_KEY_ROTATION
 $previousStreamHold = $env:RDS_TEST_STREAM_HOLD
 $previousStreamFileSize = $env:RDS_TEST_STREAM_FILE_MIB
 $previousStreamFileDirectory = $env:RDS_TEST_STREAM_FILE_DIRECTORY
+$previousVisualSamples = $env:RDS_TEST_VISUAL_SAMPLES
 $streamFileDirectory = $null
 try
 {
@@ -159,7 +168,8 @@ try
 	$env:RDS_RDP_BACKEND = $Backend
 	if ($RotateKeys) { $env:RDS_TEST_KEY_ROTATION = "1" }
 	if ($LiveHoldSeconds -gt 0) { $env:RDS_TEST_STREAM_HOLD = $LiveHoldSeconds.ToString() }
-	if ($LiveHoldSeconds -gt 0)
+	$env:RDS_TEST_VISUAL_SAMPLES = if ($VisualSamples -gt 0) { $VisualSamples.ToString() } else { $null }
+	if ($LiveHoldSeconds -gt 0 -or $VisualSamples -gt 0)
 	{
 		$streamFileDirectory = Join-Path $resultDirectory ("stream-files-" + [Guid]::NewGuid().ToString("N"))
 		New-Item -ItemType Directory -Path $streamFileDirectory | Out-Null
@@ -404,6 +414,38 @@ try
 			Remove-Item -LiteralPath (Join-Path $streamFileDirectory $fileName)
 		}
 	}
+	if ($VisualSamples -gt 0)
+	{
+		if (-not (Get-Content -LiteralPath $clientError -Raw).Contains("RDP_STARTUP transport=$TransportMode "))
+		{
+			throw "Visual observations did not use the selected transport."
+		}
+		$observations = @(Select-String -LiteralPath $clientError -Pattern '^RDS_VISUAL sample=(\d+) source_to_viewer_us=(\d+)$')
+		if ($observations.Count -ne $VisualSamples)
+		{
+			throw "Expected $VisualSamples visible desktop changes; saw $($observations.Count)."
+		}
+		$samples = for ($sampleIndex = 0; $sampleIndex -lt $observations.Count; ++$sampleIndex)
+		{
+			$match = $observations[$sampleIndex].Matches[0]
+			if ([int]$match.Groups[1].Value -ne $sampleIndex + 1)
+			{
+				throw "Visual observations were missing or out of order."
+			}
+			[pscustomobject]@{
+				sample = $sampleIndex + 1
+				transport = $TransportMode
+				backend = $Backend
+				source_to_viewer_us = [long]$match.Groups[2].Value
+			}
+		}
+		$visualCsv = Join-Path $resultDirectory "visual-latency.csv"
+		$samples | Export-Csv -LiteralPath $visualCsv -NoTypeInformation -Encoding UTF8
+		$sortedDelays = @($samples.source_to_viewer_us | Sort-Object)
+		$p50 = $sortedDelays[[int][Math]::Ceiling($sortedDelays.Count * 0.5) - 1]
+		$p95 = $sortedDelays[[int][Math]::Ceiling($sortedDelays.Count * 0.95) - 1]
+		Write-Host "Visible RDP updates ($VisualSamples samples): p50 $p50 us, p95 $p95 us. $visualCsv"
+	}
 	$transport = if ($FallbackAfterKcpFailure -or $FallbackAfterAckTimeout) { "KCP failure -> TLS/TCP restart" } elseif ($Kcp -and $TransportMode -ne "tcp") { "KCP/AEAD with readiness barrier" } else { "TLS/TCP" }
 	Write-Host "RDP $transport integration passed for windows-$Architecture $Configuration."
 }
@@ -414,6 +456,7 @@ finally
 	$env:RDS_TEST_STREAM_HOLD = $previousStreamHold
 	$env:RDS_TEST_STREAM_FILE_MIB = $previousStreamFileSize
 	$env:RDS_TEST_STREAM_FILE_DIRECTORY = $previousStreamFileDirectory
+	$env:RDS_TEST_VISUAL_SAMPLES = $previousVisualSamples
 	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
 	{
 		Stop-Process -Id $proxyProcess.Id -Force

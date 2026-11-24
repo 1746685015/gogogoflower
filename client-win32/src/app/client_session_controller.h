@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "rdp/rdp_viewer_probe.h"
+#include "remote/crypto_hash.h"
 #include "remote/file_task_controller.h"
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
@@ -35,6 +36,7 @@ public:
 	virtual ~RDSClientSessionController() override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
+	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &expectedId, bool unattended) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -101,6 +103,10 @@ private:
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
+	RDSSha256Digest m_deviceAccessBinding;
+	std::wstring m_expectedDeviceId;
+	bool m_deviceAccessSession;
+	bool m_initialControlRequested;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	bool m_loopback;

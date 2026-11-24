@@ -21,8 +21,10 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "rdp/rdp_sharing_probe.h"
@@ -363,6 +365,218 @@ bool WaitWithMessages(
 	return completed();
 }
 
+LRESULT CALLBACK PaintVisualMarker(HWND window, UINT message, WPARAM wordParameter, LPARAM longParameter)
+{
+	if (message != WM_PAINT)
+		return DefWindowProcW(window, message, wordParameter, longParameter);
+	PAINTSTRUCT paint{};
+	const HDC context = BeginPaint(window, &paint);
+	SetBkColor(context, static_cast<COLORREF>(GetWindowLongPtrW(window, GWLP_USERDATA)));
+	ExtTextOutW(context, 0, 0, ETO_OPAQUE, &paint.rcPaint, nullptr, 0, nullptr);
+	EndPaint(window, &paint);
+	return 0;
+}
+
+void DrawVisualMarker(HWND window, COLORREF color)
+{
+	SetWindowLongPtrW(window, GWLP_USERDATA, static_cast<LONG_PTR>(color));
+	InvalidateRect(window, nullptr, FALSE);
+	UpdateWindow(window);
+	GdiFlush();
+}
+
+bool VisualColorsMatch(COLORREF pixel, COLORREF color)
+{
+	constexpr int CHANNEL_TOLERANCE = 24;
+	return pixel != CLR_INVALID
+		&& std::abs(GetRValue(pixel) - GetRValue(color)) <= CHANNEL_TOLERANCE
+		&& std::abs(GetGValue(pixel) - GetGValue(color)) <= CHANNEL_TOLERANCE
+		&& std::abs(GetBValue(pixel) - GetBValue(color)) <= CHANNEL_TOLERANCE;
+}
+
+bool ObserveVisualChange(
+	const std::function<bool()> &visible,
+	std::chrono::steady_clock::time_point *observed)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+	do
+	{
+		if (visible())
+		{
+			*observed = std::chrono::steady_clock::now();
+			return true;
+		}
+		MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
+		MSG message{};
+		while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&message);
+			DispatchMessageW(&message);
+		}
+	} while (std::chrono::steady_clock::now() < deadline);
+	return false;
+}
+
+bool FindVisualMarker(HDC screen, const RECT &bounds, POINT preferred, COLORREF color, POINT *position)
+{
+	const int width = bounds.right - bounds.left;
+	const int height = bounds.bottom - bounds.top;
+	if (width < 16 || height < 16)
+		return false;
+	BITMAPINFO bitmapInfo{};
+	bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+	bitmapInfo.bmiHeader.biWidth = width;
+	bitmapInfo.bmiHeader.biHeight = -height;
+	bitmapInfo.bmiHeader.biPlanes = 1;
+	bitmapInfo.bmiHeader.biBitCount = 32;
+	bitmapInfo.bmiHeader.biCompression = BI_RGB;
+	void *storage = nullptr;
+	const HBITMAP bitmap = CreateDIBSection(screen, &bitmapInfo, DIB_RGB_COLORS, &storage, nullptr, 0);
+	if (bitmap == nullptr)
+		return false;
+	const HDC capture = CreateCompatibleDC(screen);
+	if (capture == nullptr)
+	{
+		DeleteObject(bitmap);
+		return false;
+	}
+	const HGDIOBJ previous = SelectObject(capture, bitmap);
+	int nearest = width + height;
+	if (previous != nullptr && previous != HGDI_ERROR && storage != nullptr
+		&& BitBlt(capture, 0, 0, width, height, screen, bounds.left, bounds.top, SRCCOPY))
+	{
+		GdiFlush();
+		const auto *pixels = static_cast<const std::uint32_t *>(storage);
+		const auto matches = [&](int x, int y) {
+			const std::size_t index = static_cast<std::size_t>(y) * width + x;
+			const std::uint32_t value = pixels[index];
+			return VisualColorsMatch(RGB((value >> 16U) & 0xFFU, (value >> 8U) & 0xFFU, value & 0xFFU), color);
+		};
+		// Search only the test Viewer and require a solid interior, not a matching isolated pixel.
+		for (int y = 6; y < height - 6; y += 3)
+		{
+			for (int x = 6; x < width - 6; x += 3)
+			{
+				const POINT candidate{bounds.left + x, bounds.top + y};
+				const int distance = std::abs(candidate.x - preferred.x) + std::abs(candidate.y - preferred.y);
+				if (distance < nearest && matches(x, y) && matches(x - 6, y) && matches(x + 6, y)
+					&& matches(x, y - 6) && matches(x, y + 6))
+				{
+					nearest = distance;
+					*position = candidate;
+				}
+			}
+		}
+	}
+	if (previous != nullptr && previous != HGDI_ERROR)
+		SelectObject(capture, previous);
+	DeleteDC(capture);
+	DeleteObject(bitmap);
+	return nearest < width + height;
+}
+
+bool MeasureVisualLatency(HWND viewerParent, unsigned int sampleCount, remote::RDSViewerProbe *viewer)
+{
+	constexpr long MARKER_WIDTH = 280;
+	constexpr long MARKER_HEIGHT = 180;
+	constexpr long WINDOW_MARGIN = 20;
+	constexpr wchar_t MARKER_CLASS[] = L"RDSVisualLatencyMarker";
+	constexpr COLORREF BASELINE_COLOR = RGB(32, 216, 72);
+	constexpr COLORREF CONTRAST_COLOR = RGB(224, 24, 192);
+
+	MONITORINFO monitor{};
+	monitor.cbSize = sizeof(monitor);
+	if (!GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &monitor))
+		return false;
+	const long viewportWidth = (std::min)(640L,
+		monitor.rcWork.right - monitor.rcWork.left - MARKER_WIDTH - 3 * WINDOW_MARGIN);
+	const long viewportHeight = (std::min)(480L, monitor.rcWork.bottom - monitor.rcWork.top - 2 * WINDOW_MARGIN);
+	if (viewportWidth < 240 || viewportHeight < 160)
+		return false;
+	const HINSTANCE instance = GetModuleHandleW(nullptr);
+	WNDCLASSW windowClass{};
+	windowClass.lpfnWndProc = &PaintVisualMarker;
+	windowClass.hInstance = instance;
+	windowClass.lpszClassName = MARKER_CLASS;
+	if (RegisterClassW(&windowClass) == 0)
+		return false;
+
+	const long markerLeft = monitor.rcWork.left + WINDOW_MARGIN;
+	const long markerTop = monitor.rcWork.top + WINDOW_MARGIN;
+	const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> marker(
+		CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, MARKER_CLASS, L"RDP visual latency marker",
+			WS_POPUP, markerLeft, markerTop, MARKER_WIDTH, MARKER_HEIGHT, nullptr, nullptr, instance, nullptr),
+		&DestroyWindow);
+	if (!marker
+		|| !SetWindowPos(viewerParent, HWND_TOPMOST, monitor.rcWork.right - viewportWidth - WINDOW_MARGIN,
+			markerTop, viewportWidth, viewportHeight, SWP_SHOWWINDOW | SWP_NOACTIVATE)
+		|| !SetWindowPos(marker.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE))
+	{
+		return false;
+	}
+	viewer->resize(viewportWidth, viewportHeight);
+	RECT markerBounds{};
+	if (!GetWindowRect(marker.get(), &markerBounds))
+		return false;
+	const POINT sourcePoint{
+		markerBounds.left + (markerBounds.right - markerBounds.left) / 2,
+		markerBounds.top + (markerBounds.bottom - markerBounds.top) / 2};
+	const auto releaseContext = [](HDC context) { ReleaseDC(nullptr, context); };
+	const std::unique_ptr<std::remove_pointer_t<HDC>, decltype(releaseContext)> screen(GetDC(nullptr), releaseContext);
+	if (!screen)
+		return false;
+	const long sharedLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+	const long sharedTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+	const long sharedWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+	const long sharedHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	const HWND viewerControl = FindWindowExW(viewerParent, nullptr, L"AtlAxWin", nullptr);
+	RECT viewerBounds{};
+	if (sharedWidth <= 0 || sharedHeight <= 0 || !GetWindowRect(viewerControl, &viewerBounds))
+		return false;
+	const RECT image = remote::FitViewerToViewport(
+		SIZE{viewerBounds.right - viewerBounds.left, viewerBounds.bottom - viewerBounds.top},
+		SIZE{sharedWidth, sharedHeight});
+	const POINT preferred{
+		viewerBounds.left + image.left + MulDiv(sourcePoint.x - sharedLeft, image.right - image.left, sharedWidth),
+		viewerBounds.top + image.top + MulDiv(sourcePoint.y - sharedTop, image.bottom - image.top, sharedHeight)};
+	const auto matchesAt = [&](POINT position, COLORREF color) {
+		return VisualColorsMatch(GetPixel(screen.get(), position.x, position.y), color);
+	};
+	DrawVisualMarker(marker.get(), BASELINE_COLOR);
+	std::chrono::steady_clock::time_point displayed{};
+	if (!ObserveVisualChange([&]() { return matchesAt(sourcePoint, BASELINE_COLOR); }, &displayed))
+	{
+		std::wcerr << L"Visual probe could not see the local test marker.\n";
+		return false;
+	}
+	POINT viewerPoint{};
+	if (!ObserveVisualChange([&]() {
+		return FindVisualMarker(screen.get(), viewerBounds, preferred, BASELINE_COLOR, &viewerPoint);
+	}, &displayed))
+	{
+		std::wcerr << L"Visual probe could not locate the baseline marker in the Viewer.\n";
+		return false;
+	}
+
+	for (unsigned int sample = 1; sample <= sampleCount; ++sample)
+	{
+		// Vary phase relative to the desktop capture timer without overlapping display changes.
+		Sleep(31U + (sample * 11U) % 41U);
+		const COLORREF color = sample % 2U == 1U ? CONTRAST_COLOR : BASELINE_COLOR;
+		DrawVisualMarker(marker.get(), color);
+		std::chrono::steady_clock::time_point sourceVisible{};
+		if (!ObserveVisualChange([&]() { return matchesAt(sourcePoint, color); }, &sourceVisible)
+			|| !ObserveVisualChange([&]() { return matchesAt(viewerPoint, color); }, &displayed))
+		{
+			std::wcerr << L"Visual probe timed out on sample " << sample << L".\n";
+			return false;
+		}
+		const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(displayed - sourceVisible);
+		std::wcerr << L"RDS_VISUAL sample=" << sample << L" source_to_viewer_us=" << delay.count() << L"\n";
+	}
+	return true;
+}
+
 void PrintFailure(const wchar_t *operation, HRESULT result)
 {
 	std::wcerr << operation << L" failed with HRESULT 0x"
@@ -565,6 +779,14 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	remote::RDSRelaySessionId sessionId = observer.sessionId();
 	wchar_t fileRoot[32768] = {};
 	GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_DIRECTORY", fileRoot, 32768);
+	wchar_t visualSampleValue[16] = {};
+	std::uint16_t visualSamples = 0;
+	const DWORD visualSampleLength = GetEnvironmentVariableW(L"RDS_TEST_VISUAL_SAMPLES", visualSampleValue, 16);
+	if (visualSampleLength != 0 && (visualSampleLength >= 16
+		|| !ParsePort(visualSampleValue, &visualSamples) || visualSamples > 12 || fileRoot[0] == L'\0'))
+	{
+		return 19;
+	}
 	wchar_t fileSizeValue[16] = {};
 	std::uint16_t fileMiB = 0;
 	if (GetEnvironmentVariableW(L"RDS_TEST_STREAM_FILE_MIB", fileSizeValue, 16) != 0)
@@ -888,6 +1110,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	bool liveHoldPassed = true;
 	bool fileFailed = false;
 	const bool serverRole = role == remote::RDSRelayRole::ServerRelayRole;
+	if (exchangedRdpBytes && !serverRole && visualSamples != 0)
+		liveHoldPassed = MeasureVisualLatency(viewerParent, visualSamples, &viewerProbe);
 	const auto sourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"server-stream.bin" : L"client-stream.bin");
 	const auto peerSourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"client-stream.bin" : L"server-stream.bin");
 	const auto receivedPath = std::filesystem::path(fileRoot)

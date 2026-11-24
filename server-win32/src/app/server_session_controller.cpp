@@ -240,6 +240,8 @@ namespace remote
 RDSServerSessionController::RDSServerSessionController()
 	: m_sessionHost(nullptr)
 	, m_connection(nullptr)
+	, m_deviceAccessBinding()
+	, m_allowUnattendedAccess(false)
 	, m_sharing()
 	, m_participants()
 	, m_pendingSecureSessions()
@@ -273,6 +275,17 @@ RDSServerSessionController::RDSServerSessionController()
 RDSServerSessionController::~RDSServerSessionController()
 {
 	stop();
+	SecureZeroMemory(m_deviceAccessBinding.data(), m_deviceAccessBinding.size());
+}
+
+void RDSServerSessionController::setDeviceAccess(
+	const RDSSha256Digest &binding,
+	const std::wstring &,
+	bool unattended)
+{
+	SecureZeroMemory(m_deviceAccessBinding.data(), m_deviceAccessBinding.size());
+	m_deviceAccessBinding = binding;
+	m_allowUnattendedAccess = unattended && m_deviceAccessBinding != RDSSha256Digest{};
 }
 
 HRESULT RDSServerSessionController::initialize(HWND sessionHost)
@@ -316,7 +329,18 @@ HRESULT RDSServerSessionController::onPaired(
 	if (pending != m_pendingSecureSessions.end())
 	{
 		pending->second.loopback = loopback;
-		return beginKeyExchange(connection, sessionId, &pending->second);
+		const HRESULT result = beginKeyExchange(connection, sessionId, &pending->second);
+		if (FAILED(result) && pending->second.deviceAccess)
+		{
+			m_pendingSecureSessions.erase(pending);
+			connection->closeSession(sessionId);
+		}
+		return result;
+	}
+	if (m_deviceAccessBinding != RDSSha256Digest{})
+	{
+		connection->closeSession(sessionId);
+		return E_ACCESSDENIED;
 	}
 	RDSTransportReadiness readiness;
 	if (!readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole))
@@ -449,11 +473,13 @@ HRESULT RDSServerSessionController::beginKeyExchange(
 		|| !pendingSession->keyExchange)
 		return E_INVALIDARG;
 	std::vector<std::uint8_t> commitMessage;
-	if (pendingSession->keyExchange->initialize(
-		sessionId,
-		pendingSession->offer,
-		1,
-		&commitMessage) != RDSKeyExchangeResult::SuccessKeyExchangeResult)
+	pendingSession->deviceAccess = m_deviceAccessBinding != RDSSha256Digest{};
+	pendingSession->unattendedControl = pendingSession->deviceAccess && m_allowUnattendedAccess;
+	const RDSKeyExchangeResult result = pendingSession->deviceAccess
+		? pendingSession->keyExchange->initializeWithAccessBinding(
+			sessionId, pendingSession->offer, 1, m_deviceAccessBinding, &commitMessage)
+		: pendingSession->keyExchange->initialize(sessionId, pendingSession->offer, 1, &commitMessage);
+	if (result != RDSKeyExchangeResult::SuccessKeyExchangeResult)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	const int sendResult = connection->sendTaskMessage(
 		RDSRelayMessageType::KeyCommitRelayMessageType,
@@ -476,9 +502,14 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending == m_pendingSecureSessions.end() || !pending->second.keyExchange)
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+	const bool deviceAccess = pending->second.deviceAccess;
+	if (deviceAccess && requestId != KEY_EXCHANGE_REQUEST_ID)
+		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	if (messageType == RDSRelayMessageType::KeyRejectRelayMessageType)
 	{
 		m_pendingSecureSessions.erase(pending);
+		if (deviceAccess)
+			connection->closeSession(sessionId);
 		*status = L"The peer rejected end-to-end key verification.";
 		return S_OK;
 	}
@@ -504,6 +535,11 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 		if (exchange.receiveReveal(payload, &authenticationCode)
 			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		if (deviceAccess)
+		{
+			*status = L"Client identity received. Waiting for device access proof.";
+			return S_OK;
+		}
 		std::wstring fingerprint;
 		if (exchange.peerIdentityFingerprint(&fingerprint)
 			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
@@ -567,9 +603,53 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 	}
 	if (messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType)
 	{
+		if (deviceAccess && pending->second.accessApprovalPending)
+			return S_FALSE;
 		if (exchange.receiveConfirmation(payload)
 			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		if (deviceAccess)
+		{
+			const bool unattended = pending->second.unattendedControl && m_allowUnattendedAccess;
+			if (!unattended)
+			{
+				std::wstring fingerprint;
+				if (exchange.peerIdentityFingerprint(&fingerprint)
+					!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+					return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+				const std::wstring prompt = L"A remote device proved it knows this device's access password.\n\n"
+					L"Client fingerprint: " + FormatTrustedDeviceFingerprint(fingerprint)
+					+ L"\n\nAllow this device to view your desktop? You can stop sharing at any time.";
+				pending->second.accessApprovalPending = true;
+				RDSKeyExchange *expectedExchange = &exchange;
+				const bool accepted = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), L"Allow remote access",
+					MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+				const auto currentPending = m_pendingSecureSessions.find(sessionId);
+				if (m_connection != connection || currentPending == m_pendingSecureSessions.end()
+					|| currentPending->second.keyExchange.get() != expectedExchange)
+					return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+				currentPending->second.accessApprovalPending = false;
+				if (!accepted)
+				{
+					exchange.confirmAuthenticationCode(false, &response);
+					connection->sendTaskMessage(RDSRelayMessageType::KeyRejectRelayMessageType,
+						requestId, sessionId, response);
+					m_pendingSecureSessions.erase(currentPending);
+					connection->closeSession(sessionId);
+					*status = L"Remote access declined on this computer.";
+					return S_OK;
+				}
+			}
+			if (exchange.confirmAuthenticationCode(true, &response)
+				!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+			const int result = connection->sendTaskMessage(RDSRelayMessageType::KeyConfirmationRelayMessageType,
+				requestId, sessionId, response);
+			if (result != ERROR_SUCCESS)
+				return HRESULT_FROM_WIN32(result);
+			pending->second.unattendedControl = unattended;
+			return completeKeyExchange(connection, sessionId, status);
+		}
 		if (exchange.state() != RDSKeyExchangeState::ReadyKeyExchangeState)
 		{
 			*status = L"Peer confirmation authenticated; waiting for local verification.";
@@ -615,6 +695,7 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 	transport.session = std::move(session);
 	transport.peerFingerprint = peerFingerprint;
 	transport.loopback = pending->second.loopback;
+	transport.unattendedControl = pending->second.unattendedControl;
 	m_pendingTransports.emplace(sessionId, std::move(transport));
 	m_pendingSecureSessions.erase(pending);
 	*status = L"Device identity verified; waiting for both authenticated KCP transports before RDP startup.";
@@ -658,6 +739,7 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		const std::wstring fingerprint = transport.peerFingerprint;
 		const RDSTransportReadiness readiness = transport.readiness;
 		const bool loopback = transport.loopback;
+		const bool unattendedControl = transport.unattendedControl;
 		auto session = std::move(transport.session);
 		m_pendingTransports.erase(pending);
 		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness, loopback);
@@ -670,6 +752,7 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 			return S_OK;
 		}
 		m_participants.at(sessionId).peerFingerprint = fingerprint;
+		m_participants.at(sessionId).unattendedControl = unattendedControl;
 		*status = ParticipantName(sessionId) + L" [Transport Ready] Both KCP endpoints ready; RDP invitation sent.";
 		return S_OK;
 	}
@@ -782,6 +865,8 @@ HRESULT RDSServerSessionController::onControlMessage(
 			return S_OK;
 		}
 		participant->second.controlPending = true;
+		if (participant->second.unattendedControl && m_allowUnattendedAccess)
+			return grantControl(sessionId, status, nextButtonLabel);
 		*status = participant->second.name + L" requested control; approval is required.";
 		*nextButtonLabel = L"Approve request";
 		return S_OK;
@@ -835,13 +920,24 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		return result == ERROR_SUCCESS ? S_FALSE : HRESULT_FROM_WIN32(result);
 	}
 	if (IsKeyExchangeMessage(messageType))
-		return handleKeyExchangeMessage(
+	{
+		const HRESULT result = handleKeyExchangeMessage(
 			connection,
 			messageType,
 			requestId,
 			sessionId,
 			payload,
 			status);
+		const auto pending = m_pendingSecureSessions.find(sessionId);
+		if (FAILED(result) && pending != m_pendingSecureSessions.end() && pending->second.deviceAccess)
+		{
+			m_pendingSecureSessions.erase(pending);
+			connection->closeSession(sessionId);
+			*status = L"Device access proof failed. Session closed.";
+			return S_OK;
+		}
+		return result;
+	}
 	if (messageType == RDSRelayMessageType::TransportReadyRelayMessageType)
 	{
 		const auto pending = m_pendingTransports.find(sessionId);
@@ -1628,36 +1724,40 @@ HRESULT RDSServerSessionController::toggleControl(
 
 	for (auto &participant : m_participants)
 	{
-		if (!participant.second.controlPending)
-			continue;
-		int changedAttendees = 0;
-		HRESULT result = m_sharing.setAttendeeControlLevel(
-			participant.second.name,
-			CTRL_LEVEL_INTERACTIVE,
-			&changedAttendees);
-		if (FAILED(result))
-			return result;
-		const int sendResult = m_connection->sendControlMessage(
-			RDSRelayMessageType::ControlGrantedRelayMessageType,
-			participant.first);
-		if (sendResult != ERROR_SUCCESS)
-		{
-			int revertedAttendees = 0;
-			m_sharing.setAttendeeControlLevel(
-				participant.second.name,
-				CTRL_LEVEL_VIEW,
-				&revertedAttendees);
-			return HRESULT_FROM_WIN32(sendResult);
-		}
-		participant.second.controlPending = false;
-		m_controllerSessionId = participant.first;
-		m_controlLeaseExpires = std::chrono::steady_clock::now()
-			+ m_controlLeaseDuration;
-		*status = participant.second.name + L" is the only interactive controller.";
-		*nextButtonLabel = L"Revoke control";
-		return S_OK;
+		if (participant.second.controlPending)
+			return grantControl(participant.first, status, nextButtonLabel);
 	}
 	return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+HRESULT RDSServerSessionController::grantControl(
+	const RDSRelaySessionId &sessionId,
+	std::wstring *status,
+	std::wstring *nextButtonLabel)
+{
+	const auto participant = m_participants.find(sessionId);
+	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
+		|| !participant->second.controlPending || m_controllerSessionId != RDSRelaySessionId())
+		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+	int changedAttendees = 0;
+	const HRESULT result = m_sharing.setAttendeeControlLevel(
+		participant->second.name, CTRL_LEVEL_INTERACTIVE, &changedAttendees);
+	if (FAILED(result))
+		return result;
+	const int sendResult = m_connection->sendControlMessage(RDSRelayMessageType::ControlGrantedRelayMessageType, sessionId);
+	if (sendResult != ERROR_SUCCESS)
+	{
+		int revertedAttendees = 0;
+		m_sharing.setAttendeeControlLevel(participant->second.name, CTRL_LEVEL_VIEW, &revertedAttendees);
+		return HRESULT_FROM_WIN32(sendResult);
+	}
+	participant->second.controlPending = false;
+	participant->second.unattendedControl = false;
+	m_controllerSessionId = sessionId;
+	m_controlLeaseExpires = std::chrono::steady_clock::now() + m_controlLeaseDuration;
+	*status = participant->second.name + L" is the only interactive controller.";
+	*nextButtonLabel = L"Revoke control";
+	return S_OK;
 }
 
 HRESULT RDSServerSessionController::recoverTransport(
@@ -1666,6 +1766,12 @@ HRESULT RDSServerSessionController::recoverTransport(
 	std::wstring *status)
 {
 	onParticipantDisconnected(sessionId);
+	if (m_deviceAccessBinding != RDSSha256Digest{})
+	{
+		m_connection->closeSession(sessionId);
+		*status = ParticipantName(sessionId) + L" requires the authenticated KCP path. Session closed.";
+		return S_OK;
+	}
 	const int result = m_connection->requestTlsFallback(sessionId, reason);
 	if (result != ERROR_SUCCESS)
 	{
@@ -1771,7 +1877,8 @@ HRESULT RDSServerSessionController::updateControlLease(
 						: L" [Streaming: TLS/TCP] Authenticated RDP attendee is view-only.");
 					if (!participant.second.peerFingerprint.empty())
 					{
-						if (FAILED(RememberTrustedDevice(true, participant.second.peerFingerprint)))
+						if (m_deviceAccessBinding == RDSSha256Digest{}
+							&& FAILED(RememberTrustedDevice(true, participant.second.peerFingerprint)))
 							*status += L" Device trust record could not be saved.";
 						participant.second.peerFingerprint.clear();
 					}

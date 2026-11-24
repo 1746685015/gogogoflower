@@ -637,6 +637,11 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
 			&& channelResult != RDSKcpChannelResult::QueueFullKcpChannelResult)
 			return WSAEPROTONOSUPPORT;
+		// Advertise the receive window after moving available bytes into the bounded application queue.
+		channelResult = pullReads(channel.get());
+		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
+			&& channelResult != RDSKcpChannelResult::NoDataKcpChannelResult)
+			return WSAEPROTONOSUPPORT;
 		channelResult = channel->update(MonotonicMilliseconds());
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult)
 			return channelResult == RDSKcpChannelResult::QueueFullKcpChannelResult
@@ -650,10 +655,6 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(SOCKET socketValue)
 			if (result != ERROR_SUCCESS)
 				return result;
 		}
-		channelResult = pullReads(channel.get());
-		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
-			&& channelResult != RDSKcpChannelResult::NoDataKcpChannelResult)
-			return WSAEPROTONOSUPPORT;
 		const RDSKcpMetrics metrics = channel->metrics();
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
@@ -773,6 +774,7 @@ RDSKcpChannelResult RDSKcpUdpSession::RDSKcpUdpSessionData::pushWrites(
 RDSKcpChannelResult RDSKcpUdpSession::RDSKcpUdpSessionData::pullReads(
 	RDSKcpChannel *channel)
 {
+	std::array<std::uint8_t, KCP_WORKER_READ_CHUNK_SIZE> buffer = {};
 	for (;;)
 	{
 		std::size_t capacity = 0;
@@ -783,22 +785,35 @@ RDSKcpChannelResult RDSKcpUdpSession::RDSKcpUdpSessionData::pullReads(
 		if (capacity == 0)
 			return RDSKcpChannelResult::SuccessKcpChannelResult;
 
-		std::vector<std::uint8_t> chunk(
-			(std::min)(capacity, KCP_WORKER_READ_CHUNK_SIZE));
-		std::size_t bytesRead = 0;
-		const RDSKcpChannelResult result =
-			channel->read(chunk.data(), chunk.size(), &bytesRead);
-		if (result == RDSKcpChannelResult::NoDataKcpChannelResult)
-			return result;
-		if (result != RDSKcpChannelResult::SuccessKcpChannelResult)
-			return result;
-		chunk.resize(bytesRead);
+		const std::size_t batchLimit = (std::min)(capacity, buffer.size());
+		std::size_t batchBytes = 0;
+		bool exhausted = false;
+		while (batchBytes < batchLimit)
 		{
-			std::lock_guard<std::mutex> lock(m_mutex);
-			m_pendingReadBytes += chunk.size();
-			m_pendingReads.push_back(std::move(chunk));
+			std::size_t bytesRead = 0;
+			const RDSKcpChannelResult result = channel->read(
+				buffer.data() + batchBytes, batchLimit - batchBytes, &bytesRead);
+			if (result == RDSKcpChannelResult::NoDataKcpChannelResult)
+			{
+				exhausted = true;
+				break;
+			}
+			if (result != RDSKcpChannelResult::SuccessKcpChannelResult)
+				return result;
+			batchBytes += bytesRead;
 		}
-		m_condition.notify_all();
+		if (batchBytes != 0)
+		{
+			std::vector<std::uint8_t> chunk(buffer.data(), buffer.data() + batchBytes);
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_pendingReadBytes += chunk.size();
+				m_pendingReads.push_back(std::move(chunk));
+			}
+			m_condition.notify_all();
+		}
+		if (exhausted)
+			return RDSKcpChannelResult::NoDataKcpChannelResult;
 	}
 }
 

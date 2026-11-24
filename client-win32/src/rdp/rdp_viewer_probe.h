@@ -20,6 +20,8 @@
 
 namespace remote
 {
+RECT FitViewerToViewport(const SIZE &viewport, const SIZE &desktop);
+
 class RDSViewerProbe
 {
 public:
@@ -44,7 +46,11 @@ public:
 private:
 	RDSViewerProbe(const RDSViewerProbe &) = delete;
 	RDSViewerProbe &operator=(const RDSViewerProbe &) = delete;
-	HRESULT subscribeEvents();
+	HRESULT configureViewer();
+	void layoutViewer();
+	static LRESULT CALLBACK viewerHostProcedure(
+		HWND window, UINT message, WPARAM wordParameter, LPARAM longParameter,
+		UINT_PTR subclassId, DWORD_PTR referenceData);
 
 	Microsoft::WRL::ComPtr<IRDPSRAPIViewer> m_viewer;
 	Microsoft::WRL::ComPtr<IConnectionPoint> m_connectionPoint;

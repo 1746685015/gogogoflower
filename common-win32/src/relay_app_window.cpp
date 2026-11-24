@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "remote/com_apartment.h"
+#include "remote/device_access.h"
 #include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
@@ -43,6 +44,9 @@ constexpr UINT RELAY_DATA_OFFER_MESSAGE = WM_APP + 5U;
 constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
 constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
 constexpr UINT_PTR REGISTRATION_RETRY_TIMER_ID = 2U;
+constexpr UINT_PTR DEVICE_ACCESS_RENEWAL_TIMER_ID = 3U;
+constexpr UINT DEVICE_ACCESS_RENEWAL_MILLISECONDS = 60U * 1000U;
+constexpr auto TEMPORARY_DEVICE_ACCESS_LIFETIME = std::chrono::minutes(5);
 constexpr UINT REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS = 2000U;
 constexpr unsigned int MAXIMUM_REGISTRATION_RETRIES = 3U;
 constexpr int CONNECT_CONTROL_ID = 1001;
@@ -265,6 +269,7 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	: m_role(role)
 	, m_instance(nullptr)
 	, m_window(nullptr)
+	, m_ownerWindow(nullptr)
 	, m_addressLabel(nullptr)
 	, m_addressEdit(nullptr)
 	, m_portLabel(nullptr)
@@ -297,6 +302,10 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_registrationRetry(0)
 	, m_registeredRelayAddress()
 	, m_registeredRelayPort(0)
+	, m_deviceAccessToken()
+	, m_deviceAccessPersistent(false)
+	, m_temporaryAccessConsumed(false)
+	, m_deviceAccessEnabledAt()
 {
 	m_connection.setDataOfferObserver(this);
 	m_connection.setInvitationObserver(this);
@@ -306,9 +315,87 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 
 RDSRelayAppWindow::~RDSRelayAppWindow()
 {
+	close();
 	if (m_controller != nullptr)
+	{
 		m_controller->stop();
+		m_controller->setDeviceAccess(RDSSha256Digest{}, L"", false);
+	}
 	m_connection.stop();
+	SecureZeroMemory(m_deviceAccessToken.data(), m_deviceAccessToken.size() * sizeof(wchar_t));
+}
+
+void RDSRelayAppWindow::setOwnerWindow(HWND ownerWindow)
+{
+	if (!isOpen())
+		m_ownerWindow = ownerWindow;
+}
+
+void RDSRelayAppWindow::show()
+{
+	if (isOpen())
+	{
+		ShowWindow(m_window, IsIconic(m_window) ? SW_RESTORE : SW_SHOW);
+		SetForegroundWindow(m_window);
+	}
+}
+
+void RDSRelayAppWindow::close()
+{
+	if (isOpen())
+		DestroyWindow(m_window);
+}
+
+bool RDSRelayAppWindow::isOpen() const
+{
+	return m_window != nullptr;
+}
+
+bool RDSRelayAppWindow::isRegistered() const
+{
+	return m_registered;
+}
+
+bool RDSRelayAppWindow::isConnectionActive() const
+{
+	return m_connectionActive || m_registrationRetry != 0;
+}
+
+bool RDSRelayAppWindow::isTemporaryAccessConsumed() const
+{
+	return m_temporaryAccessConsumed;
+}
+
+std::wstring RDSRelayAppWindow::status() const
+{
+	return isOpen() ? WindowText(m_statusLabel) : std::wstring{};
+}
+
+int RDSRelayAppWindow::configureDeviceAccess(
+	const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
+	const std::wstring &bindingKey, const std::wstring &expectedId, bool unattended, bool persistent)
+{
+	const bool server = m_role == RDSRelayRole::ServerRelayRole;
+	RDSSha256Digest binding{};
+	if (isOpen() || m_controller == nullptr || address.empty() || port == 0
+		|| !IsValidPairingToken(relayToken) || (!server && expectedId.empty())
+		|| (unattended && (!server || !persistent)) || (persistent && !server)
+		|| !DecodeDeviceAccessBinding(bindingKey, &binding) || binding == RDSSha256Digest{})
+	{
+		SecureZeroMemory(binding.data(), binding.size());
+		return ERROR_INVALID_PARAMETER;
+	}
+	SecureZeroMemory(m_deviceAccessToken.data(), m_deviceAccessToken.size() * sizeof(wchar_t));
+	m_deviceAccessToken = relayToken;
+	m_registeredRelayAddress = address;
+	m_registeredRelayPort = port;
+	m_deviceAccessPersistent = persistent;
+	m_temporaryAccessConsumed = false;
+	m_deviceAccessEnabledAt = std::chrono::steady_clock::now();
+	m_registrationRecoveryEnabled = persistent;
+	m_controller->setDeviceAccess(binding, expectedId, unattended);
+	SecureZeroMemory(binding.data(), binding.size());
+	return ERROR_SUCCESS;
 }
 
 int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
@@ -342,7 +429,7 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		CW_USEDEFAULT,
 		900,
 		620,
-		nullptr,
+		m_ownerWindow,
 		nullptr,
 		instance,
 		this);
@@ -357,12 +444,27 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		ReleaseDC(m_window, deviceContext);
 	}
 	if (!createControls() || !createApplicationMenu())
-		return static_cast<int>(GetLastError());
+	{
+		const DWORD error = GetLastError();
+		close();
+		return error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : static_cast<int>(error);
+	}
 	if (m_controller != nullptr)
 	{
 		const HRESULT result = m_controller->initialize(m_sessionHost);
 		if (FAILED(result))
+		{
+			close();
 			return static_cast<int>(result);
+		}
+	}
+	if (!m_deviceAccessToken.empty())
+	{
+		for (HWND control : {m_addressLabel, m_addressEdit, m_portLabel, m_portEdit, m_keyLabel, m_keyEdit})
+			ShowWindow(control, SW_HIDE);
+		RECT clientArea = {};
+		if (GetClientRect(m_window, &clientArea))
+			layoutControls(clientArea.right, clientArea.bottom);
 	}
 	const std::wstring privilegeLabel = !m_privilegeStatusKnown ? L"Privilege status unknown"
 		: m_isElevated ? L"Administrator" : L"Standard privileges";
@@ -371,7 +473,9 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 
 	ShowWindow(m_window, showCommand);
 	UpdateWindow(m_window);
-	if (m_autoConnect && m_role == RDSRelayRole::ServerRelayRole)
+	if (!m_deviceAccessToken.empty())
+		connectToRelay();
+	else if (m_autoConnect && m_role == RDSRelayRole::ServerRelayRole)
 	{
 		appendLog(L"Visible startup mode requested; registering a fresh one-time token.");
 		connectToRelay();
@@ -604,6 +708,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			handleControlLeaseTimer();
 		else if (wordParameter == REGISTRATION_RETRY_TIMER_ID)
 			retryRegistration();
+		else if (wordParameter == DEVICE_ACCESS_RENEWAL_TIMER_ID)
+			renewDeviceAccess();
 		return 0;
 	case RELAY_EVENT_MESSAGE:
 	{
@@ -661,10 +767,19 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	case WM_DESTROY:
 		KillTimer(m_window, CONTROL_LEASE_TIMER_ID);
 		KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
+		KillTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID);
 		m_registrationRetry = 0;
 		stopRelaySession();
-		PostQuitMessage(0);
+		if (m_ownerWindow == nullptr)
+			PostQuitMessage(0);
 		return 0;
+	case WM_NCDESTROY:
+	{
+		const LRESULT result = DefWindowProcW(m_window, message, wordParameter, longParameter);
+		SetWindowLongPtrW(m_window, GWLP_USERDATA, 0);
+		m_window = nullptr;
+		return result;
+	}
 	default:
 		return DefWindowProcW(m_window, message, wordParameter, longParameter);
 	}
@@ -984,9 +1099,11 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 	MoveWindow(m_keyLabel, x, labelY, keyWidth, labelHeight, TRUE);
 	MoveWindow(m_keyEdit, x, editY, keyWidth, editHeight, TRUE);
 	x += keyWidth + margin;
-	MoveWindow(m_connectButton, x, editY, buttonWidth, editHeight, TRUE);
+	const bool managedAccess = !m_deviceAccessToken.empty();
+	MoveWindow(m_connectButton, managedAccess ? margin : x, managedAccess ? margin : editY,
+		buttonWidth, editHeight, TRUE);
 
-	const int statusY = editY + editHeight + margin;
+	const int statusY = (managedAccess ? margin : editY) + editHeight + margin;
 	const bool showControlButton = m_controller != nullptr
 		&& m_controller->supportsControlToggle();
 	const int controlWidth = showControlButton ? scaled(120) : 0;
@@ -1063,6 +1180,9 @@ void RDSRelayAppWindow::toggleConnection()
 {
 	if (m_connectionActive || m_registrationRetry != 0)
 		disconnectFromRelay();
+	else if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent
+		&& m_role == RDSRelayRole::ServerRelayRole && m_registrationAttempted)
+		setStatus(L"Return to the device window to generate a fresh access password.");
 	else
 		connectToRelay();
 }
@@ -1080,9 +1200,10 @@ void RDSRelayAppWindow::connectToRelay()
 		backendPolicy = RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy;
 	}
 	const bool retrying = m_registrationRetry != 0;
+	const bool managedAccess = !m_deviceAccessToken.empty();
 	std::wstring address = m_registeredRelayAddress;
 	std::uint16_t port = m_registeredRelayPort;
-	if (!retrying)
+	if (!retrying && !managedAccess)
 	{
 		address = WindowText(m_addressEdit);
 		const std::wstring portText = WindowText(m_portEdit);
@@ -1098,10 +1219,10 @@ void RDSRelayAppWindow::connectToRelay()
 		port = static_cast<std::uint16_t>(parsedPort);
 	}
 
-	std::wstring token = WindowText(m_keyEdit);
+	std::wstring token = managedAccess ? m_deviceAccessToken : WindowText(m_keyEdit);
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	int result = ERROR_SUCCESS;
-	if (server && (m_registrationAttempted || token.empty()))
+	if (server && !managedAccess && (m_registrationAttempted || token.empty()))
 	{
 		SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
 		result = GeneratePairingToken(&token);
@@ -1114,7 +1235,8 @@ void RDSRelayAppWindow::connectToRelay()
 		m_registrationAttempted = true;
 		m_registeredRelayAddress = address;
 		m_registeredRelayPort = port;
-		SetWindowTextW(m_keyEdit, token.c_str());
+		if (!managedAccess)
+			SetWindowTextW(m_keyEdit, token.c_str());
 	}
 	SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
 	if (result != ERROR_SUCCESS)
@@ -1127,7 +1249,8 @@ void RDSRelayAppWindow::connectToRelay()
 		}
 		MessageBoxW(
 			m_window,
-			server ? L"Registration could not start. Check the Relay endpoint, token and local settings."
+			managedAccess ? L"Device access could not start. Check relay settings and device credentials."
+			: server ? L"Registration could not start. Check the Relay endpoint, token and local settings."
 				: L"Connection could not start. Use a 64-character one-time token generated by the Server.",
 			L"Connection error",
 			MB_OK | MB_ICONERROR);
@@ -1172,6 +1295,8 @@ void RDSRelayAppWindow::stopRelaySession()
 	const bool wasActive = m_connectionActive;
 	m_connectionActive = false;
 	m_registered = false;
+	if (m_window != nullptr)
+		KillTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID);
 	if (m_controller != nullptr)
 		m_controller->stop();
 	m_connection.stop();
@@ -1198,7 +1323,7 @@ void RDSRelayAppWindow::stopRelaySession()
 
 void RDSRelayAppWindow::toggleRegistrationRecovery()
 {
-	if (m_role != RDSRelayRole::ServerRelayRole)
+	if (m_role != RDSRelayRole::ServerRelayRole || !m_deviceAccessToken.empty())
 		return;
 	m_registrationRecoveryEnabled = !m_registrationRecoveryEnabled;
 	CheckMenuItem(GetMenu(m_window), REGISTRATION_RECOVERY_MENU_ID,
@@ -1214,8 +1339,10 @@ void RDSRelayAppWindow::toggleRegistrationRecovery()
 
 void RDSRelayAppWindow::scheduleRegistrationRetry()
 {
-	const UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS << m_registrationRetry;
-	++m_registrationRetry;
+	const UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS
+		<< (std::min)(m_registrationRetry, MAXIMUM_REGISTRATION_RETRIES);
+	if (m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES)
+		++m_registrationRetry;
 	if (SetTimer(m_window, REGISTRATION_RETRY_TIMER_ID, delay, nullptr) == 0)
 	{
 		m_registrationRetry = 0;
@@ -1224,8 +1351,10 @@ void RDSRelayAppWindow::scheduleRegistrationRetry()
 	}
 	setConnectionControlsEnabled(false);
 	SetWindowTextW(m_connectButton, L"Cancel retry");
-	const std::wstring status = L"Relay lost. Registration retry " + std::to_wstring(m_registrationRetry)
-		+ L"/" + std::to_wstring(MAXIMUM_REGISTRATION_RETRIES) + L" scheduled; old sessions ended.";
+	const std::wstring status = m_deviceAccessPersistent
+		? L"Relay lost. Device will register again automatically."
+		: L"Relay lost. Registration retry " + std::to_wstring(m_registrationRetry)
+			+ L"/" + std::to_wstring(MAXIMUM_REGISTRATION_RETRIES) + L" scheduled; old sessions ended.";
 	appendLog(status);
 	setStatus(status);
 }
@@ -1237,6 +1366,15 @@ void RDSRelayAppWindow::retryRegistration()
 	KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
 	if (m_registrationRecoveryEnabled && m_registrationRetry != 0 && !m_connectionActive)
 		connectToRelay();
+}
+
+void RDSRelayAppWindow::renewDeviceAccess()
+{
+	if (!m_deviceAccessPersistent || !m_registered || !m_connectionActive)
+		return;
+	const int result = m_connection.rotatePairingToken(m_deviceAccessToken);
+	if (result != ERROR_SUCCESS)
+		appendLog(HresultMessage(L"Device registration renewal", HRESULT_FROM_WIN32(result)));
 }
 
 void RDSRelayAppWindow::restartWithElevation()
@@ -1297,6 +1435,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
 	{
 		m_registered = true;
+		if (m_deviceAccessPersistent
+			&& SetTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID, DEVICE_ACCESS_RENEWAL_MILLISECONDS, nullptr) == 0)
+			appendLog(L"Automatic device registration renewal could not be scheduled.");
 		if (m_registrationRetry != 0)
 		{
 			m_registrationRetry = 0;
@@ -1308,6 +1449,20 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	else if (event.type == RDSRelayEventType::PairedRelayEventType
 		&& m_controller != nullptr)
 	{
+		if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent
+			&& m_role == RDSRelayRole::ServerRelayRole)
+		{
+			if (m_temporaryAccessConsumed
+				|| std::chrono::steady_clock::now() - m_deviceAccessEnabledAt >= TEMPORARY_DEVICE_ACCESS_LIFETIME)
+			{
+				m_controller->onParticipantDisconnected(event.sessionId);
+				m_connection.closeSession(event.sessionId);
+				setStatus(L"The temporary access password has expired or was already used.");
+				return;
+			}
+			m_temporaryAccessConsumed = true;
+		}
+		renewDeviceAccess();
 		const HRESULT result = m_controller->onPaired(
 			&m_connection,
 			event.sessionId,
@@ -1321,8 +1476,11 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		}
 		else if (result == S_FALSE)
 		{
-			appendLog(L"Ephemeral key exchange started; compare the verification code on both endpoints.");
-			setStatus(L"Waiting for end-to-end key verification.");
+			const wchar_t *message = m_deviceAccessToken.empty()
+				? L"Ephemeral key exchange started; compare the code on both endpoints."
+				: L"Authenticating the device and the access password.";
+			appendLog(message);
+			setStatus(message);
 		}
 		else
 		{
@@ -1353,7 +1511,8 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		const bool wasRetrying = m_registrationRetry != 0;
 		const bool retry = m_role == RDSRelayRole::ServerRelayRole && !m_elevationPending
 			&& m_registrationRecoveryEnabled && event.retryableConnectionLoss
-			&& (m_registered || wasRetrying) && m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES;
+			&& (m_registered || wasRetrying || m_deviceAccessPersistent)
+			&& (m_deviceAccessPersistent || m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES);
 		stopRelaySession();
 		if (retry)
 		{
@@ -1645,6 +1804,8 @@ void RDSRelayAppWindow::toggleRecording()
 
 void RDSRelayAppWindow::generatePairingToken()
 {
+	if (!m_deviceAccessToken.empty())
+		return;
 	if (m_role != RDSRelayRole::ServerRelayRole)
 		return;
 	if (m_registrationRetry != 0)
@@ -1681,6 +1842,8 @@ void RDSRelayAppWindow::generatePairingToken()
 
 void RDSRelayAppWindow::copyPairingToken()
 {
+	if (!m_deviceAccessToken.empty())
+		return;
 	if (m_role != RDSRelayRole::ServerRelayRole)
 		return;
 	std::wstring token = WindowText(m_keyEdit);
@@ -1809,6 +1972,8 @@ void RDSRelayAppWindow::revokeTrustedDevices()
 
 void RDSRelayAppWindow::savePersistentConnection()
 {
+	if (!m_deviceAccessToken.empty())
+		return;
 	RDSPersistentConnection connection;
 	connection.address = WindowText(m_addressEdit);
 	connection.pairingKey = PERSISTED_ONE_TIME_TOKEN_MARKER;

@@ -369,6 +369,46 @@ bool TestRotationFeatureBoundToCommitment()
 			== remote::RDSKeyExchangeResult::CommitmentMismatchKeyExchangeResult;
 }
 
+bool TestDeviceAccessBinding(bool matching)
+{
+	using Result = remote::RDSKeyExchangeResult;
+	remote::RDSSha256Digest serverBinding{};
+	remote::RDSSha256Digest clientBinding{};
+	serverBinding[0] = 1;
+	clientBinding[0] = matching ? 1 : 2;
+	remote::RDSKeyExchange server;
+	remote::RDSKeyExchange client;
+	RDSExchangeMessages messages;
+	std::wstring serverCode;
+	std::wstring clientCode;
+	std::vector<std::uint8_t> clientConfirmation;
+
+	if (server.initializeWithAccessBinding(TestSessionId(),
+		TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole), 1, serverBinding, &messages.serverCommit)
+			!= Result::SuccessKeyExchangeResult
+		|| client.initializeWithAccessBinding(TestSessionId(),
+			TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole), 1, clientBinding, &messages.clientCommit)
+			!= Result::SuccessKeyExchangeResult
+		|| server.receiveCommit(messages.clientCommit, &messages.serverReveal) != Result::SuccessKeyExchangeResult
+		|| client.receiveCommit(messages.serverCommit, &messages.clientReveal) != Result::SuccessKeyExchangeResult
+		|| server.receiveReveal(messages.clientReveal, &serverCode) != Result::SuccessKeyExchangeResult
+		|| client.receiveReveal(messages.serverReveal, &clientCode) != Result::SuccessKeyExchangeResult
+		|| client.confirmAuthenticationCode(true, &clientConfirmation) != Result::SuccessKeyExchangeResult)
+	{
+		return false;
+	}
+	const Result result = server.receiveConfirmation(clientConfirmation);
+	if (!matching)
+		return result == Result::AuthenticationFailedKeyExchangeResult
+			&& server.state() != remote::RDSKeyExchangeState::ReadyKeyExchangeState;
+	std::vector<std::uint8_t> serverConfirmation;
+	return result == Result::SuccessKeyExchangeResult
+		&& server.confirmAuthenticationCode(true, &serverConfirmation) == Result::SuccessKeyExchangeResult
+		&& client.receiveConfirmation(serverConfirmation) == Result::SuccessKeyExchangeResult
+		&& server.state() == remote::RDSKeyExchangeState::ReadyKeyExchangeState
+		&& client.state() == remote::RDSKeyExchangeState::ReadyKeyExchangeState;
+}
+
 } // namespace
 
 int main()
@@ -407,6 +447,11 @@ int main()
 	{
 		std::cerr << "Key rotation feature downgrade was accepted.\n";
 		return 7;
+	}
+	if (!TestDeviceAccessBinding(true) || !TestDeviceAccessBinding(false))
+	{
+		std::cerr << "Device access password binding test failed.\n";
+		return 8;
 	}
 	std::cout << "Key exchange tests passed.\n";
 	return 0;
