@@ -365,21 +365,91 @@ bool WaitWithMessages(
 	return completed();
 }
 
+constexpr COLORREF BASELINE_MARKER_COLOR = RGB(32, 216, 72);
+constexpr COLORREF CONTRAST_MARKER_COLOR = RGB(224, 24, 192);
+constexpr COLORREF BASELINE_FOOTER_COLOR = RGB(26, 72, 224);
+constexpr COLORREF CONTRAST_FOOTER_COLOR = RGB(244, 156, 16);
+constexpr UINT VISUAL_SAMPLE_DEADLINE_MS = 12000;
+constexpr unsigned int VISUAL_BURST_UPDATES = 24;
+constexpr unsigned int VISUAL_BURST_INTERVAL_MS = 35;
+
+void PaintDocumentPage(HDC context, const RECT &page, bool contrast, unsigned int scrollPosition)
+{
+	constexpr wchar_t DOCUMENT_LINES[2][3][72] = {
+		{L"Remote desktop course report — Spring results",
+			L"The quick brown fox jumps over the lazy dog. 0123456789.",
+			L"Pairing, authentication, stream readiness, and viewer permissions."},
+		{L"Project implementation notes — Summer results",
+			L"Pack my box with five dozen liquor jugs. 9876543210.",
+			L"Transport recovery, throughput, and desktop update response time."},
+	};
+	const int saved = SaveDC(context);
+	const auto &lines = DOCUMENT_LINES[contrast ? 1U : 0U];
+	SelectObject(context, GetStockObject(DEFAULT_GUI_FONT));
+	SetBkMode(context, TRANSPARENT);
+	RECT column = page;
+	for (int columnIndex = 0; columnIndex < 2; ++columnIndex)
+	{
+		const LONG width = (page.right - page.left) / 2;
+		column.left = page.left + columnIndex * width + 15;
+		column.right = column.left + width - 30;
+		column.top = page.top + static_cast<LONG>(scrollPosition % 21U);
+		for (int row = 0; column.top + 24 < page.bottom - 20; ++row)
+		{
+			RECT line = column;
+			line.bottom = line.top + 22;
+			const COLORREF color = row % 5 == 0 ? RGB(23, 64, 150) : RGB(36, 38, 44);
+			SetTextColor(context, color);
+			const unsigned int lineIndex = (row + columnIndex + scrollPosition / 21U) % 3U;
+			DrawTextW(context, lines[lineIndex], -1, &line,
+				DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+			column.top += row % 5 == 0 ? 32 : 21;
+		}
+	}
+	if (saved != 0)
+		RestoreDC(context, saved);
+}
+
 LRESULT CALLBACK PaintVisualMarker(HWND window, UINT message, WPARAM wordParameter, LPARAM longParameter)
 {
 	if (message != WM_PAINT)
 		return DefWindowProcW(window, message, wordParameter, longParameter);
 	PAINTSTRUCT paint{};
 	const HDC context = BeginPaint(window, &paint);
-	SetBkColor(context, static_cast<COLORREF>(GetWindowLongPtrW(window, GWLP_USERDATA)));
+	const UINT_PTR state = static_cast<UINT_PTR>(GetWindowLongPtrW(window, GWLP_USERDATA));
+	const bool contrast = (state & 1U) != 0;
+	const bool document = (state & 2U) != 0;
+	const auto scrollPosition = static_cast<unsigned int>(state >> 2U);
+	const COLORREF color = contrast ? CONTRAST_MARKER_COLOR : BASELINE_MARKER_COLOR;
+	SetBkColor(context, document ? RGB(247, 246, 241) : color);
 	ExtTextOutW(context, 0, 0, ETO_OPAQUE, &paint.rcPaint, nullptr, 0, nullptr);
+	if (document)
+	{
+		RECT page{};
+		GetClientRect(window, &page);
+		const LONG stripeHeight = 92;
+		const LONG lowerStripeTop = page.bottom * 3 / 5;
+		RECT header{0, 0, page.right, stripeHeight};
+		RECT footer{0, lowerStripeTop, page.right, lowerStripeTop + stripeHeight};
+		SetBkColor(context, color);
+		ExtTextOutW(context, 0, 0, ETO_OPAQUE, &header, nullptr, 0, nullptr);
+		SetBkColor(context, contrast ? CONTRAST_FOOTER_COLOR : BASELINE_FOOTER_COLOR);
+		ExtTextOutW(context, 0, 0, ETO_OPAQUE, &footer, nullptr, 0, nullptr);
+		page.top += stripeHeight + (contrast ? 28 : 14);
+		RECT upperPage = page;
+		upperPage.bottom = footer.top;
+		PaintDocumentPage(context, upperPage, contrast, scrollPosition);
+		page.top = footer.bottom + (contrast ? 28 : 14);
+		PaintDocumentPage(context, page, contrast, scrollPosition);
+	}
 	EndPaint(window, &paint);
 	return 0;
 }
 
-void DrawVisualMarker(HWND window, COLORREF color)
+void DrawVisualMarker(HWND window, bool contrast, bool document, unsigned int scrollPosition)
 {
-	SetWindowLongPtrW(window, GWLP_USERDATA, static_cast<LONG_PTR>(color));
+	const auto state = static_cast<LONG_PTR>((scrollPosition << 2U) | (contrast ? 1U : 0U) | (document ? 2U : 0U));
+	SetWindowLongPtrW(window, GWLP_USERDATA, state);
 	InvalidateRect(window, nullptr, FALSE);
 	UpdateWindow(window);
 	GdiFlush();
@@ -394,11 +464,23 @@ bool VisualColorsMatch(COLORREF pixel, COLORREF color)
 		&& std::abs(GetBValue(pixel) - GetBValue(color)) <= CHANNEL_TOLERANCE;
 }
 
+void PumpVisualMessages()
+{
+	MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
+	MSG message{};
+	while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+	{
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+}
+
 bool ObserveVisualChange(
+	unsigned int timeoutMilliseconds,
 	const std::function<bool()> &visible,
 	std::chrono::steady_clock::time_point *observed)
 {
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMilliseconds);
 	do
 	{
 		if (visible())
@@ -406,13 +488,7 @@ bool ObserveVisualChange(
 			*observed = std::chrono::steady_clock::now();
 			return true;
 		}
-		MsgWaitForMultipleObjects(0, nullptr, FALSE, 5, QS_ALLINPUT);
-		MSG message{};
-		while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
-		{
-			TranslateMessage(&message);
-			DispatchMessageW(&message);
-		}
+		PumpVisualMessages();
 	} while (std::chrono::steady_clock::now() < deadline);
 	return false;
 }
@@ -452,7 +528,7 @@ bool FindVisualMarker(HDC screen, const RECT &bounds, POINT preferred, COLORREF 
 			const std::uint32_t value = pixels[index];
 			return VisualColorsMatch(RGB((value >> 16U) & 0xFFU, (value >> 8U) & 0xFFU, value & 0xFFU), color);
 		};
-		// Search only the test Viewer and require a solid interior, not a matching isolated pixel.
+		// Search inside the test window for an interior point that tolerates edge blending.
 		for (int y = 6; y < height - 6; y += 3)
 		{
 			for (int x = 6; x < width - 6; x += 3)
@@ -475,22 +551,28 @@ bool FindVisualMarker(HDC screen, const RECT &bounds, POINT preferred, COLORREF 
 	return nearest < width + height;
 }
 
-bool MeasureVisualLatency(HWND viewerParent, unsigned int sampleCount, remote::RDSViewerProbe *viewer)
+bool MeasureVisualLatency(
+	HWND viewerParent,
+	unsigned int sampleCount,
+	bool document,
+	bool burst,
+	remote::RDSViewerProbe *viewer,
+	const remote::RDSRdpTransportStream &stream,
+	const remote::RDSKcpUdpSession *kcpSession)
 {
-	constexpr long MARKER_WIDTH = 280;
-	constexpr long MARKER_HEIGHT = 180;
 	constexpr long WINDOW_MARGIN = 20;
 	constexpr wchar_t MARKER_CLASS[] = L"RDSVisualLatencyMarker";
-	constexpr COLORREF BASELINE_COLOR = RGB(32, 216, 72);
-	constexpr COLORREF CONTRAST_COLOR = RGB(224, 24, 192);
 
 	MONITORINFO monitor{};
 	monitor.cbSize = sizeof(monitor);
 	if (!GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &monitor))
 		return false;
-	const long viewportWidth = (std::min)(640L,
-		monitor.rcWork.right - monitor.rcWork.left - MARKER_WIDTH - 3 * WINDOW_MARGIN);
-	const long viewportHeight = (std::min)(480L, monitor.rcWork.bottom - monitor.rcWork.top - 2 * WINDOW_MARGIN);
+	const LONG workWidth = monitor.rcWork.right - monitor.rcWork.left;
+	const LONG workHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+	const LONG markerWidth = document ? (std::min)(1280L, workWidth * 3 / 5) : 280L;
+	const LONG markerHeight = document ? (std::min)(900L, workHeight - 2 * WINDOW_MARGIN) : 180L;
+	const LONG viewportWidth = (std::min)(640L, workWidth - markerWidth - 3 * WINDOW_MARGIN);
+	const LONG viewportHeight = (std::min)(480L, workHeight - 2 * WINDOW_MARGIN);
 	if (viewportWidth < 240 || viewportHeight < 160)
 		return false;
 	const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -503,10 +585,26 @@ bool MeasureVisualLatency(HWND viewerParent, unsigned int sampleCount, remote::R
 
 	const long markerLeft = monitor.rcWork.left + WINDOW_MARGIN;
 	const long markerTop = monitor.rcWork.top + WINDOW_MARGIN;
-	const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> marker(
-		CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, MARKER_CLASS, L"RDP visual latency marker",
-			WS_POPUP, markerLeft, markerTop, MARKER_WIDTH, MARKER_HEIGHT, nullptr, nullptr, instance, nullptr),
-		&DestroyWindow);
+	using RDSVisualWindow = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>;
+	const auto createMarker = [&](HWND owner)
+	{
+		return RDSVisualWindow(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+			MARKER_CLASS, L"RDP visual latency marker", WS_POPUP, markerLeft, markerTop,
+			markerWidth, markerHeight, owner, nullptr, instance, nullptr), &DestroyWindow);
+	};
+	const auto backdrop = burst ? createMarker(nullptr) : RDSVisualWindow(nullptr, &DestroyWindow);
+	if (burst)
+	{
+		if (!backdrop)
+			return false;
+		DrawVisualMarker(backdrop.get(), true, true, 0);
+		if (!SetWindowPos(backdrop.get(), HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE))
+		{
+			return false;
+		}
+	}
+	const auto marker = createMarker(backdrop.get());
 	if (!marker
 		|| !SetWindowPos(viewerParent, HWND_TOPMOST, monitor.rcWork.right - viewportWidth - WINDOW_MARGIN,
 			markerTop, viewportWidth, viewportHeight, SWP_SHOWWINDOW | SWP_NOACTIVATE)
@@ -518,9 +616,14 @@ bool MeasureVisualLatency(HWND viewerParent, unsigned int sampleCount, remote::R
 	RECT markerBounds{};
 	if (!GetWindowRect(marker.get(), &markerBounds))
 		return false;
+	RECT markerClient{};
+	POINT markerOrigin{};
+	if (!GetClientRect(marker.get(), &markerClient) || !ClientToScreen(marker.get(), &markerOrigin))
+		return false;
 	const POINT sourcePoint{
-		markerBounds.left + (markerBounds.right - markerBounds.left) / 2,
-		markerBounds.top + (markerBounds.bottom - markerBounds.top) / 2};
+		markerOrigin.x + markerClient.right / 2,
+		markerOrigin.y + (document ? 36 : markerClient.bottom / 2)};
+	POINT sourceBottom{sourcePoint.x, markerOrigin.y + markerClient.bottom * 3 / 5 + 46};
 	const auto releaseContext = [](HDC context) { ReleaseDC(nullptr, context); };
 	const std::unique_ptr<std::remove_pointer_t<HDC>, decltype(releaseContext)> screen(GetDC(nullptr), releaseContext);
 	if (!screen)
@@ -536,43 +639,134 @@ bool MeasureVisualLatency(HWND viewerParent, unsigned int sampleCount, remote::R
 	const RECT image = remote::FitViewerToViewport(
 		SIZE{viewerBounds.right - viewerBounds.left, viewerBounds.bottom - viewerBounds.top},
 		SIZE{sharedWidth, sharedHeight});
-	const POINT preferred{
-		viewerBounds.left + image.left + MulDiv(sourcePoint.x - sharedLeft, image.right - image.left, sharedWidth),
-		viewerBounds.top + image.top + MulDiv(sourcePoint.y - sharedTop, image.bottom - image.top, sharedHeight)};
-	const auto matchesAt = [&](POINT position, COLORREF color) {
+	const auto mapSourcePoint = [&](POINT source)
+	{
+		return POINT{
+			viewerBounds.left + image.left + MulDiv(source.x - sharedLeft, image.right - image.left, sharedWidth),
+			viewerBounds.top + image.top + MulDiv(source.y - sharedTop, image.bottom - image.top, sharedHeight)};
+	};
+	const auto matchesAt = [&](POINT position, COLORREF color)
+	{
 		return VisualColorsMatch(GetPixel(screen.get(), position.x, position.y), color);
 	};
-	DrawVisualMarker(marker.get(), BASELINE_COLOR);
+	DrawVisualMarker(marker.get(), false, document, 0);
 	std::chrono::steady_clock::time_point displayed{};
-	if (!ObserveVisualChange([&]() { return matchesAt(sourcePoint, BASELINE_COLOR); }, &displayed))
+	if (!ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+		return matchesAt(sourcePoint, BASELINE_MARKER_COLOR);
+	}, &displayed))
 	{
 		std::wcerr << L"Visual probe could not see the local test marker.\n";
 		return false;
 	}
 	POINT viewerPoint{};
-	if (!ObserveVisualChange([&]() {
-		return FindVisualMarker(screen.get(), viewerBounds, preferred, BASELINE_COLOR, &viewerPoint);
+	if (!ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+		return FindVisualMarker(screen.get(), viewerBounds, mapSourcePoint(sourcePoint), BASELINE_MARKER_COLOR, &viewerPoint);
 	}, &displayed))
 	{
 		std::wcerr << L"Visual probe could not locate the baseline marker in the Viewer.\n";
 		return false;
 	}
+	POINT viewerBottom = viewerPoint;
+	const POINT preferredSourceBottom = sourceBottom;
+	if (document && !ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+		return FindVisualMarker(screen.get(), markerBounds, preferredSourceBottom, BASELINE_FOOTER_COLOR, &sourceBottom);
+	}, &displayed))
+	{
+		std::wcerr << L"Visual probe could not see the local document bar. pixel=0x"
+			<< std::hex << GetPixel(screen.get(), sourceBottom.x, sourceBottom.y) << std::dec << L".\n";
+		return false;
+	}
+	if (document && !ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+		return FindVisualMarker(screen.get(), viewerBounds, mapSourcePoint(sourceBottom),
+			BASELINE_FOOTER_COLOR, &viewerBottom);
+	}, &displayed))
+	{
+		std::wcerr << L"Visual probe could not locate the document footer in the Viewer.\n";
+		return false;
+	}
+	std::wcerr << L"RDS_VISUAL_GEOMETRY source=" << markerWidth << L"x" << markerHeight
+		<< L" viewer=" << viewportWidth << L"x" << viewportHeight << L"\n";
 
 	for (unsigned int sample = 1; sample <= sampleCount; ++sample)
 	{
-		// Vary phase relative to the desktop capture timer without overlapping display changes.
+		// Separate trials from one another and vary the phase relative to the capture timer.
 		Sleep(31U + (sample * 11U) % 41U);
-		const COLORREF color = sample % 2U == 1U ? CONTRAST_COLOR : BASELINE_COLOR;
-		DrawVisualMarker(marker.get(), color);
-		std::chrono::steady_clock::time_point sourceVisible{};
-		if (!ObserveVisualChange([&]() { return matchesAt(sourcePoint, color); }, &sourceVisible)
-			|| !ObserveVisualChange([&]() { return matchesAt(viewerPoint, color); }, &displayed))
+		std::uint64_t initialBytes = 0;
+		std::uint64_t bytesAfterInput = 0;
+		std::size_t peakPendingReadBytes = 0;
+		std::int64_t inputDuration = 0;
+		if (burst)
 		{
-			std::wcerr << L"Visual probe timed out on sample " << sample << L".\n";
+			if (!SetWindowPos(marker.get(), HWND_TOPMOST, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE))
+			{
+				return false;
+			}
+			DrawVisualMarker(marker.get(), false, document, 0);
+			if (!ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]()
+			{
+				if (!matchesAt(sourcePoint, BASELINE_MARKER_COLOR) || !matchesAt(sourceBottom, BASELINE_FOOTER_COLOR))
+					return false;
+				return (matchesAt(viewerPoint, BASELINE_MARKER_COLOR) || FindVisualMarker(screen.get(), viewerBounds,
+					mapSourcePoint(sourcePoint), BASELINE_MARKER_COLOR, &viewerPoint))
+					&& (matchesAt(viewerBottom, BASELINE_FOOTER_COLOR) || FindVisualMarker(screen.get(), viewerBounds,
+						mapSourcePoint(sourceBottom), BASELINE_FOOTER_COLOR, &viewerBottom));
+			}, &displayed))
+			{
+				std::wcerr << L"Visual burst could not restore the document before sample " << sample
+					<< L"; source header/footer=" << matchesAt(sourcePoint, BASELINE_MARKER_COLOR)
+					<< L"/" << matchesAt(sourceBottom, BASELINE_FOOTER_COLOR) << L".\n";
+				return false;
+			}
+			initialBytes = stream.bytesReceived();
+			const auto inputStarted = std::chrono::steady_clock::now();
+			for (unsigned int update = 0; update < VISUAL_BURST_UPDATES; ++update)
+			{
+				DrawVisualMarker(marker.get(), false, document, (update + 1U) * 17U);
+				const auto nextUpdate = inputStarted + std::chrono::milliseconds((update + 1U) * VISUAL_BURST_INTERVAL_MS);
+				while (std::chrono::steady_clock::now() < nextUpdate)
+				{
+					if (kcpSession != nullptr)
+						peakPendingReadBytes = (std::max)(peakPendingReadBytes, kcpSession->pendingReadBytes());
+					PumpVisualMessages();
+				}
+			}
+			ShowWindow(marker.get(), SW_HIDE);
+			inputDuration = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - inputStarted).count();
+			bytesAfterInput = stream.bytesReceived();
+		}
+		const bool contrast = burst || sample % 2U == 1U;
+		const COLORREF color = contrast ? CONTRAST_MARKER_COLOR : BASELINE_MARKER_COLOR;
+		const COLORREF footer = contrast ? CONTRAST_FOOTER_COLOR : BASELINE_FOOTER_COLOR;
+		if (!burst)
+			DrawVisualMarker(marker.get(), contrast, document, 0);
+		std::chrono::steady_clock::time_point sourceVisible{};
+		if (!ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+			return matchesAt(sourcePoint, color) && (!document || matchesAt(sourceBottom, footer));
+		}, &sourceVisible) || !ObserveVisualChange(VISUAL_SAMPLE_DEADLINE_MS, [&]() {
+			if (burst && kcpSession != nullptr)
+				peakPendingReadBytes = (std::max)(peakPendingReadBytes, kcpSession->pendingReadBytes());
+			return matchesAt(viewerPoint, color) && (!document || matchesAt(viewerBottom, footer));
+		}, &displayed))
+		{
+			std::wcerr << L"Visual probe timed out on sample " << sample
+				<< L"; source header/footer=" << matchesAt(sourcePoint, color) << L"/"
+				<< matchesAt(sourceBottom, footer) << L", viewer header/footer="
+				<< matchesAt(viewerPoint, color) << L"/" << matchesAt(viewerBottom, footer)
+				<< L", local footer pixel=0x" << std::hex << GetPixel(screen.get(), sourceBottom.x, sourceBottom.y)
+				<< std::dec << L".\n";
 			return false;
 		}
 		const auto delay = std::chrono::duration_cast<std::chrono::microseconds>(displayed - sourceVisible);
 		std::wcerr << L"RDS_VISUAL sample=" << sample << L" source_to_viewer_us=" << delay.count() << L"\n";
+		if (burst)
+		{
+			std::wcerr << L"RDS_VISUAL_BURST sample=" << sample << L" updates=" << VISUAL_BURST_UPDATES
+				<< L" input_us=" << inputDuration << L" rx_before_hide=" << (bytesAfterInput - initialBytes)
+				<< L" rx_from_hide=" << (stream.bytesReceived() - bytesAfterInput)
+				<< L" peak_pending_read=" << peakPendingReadBytes << L"\n";
+		}
 	}
 	return true;
 }
@@ -782,6 +976,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	wchar_t visualSampleValue[16] = {};
 	std::uint16_t visualSamples = 0;
 	const DWORD visualSampleLength = GetEnvironmentVariableW(L"RDS_TEST_VISUAL_SAMPLES", visualSampleValue, 16);
+	const bool documentVisual = GetEnvironmentVariableW(L"RDS_TEST_VISUAL_DOCUMENT", nullptr, 0) != 0;
+	const bool burstVisual = GetEnvironmentVariableW(L"RDS_TEST_VISUAL_BURST", nullptr, 0) != 0;
 	if (visualSampleLength != 0 && (visualSampleLength >= 16
 		|| !ParsePort(visualSampleValue, &visualSamples) || visualSamples > 12 || fileRoot[0] == L'\0'))
 	{
@@ -1111,7 +1307,10 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	bool fileFailed = false;
 	const bool serverRole = role == remote::RDSRelayRole::ServerRelayRole;
 	if (exchangedRdpBytes && !serverRole && visualSamples != 0)
-		liveHoldPassed = MeasureVisualLatency(viewerParent, visualSamples, &viewerProbe);
+	{
+		liveHoldPassed = MeasureVisualLatency(viewerParent, visualSamples, documentVisual || burstVisual,
+			burstVisual, &viewerProbe, *stream.Get(), usesKcp ? &kcpSession : nullptr);
+	}
 	const auto sourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"server-stream.bin" : L"client-stream.bin");
 	const auto peerSourcePath = std::filesystem::path(fileRoot) / (serverRole ? L"client-stream.bin" : L"server-stream.bin");
 	const auto receivedPath = std::filesystem::path(fileRoot)
@@ -1172,13 +1371,15 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		if (liveHoldPassed)
 			std::wcerr << L"Concurrent bidirectional file transfer verified while RDP remained Streaming.\n";
 	}
-	if (liveHoldPassed && fileRoot[0] != L'\0')
+	if ((liveHoldPassed || visualSamples != 0) && fileRoot[0] != L'\0')
 	{
 		const auto completed = std::filesystem::path(fileRoot) / (serverRole ? L"server-done" : L"client-done");
 		const auto peerCompleted = std::filesystem::path(fileRoot) / (serverRole ? L"client-done" : L"server-done");
-		liveHoldPassed = WriteProbeFile(completed.wstring(), 1, 1) && WaitWithMessages([&]() {
+		const bool peerFinished = WriteProbeFile(completed.wstring(), 1, 1) && WaitWithMessages([&]() {
 			return std::filesystem::is_regular_file(peerCompleted);
-		}, []() { return false; }, std::chrono::seconds(20));
+		}, []() { return false; }, visualSamples == 0 ? std::chrono::seconds(20)
+			: std::chrono::seconds((visualSamples + 3U) * 24U));
+		liveHoldPassed = liveHoldPassed && peerFinished;
 	}
 
 	observer.stopFiles();

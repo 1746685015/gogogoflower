@@ -44,7 +44,7 @@ public:
 	virtual ~RDSServerSessionController() override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
-	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &expectedId, bool unattended) override;
+	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -107,7 +107,7 @@ private:
 		std::wstring authorizedFileRoot;
 		bool fileApprovalPending;
 		bool controlPending;
-		bool unattendedControl = false;
+		bool deviceAccess = false;
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
@@ -118,8 +118,6 @@ private:
 		std::unique_ptr<RDSKeyExchange> keyExchange;
 		bool loopback = false;
 		bool deviceAccess = false;
-		bool unattendedControl = false;
-		bool accessApprovalPending = false;
 	};
 	struct RDSPendingTransport
 	{
@@ -127,7 +125,7 @@ private:
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
 		bool loopback = false;
-		bool unattendedControl = false;
+		bool deviceAccess = false;
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	HRESULT openParticipant(
@@ -152,7 +150,11 @@ private:
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status);
 	HRESULT grantControl(
-		const RDSRelaySessionId &sessionId,
+		RDSRelaySessionId sessionId,
+		std::wstring *status,
+		std::wstring *nextButtonLabel);
+	void settleInitialDeviceControl(
+		RDSRelaySessionId sessionId,
 		std::wstring *status,
 		std::wstring *nextButtonLabel);
 	HRESULT updatePendingTransports(std::wstring *status);
@@ -174,7 +176,6 @@ private:
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
 	RDSSha256Digest m_deviceAccessBinding;
-	bool m_allowUnattendedAccess;
 	RDSSharingProbe m_sharing;
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;

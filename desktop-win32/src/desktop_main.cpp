@@ -177,6 +177,10 @@ void LoadRelaySettings(RDSRelaySettings *settings)
 			return;
 		}
 	}
+
+	settings->address = RDS_DEFAULT_RELAY_ADDRESS;
+	settings->port = RDS_DEFAULT_RELAY_PORT;
+	settings->pin = RDS_DEFAULT_RELAY_PIN;
 }
 
 bool SaveRelaySettings(const RDSRelaySettings &settings)
@@ -304,7 +308,6 @@ private:
 	bool confirm(UINT resource) const;
 	void editSettings();
 	void changeMode();
-	void toggleUnattended();
 	void changePassword();
 	void togglePasswordVisibility();
 	void stopHost();
@@ -428,9 +431,6 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 		if (notification == CBN_SELCHANGE)
 			changeMode();
 		break;
-	case IDC_UNATTENDED:
-		toggleUnattended();
-		break;
 	case IDC_CHANGE_PASSWORD:
 		changePassword();
 		break;
@@ -485,7 +485,6 @@ void RDSDesktopWindow::updateControls()
 	const bool credentialsAvailable = !m_localCode.empty() && !m_localPassword.empty();
 	const bool passwordAvailable = localPasswordAvailable();
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_HOST), hostIsOpen);
-	EnableWindow(GetDlgItem(m_dialog, IDC_UNATTENDED), m_persistent && !hostActive);
 	EnableWindow(GetDlgItem(m_dialog, IDC_RECEIVE_REMOTE), hostIsOpen || credentialsAvailable);
 	EnableWindow(GetDlgItem(m_dialog, IDC_SHOW_PASSWORD), passwordAvailable);
 	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_PASSWORD), passwordAvailable);
@@ -596,18 +595,11 @@ void RDSDesktopWindow::changeMode()
 	stopHost();
 	m_persistent = persistent;
 	m_temporaryIssueTime = 0;
-	CheckDlgButton(m_dialog, IDC_UNATTENDED, BST_UNCHECKED);
 	if (m_passwordVisible)
 		togglePasswordVisibility();
 	ClearSecret(&m_localPassword);
 	m_localPassword = std::move(password);
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, m_localPassword.c_str());
-}
-
-void RDSDesktopWindow::toggleUnattended()
-{
-	if (IsDlgButtonChecked(m_dialog, IDC_UNATTENDED) == BST_CHECKED && !confirm(IDS_CONFIRM_UNATTENDED))
-		CheckDlgButton(m_dialog, IDC_UNATTENDED, BST_UNCHECKED);
 }
 
 void RDSDesktopWindow::changePassword()
@@ -679,11 +671,10 @@ void RDSDesktopWindow::startHost()
 	{
 		m_host = std::make_unique<RDSHostWindow>(remote::RDSRelayRole::ServerRelayRole);
 		m_host->window.setOwnerWindow(m_dialog);
-		const bool unattended = m_persistent && IsDlgButtonChecked(m_dialog, IDC_UNATTENDED) == BST_CHECKED;
 		result = m_host->window.configureDeviceAccess(m_settings.address, m_settings.port,
-			relayToken, bindingKey, L"", unattended, m_persistent);
+			relayToken, bindingKey, L"", m_persistent);
 		if (result == ERROR_SUCCESS)
-			result = m_host->window.init(m_instance, unattended ? SW_HIDE : SW_SHOWNOACTIVATE);
+			result = m_host->window.init(m_instance, SW_HIDE);
 	}
 	ClearSecret(&relayToken);
 	ClearSecret(&bindingKey);
@@ -724,7 +715,7 @@ void RDSDesktopWindow::connectToDevice()
 	m_client = std::make_unique<RDSClientWindow>(remote::RDSRelayRole::ClientRelayRole);
 	m_client->window.setOwnerWindow(m_dialog);
 	int result = m_client->window.configureDeviceAccess(m_settings.address, m_settings.port,
-		relayToken, bindingKey, targetCode, false, false);
+		relayToken, bindingKey, targetCode, false);
 	ClearSecret(&relayToken);
 	ClearSecret(&bindingKey);
 	SetDlgItemTextW(m_dialog, IDC_TARGET_PASSWORD, L"");

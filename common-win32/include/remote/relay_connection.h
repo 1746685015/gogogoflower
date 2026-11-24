@@ -141,7 +141,8 @@ public:
 		const std::wstring &host,
 		std::uint16_t port,
 		const std::wstring &token,
-		RDSRdpBackendPolicy backendPolicy);
+		RDSRdpBackendPolicy backendPolicy,
+		bool monitorLiveness = false);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(

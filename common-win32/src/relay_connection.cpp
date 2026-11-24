@@ -42,6 +42,8 @@ namespace
 constexpr long CONNECT_TIMEOUT_SECONDS = 5;
 constexpr long SELECT_INTERVAL_SECONDS = 1;
 constexpr long HEARTBEAT_INTERVAL_SECONDS = 30;
+constexpr long MANAGED_HEARTBEAT_INTERVAL_SECONDS = 5;
+constexpr auto MANAGED_RELAY_RESPONSE_TIMEOUT = std::chrono::seconds(15);
 constexpr unsigned long DEFAULT_PAIRING_TOKEN_LIFETIME_SECONDS = 300;
 constexpr unsigned long MINIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 30;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
@@ -395,7 +397,8 @@ public:
 		const std::wstring &host,
 		std::uint16_t port,
 		const std::wstring &token,
-		RDSRdpBackendPolicy backendPolicy);
+		RDSRdpBackendPolicy backendPolicy,
+		bool monitorLiveness);
 	void stop();
 	bool isRunning() const;
 	void setDataObserver(
@@ -491,6 +494,7 @@ private:
 	RDSTlsClientStream m_tlsStream;
 	std::atomic<std::uint64_t> m_nextRequestId;
 	long m_heartbeatIntervalSeconds;
+	bool m_monitorLiveness;
 	std::atomic<bool> m_paired;
 	RDSRelaySessionId m_sessionId;
 	std::set<RDSRelaySessionId> m_pendingTlsSessions;
@@ -528,6 +532,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_tlsStream()
 	, m_nextRequestId(1)
 	, m_heartbeatIntervalSeconds(HEARTBEAT_INTERVAL_SECONDS)
+	, m_monitorLiveness(false)
 	, m_paired(false)
 	, m_sessionId()
 	, m_pendingTlsSessions()
@@ -552,7 +557,8 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	const std::wstring &host,
 	std::uint16_t port,
 	const std::wstring &token,
-	RDSRdpBackendPolicy backendPolicy)
+	RDSRdpBackendPolicy backendPolicy,
+	bool monitorLiveness)
 {
 	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidPairingToken(token))
 		return ERROR_INVALID_PARAMETER;
@@ -586,7 +592,8 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	m_maximumPayload.store(RELAY_DEFAULT_MAXIMUM_PAYLOAD);
 	m_tlsOptions = tlsOptions;
 	m_nextRequestId = 1;
-	m_heartbeatIntervalSeconds = HEARTBEAT_INTERVAL_SECONDS;
+	m_monitorLiveness = monitorLiveness;
+	m_heartbeatIntervalSeconds = monitorLiveness ? MANAGED_HEARTBEAT_INTERVAL_SECONDS : HEARTBEAT_INTERVAL_SECONDS;
 	m_paired.store(false);
 	m_sessionId.fill(0);
 	m_pendingTlsSessions.clear();
@@ -892,7 +899,8 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 
 	if (result != ERROR_SUCCESS && !m_stopRequested.load())
 	{
-		m_retryableConnectionLoss = m_stage != RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage
+		m_retryableConnectionLoss = (m_monitorLiveness
+				|| m_stage != RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage)
 			&& IsRetryableRelayNetworkError(result);
 		completeStage(
 			m_stage,
@@ -1018,6 +1026,19 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 			closeSocket();
 			continue;
 		}
+		if (m_monitorLiveness)
+		{
+			const DWORD timeout = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
+				MANAGED_RELAY_RESPONSE_TIMEOUT).count());
+			const char *option = reinterpret_cast<const char *>(&timeout);
+			if (setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, option, sizeof(timeout)) == SOCKET_ERROR
+				|| setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, option, sizeof(timeout)) == SOCKET_ERROR)
+			{
+				result = WSAGetLastError();
+				closeSocket();
+				continue;
+			}
+		}
 		return ERROR_SUCCESS;
 	}
 
@@ -1122,6 +1143,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 {
 	auto lastHeartbeat = std::chrono::steady_clock::now();
+	std::uint64_t pendingHeartbeat = 0;
 	while (!m_stopRequested.load())
 	{
 		const SOCKET currentSocket = socketValue();
@@ -1147,6 +1169,8 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 			int result = receiveFrame(&frame);
 			if (result != ERROR_SUCCESS)
 				return result;
+			if (frame.type == RDSRelayMessageType::PongRelayMessageType && frame.requestId == pendingHeartbeat)
+				pendingHeartbeat = 0;
 
 			bool shouldClose = false;
 			result = handleFrame(frame, &shouldClose);
@@ -1154,7 +1178,10 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 				return result;
 		}
 
-		if (std::chrono::steady_clock::now() - lastHeartbeat >= std::chrono::seconds(m_heartbeatIntervalSeconds))
+		const auto sinceHeartbeat = std::chrono::steady_clock::now() - lastHeartbeat;
+		if (pendingHeartbeat != 0 && sinceHeartbeat >= MANAGED_RELAY_RESPONSE_TIMEOUT)
+			return WSAETIMEDOUT;
+		if (pendingHeartbeat == 0 && sinceHeartbeat >= std::chrono::seconds(m_heartbeatIntervalSeconds))
 		{
 			RDSRelayFrame heartbeat;
 			heartbeat.type = RDSRelayMessageType::PingRelayMessageType;
@@ -1163,6 +1190,8 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 			const int result = sendFrame(heartbeat);
 			if (result != ERROR_SUCCESS)
 				return result;
+			if (m_monitorLiveness)
+				pendingHeartbeat = heartbeat.requestId;
 			lastHeartbeat = std::chrono::steady_clock::now();
 		}
 	}
@@ -1384,21 +1413,29 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		*shouldClose = true;
 		break;
 	case RDSRelayMessageType::ErrorRelayMessageType:
+	{
+		const std::wstring response = Utf8ToWide(frame.payload);
 		// The relay sends connection-wide timeout and protocol errors without a request ID.
 		*shouldClose = frame.requestId == 0 || !m_paired.load();
 		if (*shouldClose)
 		{
+			// The old registration can remain at the relay until its read deadline expires.
+			m_retryableConnectionLoss = m_monitorLiveness && m_role == RDSRelayRole::ServerRelayRole
+				&& m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
+				&& (response.rfind(L"{\"Code\":\"DUPLICATE_TOKEN\",", 0) == 0
+					|| response.rfind(L"{\"Code\":\"RATE_LIMITED\",", 0) == 0);
 			completeStage(
 				m_stage,
 				RDSRelayEventType::ErrorRelayEventType,
-				Utf8ToWide(frame.payload),
+				response,
 				ERROR_ACCESS_DENIED);
 		}
 		else
 		{
-			notify(RDSRelayEventType::ErrorRelayEventType, Utf8ToWide(frame.payload));
+			notify(RDSRelayEventType::ErrorRelayEventType, response);
 		}
 		break;
+	}
 	case RDSRelayMessageType::CloseRelayMessageType:
 		if (m_role == RDSRelayRole::ServerRelayRole
 			&& frame.sessionId != RDSRelaySessionId())
@@ -1598,9 +1635,10 @@ int RDSRelayConnection::start(
 	const std::wstring &host,
 	std::uint16_t port,
 	const std::wstring &token,
-	RDSRdpBackendPolicy backendPolicy)
+	RDSRdpBackendPolicy backendPolicy,
+	bool monitorLiveness)
 {
-	return m_data->start(role, host, port, token, backendPolicy);
+	return m_data->start(role, host, port, token, backendPolicy, monitorLiveness);
 }
 
 void RDSRelayConnection::stop()

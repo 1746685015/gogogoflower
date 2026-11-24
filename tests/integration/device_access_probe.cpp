@@ -2,7 +2,7 @@
  * File: device_access_probe.cpp
  * Created by: Codex
  * Created on: 2026-11-24
- * Purpose: Exercise device-code authentication and unattended control over a local Relay.
+ * Purpose: Exercise authenticated keyboard and mouse control over a local Relay.
  * SPDX-License-Identifier: MIT
  */
 
@@ -58,52 +58,127 @@ struct RDSAccessFixture
 		SecureZeroMemory(binding.data(), binding.size() * sizeof(wchar_t));
 	}
 
+	bool initialize(bool persistent)
+	{
+		return remote::LoadLocalDeviceCode(&deviceCode) == ERROR_SUCCESS
+			&& remote::GenerateDeviceAccessPassword(persistent, &password) == ERROR_SUCCESS
+			&& remote::DeriveDeviceAccessCredentials(deviceCode, password, &token, &binding) == ERROR_SUCCESS;
+	}
+
 	std::wstring deviceCode;
 	std::wstring password;
 	std::wstring token;
 	std::wstring binding;
 };
 
-bool StartClient(
-	HINSTANCE instance,
-	std::uint16_t port,
-	const RDSAccessFixture &access,
-	remote::RDSRelayAppWindow &server)
+struct RDSAccessClient
 {
-	remote::RDSClientSessionController controller;
-	remote::RDSRelayAppWindow window(remote::RDSRelayRole::ClientRelayRole, &controller, false);
-	const int configuration = window.configureDeviceAccess(
-		L"127.0.0.1", port, access.token, access.binding, access.deviceCode, false, false);
-	if (configuration != ERROR_SUCCESS)
+	bool start(HINSTANCE instance, std::uint16_t port, const RDSAccessFixture &access)
 	{
-		std::cerr << "Client device access setup failed: " << configuration << '\n';
-		return false;
-	}
-	const int started = window.init(instance, SW_HIDE);
-	if (started != ERROR_SUCCESS)
-	{
+		const int configuration = window.configureDeviceAccess(
+			L"127.0.0.1", port, access.token, access.binding, access.deviceCode, false);
+		const int started = configuration == ERROR_SUCCESS ? window.init(instance, SW_HIDE) : configuration;
+		if (started == ERROR_SUCCESS)
+			return true;
 		std::cerr << "Client startup failed: " << started << '\n';
 		return false;
 	}
 
+	remote::RDSClientSessionController controller;
+	remote::RDSRelayAppWindow window{remote::RDSRelayRole::ClientRelayRole, &controller, false};
+};
+
+bool WaitForAccess(
+	RDSAccessClient &client,
+	remote::RDSRelayAppWindow &server,
+	const std::wstring &expectedClientStatus)
+{
 	bool serverStreaming = false;
 	bool clientStreaming = false;
-	bool controlGranted = false;
+	bool expectedDecision = false;
 	const bool connected = WaitFor([&]() {
 		const std::wstring serverStatus = server.status();
-		const std::wstring clientStatus = window.status();
+		const std::wstring clientStatus = client.window.status();
 		serverStreaming = serverStreaming || serverStatus.find(L"[Streaming: KCP/AEAD]") != std::wstring::npos;
 		clientStreaming = clientStreaming || clientStatus.find(L"[Streaming: KCP/AEAD]") != std::wstring::npos;
-		controlGranted = controlGranted || clientStatus == L"Control request approved; this Client is interactive.";
-		return serverStreaming && clientStreaming && controlGranted;
+		expectedDecision = expectedDecision || clientStatus == expectedClientStatus;
+		return serverStreaming && clientStreaming && expectedDecision;
 	}, STREAMING_TIMEOUT);
-	window.close();
 	if (!connected)
 	{
 		std::cerr << "Session timed out (server streaming=" << serverStreaming
-			<< ", client streaming=" << clientStreaming << ", control approved=" << controlGranted << ").\n";
+			<< ", client streaming=" << clientStreaming << ", expected control decision=" << expectedDecision << ").\n";
 	}
 	return connected;
+}
+
+bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
+{
+	RDSAccessFixture access;
+	if (!access.initialize(persistent))
+	{
+		std::cerr << "Generated fixture credentials could not be initialized.\n";
+		return false;
+	}
+	remote::RDSServerSessionController serverController;
+	remote::RDSRelayAppWindow server(remote::RDSRelayRole::ServerRelayRole, &serverController, false);
+	const int configuration = server.configureDeviceAccess(
+		L"127.0.0.1", port, access.token, access.binding, L"", persistent);
+	const int started = configuration == ERROR_SUCCESS ? server.init(instance, SW_HIDE) : configuration;
+	if (started != ERROR_SUCCESS)
+	{
+		std::cerr << "Server startup failed: " << started << '\n';
+		return false;
+	}
+	if (!WaitFor([&]() { return server.isRegistered(); }, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "Local Server did not register.\n";
+		return false;
+	}
+
+	const std::wstring granted = L"Keyboard and mouse control granted.";
+	RDSAccessClient primary;
+	if (!primary.start(instance, port, access) || !WaitForAccess(primary, server, granted))
+		return false;
+
+	const auto holdUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	const std::wstring revoked = L"Server revoked control; this Client remains view-only.";
+	if (!WaitFor([&]() {
+		return primary.window.status() == revoked || std::chrono::steady_clock::now() >= holdUntil;
+	}, std::chrono::seconds(4)) || primary.window.status() == revoked)
+	{
+		std::cerr << "Managed control expired while the session was live.\n";
+		return false;
+	}
+
+	if (persistent)
+	{
+		RDSAccessClient competing;
+		if (!competing.start(instance, port, access)
+			|| !WaitForAccess(competing, server, L"Control request denied; another controller may be active."))
+			return false;
+		std::cout << "PASS concurrent viewer receives view-only access while control is occupied\n";
+	}
+
+	std::wstring status;
+	std::wstring buttonLabel;
+	if (FAILED(serverController.toggleControl(&status, &buttonLabel))
+		|| !WaitFor([&]() { return primary.window.status() == revoked; }, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "Local owner could not revoke managed control.\n";
+		return false;
+	}
+	primary.window.close();
+	std::cout << "PASS " << (persistent ? "long-term" : "temporary")
+		<< " device access: KCP/AEAD streaming, automatic control, no lease expiry, explicit revocation\n";
+
+	if (!persistent)
+		return true;
+	RDSAccessClient reconnected;
+	if (!reconnected.start(instance, port, access) || !WaitForAccess(reconnected, server, granted))
+		return false;
+	std::cout << "PASS reconnect with the same long-term device credentials and Server registration\n";
+	return true;
 }
 }
 
@@ -134,34 +209,10 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		return 1;
 	}
 
-	RDSAccessFixture access;
-	if (remote::LoadLocalDeviceCode(&access.deviceCode) != ERROR_SUCCESS
-		|| remote::GenerateDeviceAccessPassword(true, &access.password) != ERROR_SUCCESS
-		|| remote::DeriveDeviceAccessCredentials(access.deviceCode, access.password, &access.token, &access.binding)
-			!= ERROR_SUCCESS)
+	if (!SetEnvironmentVariableW(L"RDS_CONTROL_LEASE_SECONDS", L"1"))
 	{
-		std::cerr << "Generated fixture credentials could not be initialized.\n";
+		std::cerr << "Could not set a one-second lease for the probe.\n";
 		return 1;
 	}
-	remote::RDSServerSessionController serverController;
-	remote::RDSRelayAppWindow server(remote::RDSRelayRole::ServerRelayRole, &serverController, false);
-	const int configuration = server.configureDeviceAccess(L"127.0.0.1", port, access.token, access.binding, L"", true, true);
-	const int started = configuration == ERROR_SUCCESS ? server.init(instance, SW_HIDE) : configuration;
-	if (started != ERROR_SUCCESS)
-	{
-		std::cerr << "Server startup failed: " << started << '\n';
-		return 1;
-	}
-	if (!WaitFor([&]() { return server.isRegistered(); }, REGISTRATION_TIMEOUT))
-	{
-		std::cerr << "Local Server did not register.\n";
-		return 1;
-	}
-	if (!StartClient(instance, port, access, server))
-		return 1;
-	std::cout << "PASS initial device-code session: both endpoints streaming via KCP/AEAD, control granted\n";
-	if (!StartClient(instance, port, access, server))
-		return 1;
-	std::cout << "PASS reconnect with the same device credentials and Server registration\n";
-	return 0;
+	return RunAccessFixture(instance, port, false) && RunAccessFixture(instance, port, true) ? 0 : 1;
 }

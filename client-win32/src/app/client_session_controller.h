@@ -36,7 +36,7 @@ public:
 	virtual ~RDSClientSessionController() override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
-	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &expectedId, bool unattended) override;
+	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &expectedId) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -106,7 +106,6 @@ private:
 	RDSSha256Digest m_deviceAccessBinding;
 	std::wstring m_expectedDeviceId;
 	bool m_deviceAccessSession;
-	bool m_initialControlRequested;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	bool m_loopback;

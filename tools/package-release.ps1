@@ -1,6 +1,12 @@
 param(
 	[ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$')]
-	[string]$Version = "0.1.0"
+	[string]$Version = "0.1.0",
+	[ValidatePattern('^[A-Za-z0-9.:-]*$')]
+	[string]$RelayAddress = "",
+	[ValidateRange(1, 65535)]
+	[int]$RelayPort = 50031,
+	[ValidatePattern('^(?:[0-9A-Fa-f]{64})?$')]
+	[string]$RelayCertificateSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,7 +30,9 @@ try
 		$platform = if ($architecture -eq "x64") { "x64" } else { "Win32" }
 		$configureLog = Join-Path $binaryDirectory "release-configure.log"
 		& $cmake.Source -S $repositoryRoot -B $binaryDirectory -G "Visual Studio 17 2022" -A $platform `
-			-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded *> $configureLog
+			-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+			"-DRDS_DEFAULT_RELAY_ADDRESS=$RelayAddress" "-DRDS_DEFAULT_RELAY_PORT=$RelayPort" `
+			"-DRDS_DEFAULT_RELAY_PIN=$RelayCertificateSha256" *> $configureLog
 		if ($LASTEXITCODE -ne 0) { throw "Release configure failed. See $configureLog" }
 		$buildLog = Join-Path $binaryDirectory "release-build.log"
 		& $cmake.Source --build $binaryDirectory --config Release --parallel 6 `
@@ -74,8 +82,8 @@ try
 # 远程协助系统
 
 按本机架构选择 windows-x64 或 windows-x86。
-被控端运行 remote_server.exe，控制端运行 remote_client.exe，输入同一 kturn 域名和控制端口。
-Server 界面生成一次性令牌，由用户通过可信渠道分享。首次连接时人工比较两端验证码，再批准观看或控制。
+两台电脑运行 remote_desktop.exe。被控电脑开启接收，控制电脑输入对方识别码和验证码。
+发布时可指定默认中继。未预配置的版本在中继设置中填写同一个 kturn 域名和控制端口。
 
 Linux amd64 中继运行前执行 chmod +x kturn。下面命令中的域名和证书路径需要换成实际值。
 

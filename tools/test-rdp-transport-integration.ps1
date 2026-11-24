@@ -23,6 +23,8 @@ param(
 	[int]$FilePayloadMiB = 0,
 	[ValidateRange(0, 12)]
 	[int]$VisualSamples = 0,
+	[switch]$VisualDocument,
+	[switch]$VisualBurst,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateSet("direct", "loopback")]
@@ -33,6 +35,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (($VisualDocument -or $VisualBurst) -and $VisualSamples -eq 0)
+{
+	throw "Document sampling requires at least one visual sample."
+}
 if ($VisualSamples -gt 0 -and ($LiveHoldSeconds -gt 0 -or $FilePayloadMiB -gt 0 -or $LeaseHoldSeconds -gt 0 -or
 	$WithholdClientReady -or $WithholdViewerReady -or $FallbackAfterKcpFailure -or $FallbackAfterAckTimeout -or
 	$RebindDataPort -or $RotateKeys -or $TransportMode -eq "auto" -or ($TransportMode -eq "kcp" -and -not $Kcp)))
@@ -158,6 +164,8 @@ $previousStreamHold = $env:RDS_TEST_STREAM_HOLD
 $previousStreamFileSize = $env:RDS_TEST_STREAM_FILE_MIB
 $previousStreamFileDirectory = $env:RDS_TEST_STREAM_FILE_DIRECTORY
 $previousVisualSamples = $env:RDS_TEST_VISUAL_SAMPLES
+$previousVisualDocument = $env:RDS_TEST_VISUAL_DOCUMENT
+$previousVisualBurst = $env:RDS_TEST_VISUAL_BURST
 $streamFileDirectory = $null
 try
 {
@@ -169,6 +177,8 @@ try
 	if ($RotateKeys) { $env:RDS_TEST_KEY_ROTATION = "1" }
 	if ($LiveHoldSeconds -gt 0) { $env:RDS_TEST_STREAM_HOLD = $LiveHoldSeconds.ToString() }
 	$env:RDS_TEST_VISUAL_SAMPLES = if ($VisualSamples -gt 0) { $VisualSamples.ToString() } else { $null }
+	$env:RDS_TEST_VISUAL_DOCUMENT = if ($VisualDocument) { "1" } else { $null }
+	$env:RDS_TEST_VISUAL_BURST = if ($VisualBurst) { "1" } else { $null }
 	if ($LiveHoldSeconds -gt 0 -or $VisualSamples -gt 0)
 	{
 		$streamFileDirectory = Join-Path $resultDirectory ("stream-files-" + [Guid]::NewGuid().ToString("N"))
@@ -279,7 +289,7 @@ try
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
 	$testWatch = [System.Diagnostics.Stopwatch]::StartNew()
-	$testTimeoutSeconds = 65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2
+	$testTimeoutSeconds = 65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2 + $VisualSamples * 24
 	$nextResourceSample = 0
 	while (-not $clientProcess.WaitForExit(1000))
 	{
@@ -425,6 +435,17 @@ try
 		{
 			throw "Expected $VisualSamples visible desktop changes; saw $($observations.Count)."
 		}
+		$workload = if ($VisualBurst) { "scroll-and-hide" } elseif ($VisualDocument) { "document" } else { "marker" }
+		if ($VisualBurst)
+		{
+			$burstMetrics = @(Select-String -LiteralPath $clientError -Pattern (
+				'^RDS_VISUAL_BURST sample=(\d+) updates=(\d+) input_us=(\d+) rx_before_hide=(\d+)' +
+				' rx_from_hide=(\d+) peak_pending_read=(\d+)$'))
+			if ($burstMetrics.Count -ne $VisualSamples)
+			{
+				throw "Expected $VisualSamples scroll burst measurements; saw $($burstMetrics.Count)."
+			}
+		}
 		$samples = for ($sampleIndex = 0; $sampleIndex -lt $observations.Count; ++$sampleIndex)
 		{
 			$match = $observations[$sampleIndex].Matches[0]
@@ -432,12 +453,27 @@ try
 			{
 				throw "Visual observations were missing or out of order."
 			}
-			[pscustomobject]@{
+			$row = [ordered]@{
 				sample = $sampleIndex + 1
 				transport = $TransportMode
 				backend = $Backend
+				workload = $workload
 				source_to_viewer_us = [long]$match.Groups[2].Value
 			}
+			if ($VisualBurst)
+			{
+				$burstMatch = $burstMetrics[$sampleIndex].Matches[0]
+				if ([int]$burstMatch.Groups[1].Value -ne $row.sample)
+				{
+					throw "Visual burst measurements were out of order."
+				}
+				$row.updates = [int]$burstMatch.Groups[2].Value
+				$row.input_us = [long]$burstMatch.Groups[3].Value
+				$row.rx_before_hide = [long]$burstMatch.Groups[4].Value
+				$row.rx_from_hide = [long]$burstMatch.Groups[5].Value
+				$row.observed_peak_pending_read = [long]$burstMatch.Groups[6].Value
+			}
+			[pscustomobject]$row
 		}
 		$visualCsv = Join-Path $resultDirectory "visual-latency.csv"
 		$samples | Export-Csv -LiteralPath $visualCsv -NoTypeInformation -Encoding UTF8
@@ -457,6 +493,8 @@ finally
 	$env:RDS_TEST_STREAM_FILE_MIB = $previousStreamFileSize
 	$env:RDS_TEST_STREAM_FILE_DIRECTORY = $previousStreamFileDirectory
 	$env:RDS_TEST_VISUAL_SAMPLES = $previousVisualSamples
+	$env:RDS_TEST_VISUAL_DOCUMENT = $previousVisualDocument
+	$env:RDS_TEST_VISUAL_BURST = $previousVisualBurst
 	if ($proxyProcess -ne $null -and -not $proxyProcess.HasExited)
 	{
 		Stop-Process -Id $proxyProcess.Id -Force

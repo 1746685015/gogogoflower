@@ -155,7 +155,6 @@ RDSClientSessionController::RDSClientSessionController()
 	, m_deviceAccessBinding()
 	, m_expectedDeviceId()
 	, m_deviceAccessSession(false)
-	, m_initialControlRequested(false)
 	, m_sessionId()
 	, m_viewer()
 	, m_loopback(false)
@@ -199,8 +198,7 @@ HRESULT RDSClientSessionController::initialize(HWND sessionHost)
 
 void RDSClientSessionController::setDeviceAccess(
 	const RDSSha256Digest &binding,
-	const std::wstring &expectedId,
-	bool)
+	const std::wstring &expectedId)
 {
 	SecureZeroMemory(m_deviceAccessBinding.data(), m_deviceAccessBinding.size());
 	m_deviceAccessBinding = binding;
@@ -542,7 +540,9 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = true;
-		*status = L"Control request approved; this Client is interactive.";
+		*status = m_deviceAccessSession
+			? L"Keyboard and mouse control granted."
+			: L"Control request approved; this Client is interactive.";
 		*nextButtonLabel = L"Release control";
 		return S_OK;
 	}
@@ -615,21 +615,22 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		if (requestId != TRANSPORT_READY_REQUEST_ID || !m_transportReadiness.receiveStreaming(payload))
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		*status = m_kcpSession
-			? L"RDP Viewer connected; [Streaming: KCP/AEAD] Server confirmed view-only access."
-			: L"RDP Viewer connected; [Streaming: TLS/TCP] Server confirmed view-only access.";
+			? L"RDP Viewer connected; [Streaming: KCP/AEAD]"
+			: L"RDP Viewer connected; [Streaming: TLS/TCP]";
+		if (m_deviceAccessSession)
+		{
+			m_controlPending = true;
+			*status += L" Waiting for keyboard and mouse access.";
+		}
+		else
+		{
+			*status += L" Server confirmed view-only access.";
+		}
 		if (!m_pendingPeerFingerprint.empty())
 		{
 			if (!m_deviceAccessSession && FAILED(RememberTrustedDevice(false, m_pendingPeerFingerprint)))
 				*status += L" Device trust record could not be saved.";
 			m_pendingPeerFingerprint.clear();
-		}
-		if (m_deviceAccessSession && !m_initialControlRequested)
-		{
-			m_initialControlRequested = true;
-			std::wstring controlStatus;
-			std::wstring nextButtonLabel;
-			if (!m_controlPending && !m_controlGranted && SUCCEEDED(toggleControl(&controlStatus, &nextButtonLabel)))
-				*status += L" " + controlStatus;
 		}
 		return S_OK;
 	}
@@ -846,7 +847,6 @@ void RDSClientSessionController::stop()
 	m_pendingPeerFingerprint.clear();
 	m_connection = nullptr;
 	m_deviceAccessSession = false;
-	m_initialControlRequested = false;
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;
 	m_controlPending = false;
@@ -878,9 +878,21 @@ HRESULT RDSClientSessionController::toggleControl(
 	if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	if (!m_transportReadiness.isStreaming())
-		return E_PENDING;
+	{
+		if (!m_deviceAccessSession)
+			return E_PENDING;
+		*status = L"Waiting for the authenticated desktop connection.";
+		*nextButtonLabel = L"Request control";
+		return S_OK;
+	}
 	if (m_controlPending)
-		return HRESULT_FROM_WIN32(ERROR_BUSY);
+	{
+		if (!m_deviceAccessSession)
+			return HRESULT_FROM_WIN32(ERROR_BUSY);
+		*status = L"Waiting for keyboard and mouse access.";
+		*nextButtonLabel = L"Request pending";
+		return S_OK;
+	}
 
 	const RDSRelayMessageType messageType = m_controlGranted
 		? RDSRelayMessageType::ControlReleaseRelayMessageType

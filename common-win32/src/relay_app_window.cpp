@@ -53,6 +53,8 @@ constexpr int CONNECT_CONTROL_ID = 1001;
 constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int SUBMIT_COMMAND_ID = 1003;
 constexpr int COMMAND_EDIT_ID = 1004;
+constexpr int FULLSCREEN_CONTROL_ID = 1005;
+constexpr int FULLSCREEN_SHORTCUT_ID = 1;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
 constexpr int DISCONNECT_MENU_ID = 2003;
@@ -140,6 +142,17 @@ void ApplyDefaultFont(HWND window)
 		WM_SETFONT,
 		reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
 		TRUE);
+}
+
+void MarkFullscreenWindow(HWND window, bool fullscreen)
+{
+	ITaskbarList2 *taskbar = nullptr;
+	if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&taskbar))))
+	{
+		if (SUCCEEDED(taskbar->HrInit()))
+			taskbar->MarkFullscreenWindow(window, fullscreen ? TRUE : FALSE);
+		taskbar->Release();
+	}
 }
 
 DWORD QueryProcessElevation(bool *elevated)
@@ -284,7 +297,12 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_statusLabel(nullptr)
 	, m_sessionHost(nullptr)
 	, m_logEdit(nullptr)
+	, m_fullscreenButton(nullptr)
 	, m_sessionMenu(nullptr)
+	, m_windowedMenu(nullptr)
+	, m_windowedPlacement{}
+	, m_windowedStyle(0)
+	, m_sessionHostStyle(0)
 	, m_dpi(96)
 	, m_connection(this)
 	, m_controller(controller)
@@ -299,6 +317,10 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_registered(false)
 	, m_registrationAttempted(false)
 	, m_registrationRecoveryEnabled(false)
+	, m_viewerStreaming(false)
+	, m_fullscreen(false)
+	, m_enterFullscreenOnRestore(false)
+	, m_fullscreenShortcutRegistered(false)
 	, m_registrationRetry(0)
 	, m_registeredRelayAddress()
 	, m_registeredRelayPort(0)
@@ -319,7 +341,7 @@ RDSRelayAppWindow::~RDSRelayAppWindow()
 	if (m_controller != nullptr)
 	{
 		m_controller->stop();
-		m_controller->setDeviceAccess(RDSSha256Digest{}, L"", false);
+		m_controller->setDeviceAccess(RDSSha256Digest{}, L"");
 	}
 	m_connection.stop();
 	SecureZeroMemory(m_deviceAccessToken.data(), m_deviceAccessToken.size() * sizeof(wchar_t));
@@ -373,13 +395,13 @@ std::wstring RDSRelayAppWindow::status() const
 
 int RDSRelayAppWindow::configureDeviceAccess(
 	const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
-	const std::wstring &bindingKey, const std::wstring &expectedId, bool unattended, bool persistent)
+	const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent)
 {
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	RDSSha256Digest binding{};
 	if (isOpen() || m_controller == nullptr || address.empty() || port == 0
 		|| !IsValidPairingToken(relayToken) || (!server && expectedId.empty())
-		|| (unattended && (!server || !persistent)) || (persistent && !server)
+		|| (persistent && !server)
 		|| !DecodeDeviceAccessBinding(bindingKey, &binding) || binding == RDSSha256Digest{})
 	{
 		SecureZeroMemory(binding.data(), binding.size());
@@ -392,8 +414,8 @@ int RDSRelayAppWindow::configureDeviceAccess(
 	m_deviceAccessPersistent = persistent;
 	m_temporaryAccessConsumed = false;
 	m_deviceAccessEnabledAt = std::chrono::steady_clock::now();
-	m_registrationRecoveryEnabled = persistent;
-	m_controller->setDeviceAccess(binding, expectedId, unattended);
+	m_registrationRecoveryEnabled = server;
+	m_controller->setDeviceAccess(binding, expectedId);
 	SecureZeroMemory(binding.data(), binding.size());
 	return ERROR_SUCCESS;
 }
@@ -619,6 +641,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			toggleControlPermission();
 		else if (command == SUBMIT_COMMAND_ID)
 			submitCommand();
+		else if (command == FULLSCREEN_CONTROL_ID)
+			toggleFullscreen();
 		else if (command == SEND_FILE_MENU_ID)
 			offerFile();
 		else if (command == REQUEST_DIAGNOSTICS_MENU_ID)
@@ -693,8 +717,30 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	}
 	case WM_SIZE:
 		layoutControls(LOWORD(longParameter), HIWORD(longParameter));
+		if (wordParameter != SIZE_MINIMIZED && m_enterFullscreenOnRestore)
+		{
+			m_enterFullscreenOnRestore = false;
+			setFullscreen(true);
+		}
 		return 0;
+	case WM_ACTIVATE:
+		updateFullscreenShortcut(LOWORD(wordParameter) != WA_INACTIVE && HIWORD(wordParameter) == 0);
+		return DefWindowProcW(m_window, message, wordParameter, longParameter);
+	case WM_HOTKEY:
+		if (wordParameter == FULLSCREEN_SHORTCUT_ID)
+			toggleFullscreen();
+		return 0;
+	case WM_CTLCOLORSTATIC:
+		if (m_viewerStreaming && reinterpret_cast<HWND>(longParameter) == m_sessionHost)
+		{
+			HDC deviceContext = reinterpret_cast<HDC>(wordParameter);
+			SetBkColor(deviceContext, RGB(0, 0, 0));
+			return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));
+		}
+		return DefWindowProcW(m_window, message, wordParameter, longParameter);
 	case WM_DISPLAYCHANGE:
+		if (m_fullscreen)
+			resizeFullscreenToMonitor();
 		if (m_controller != nullptr
 			&& m_controller->supportsApplicationAction(
 				RDSApplicationAction::RefreshSharedDisplayApplicationAction))
@@ -762,9 +808,21 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		return 0;
 	}
 	case WM_CLOSE:
-		DestroyWindow(m_window);
+		if (m_ownerWindow != nullptr && m_role == RDSRelayRole::ServerRelayRole
+			&& !m_deviceAccessToken.empty())
+			ShowWindow(m_window, SW_HIDE);
+		else
+			DestroyWindow(m_window);
 		return 0;
 	case WM_DESTROY:
+		updateFullscreenShortcut(false);
+		if (m_fullscreen)
+		{
+			MarkFullscreenWindow(m_window, false);
+			m_fullscreen = false;
+			DestroyMenu(m_windowedMenu);
+			m_windowedMenu = nullptr;
+		}
 		KillTimer(m_window, CONTROL_LEASE_TIMER_ID);
 		KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
 		KillTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID);
@@ -856,6 +914,16 @@ bool RDSRelayAppWindow::createControls()
 		WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE
 			| ES_AUTOVSCROLL | ES_READONLY,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
+	if (isManagedViewer())
+	{
+		m_fullscreenButton = CreateWindowExW(
+			0, L"BUTTON", L"Full screen", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(FULLSCREEN_CONTROL_ID)), m_instance, nullptr);
+		if (m_fullscreenButton == nullptr)
+			return false;
+		ApplyDefaultFont(m_fullscreenButton);
+	}
 
 	const std::array<HWND, 14> controls = {
 		m_addressLabel,
@@ -1078,6 +1146,11 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 {
 	if (m_addressLabel == nullptr)
 		return;
+	if (m_fullscreen)
+	{
+		layoutFullscreen(width, height);
+		return;
+	}
 
 	const int margin = scaled(12);
 	const int labelHeight = scaled(20);
@@ -1102,6 +1175,8 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 	const bool managedAccess = !m_deviceAccessToken.empty();
 	MoveWindow(m_connectButton, managedAccess ? margin : x, managedAccess ? margin : editY,
 		buttonWidth, editHeight, TRUE);
+	if (m_fullscreenButton != nullptr)
+		MoveWindow(m_fullscreenButton, margin + buttonWidth + margin, margin, scaled(100), editHeight, TRUE);
 
 	const int statusY = (managedAccess ? margin : editY) + editHeight + margin;
 	const bool showControlButton = m_controller != nullptr
@@ -1176,6 +1251,126 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 		TRUE);
 }
 
+void RDSRelayAppWindow::layoutFullscreen(int width, int height)
+{
+	const int stripHeight = scaled(32);
+	const int exitWidth = scaled(160);
+	MoveWindow(m_fullscreenButton, (std::max)(0, width - exitWidth - scaled(8)), scaled(3),
+		exitWidth, scaled(25), TRUE);
+	const int sessionHeight = (std::max)(0, height - stripHeight);
+	MoveWindow(m_sessionHost, 0, stripHeight, width, sessionHeight, TRUE);
+	if (m_controller != nullptr)
+		m_controller->resize(width, sessionHeight);
+}
+
+bool RDSRelayAppWindow::isManagedViewer() const
+{
+	return m_ownerWindow != nullptr && m_role == RDSRelayRole::ClientRelayRole && !m_deviceAccessToken.empty();
+}
+
+void RDSRelayAppWindow::toggleFullscreen()
+{
+	if (m_viewerStreaming)
+		setFullscreen(!m_fullscreen);
+}
+
+void RDSRelayAppWindow::setFullscreen(bool fullscreen)
+{
+	if (fullscreen == m_fullscreen || m_window == nullptr)
+		return;
+
+	if (fullscreen)
+	{
+		m_windowedPlacement.length = sizeof(m_windowedPlacement);
+		if (!GetWindowPlacement(m_window, &m_windowedPlacement))
+			return;
+		m_windowedStyle = GetWindowLongPtrW(m_window, GWL_STYLE);
+		m_sessionHostStyle = GetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE);
+		m_windowedMenu = GetMenu(m_window);
+		if (!SetMenu(m_window, nullptr))
+			return;
+		m_fullscreen = true;
+		for (HWND control : {m_connectButton, m_statusLabel, m_controlButton, m_commandLabel,
+			m_commandEdit, m_commandButton, m_logEdit})
+		{
+			ShowWindow(control, SW_HIDE);
+		}
+		ShowWindow(m_fullscreenButton, SW_SHOW);
+		SetWindowTextW(m_fullscreenButton, L"Exit full screen");
+		SetWindowLongPtrW(m_window, GWL_STYLE,
+			(m_windowedStyle & ~(static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW) | WS_MAXIMIZE)) | WS_POPUP);
+		SetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE, m_sessionHostStyle & ~WS_EX_CLIENTEDGE);
+		resizeFullscreenToMonitor();
+		MarkFullscreenWindow(m_window, true);
+	}
+	else
+	{
+		m_fullscreen = false;
+		MarkFullscreenWindow(m_window, false);
+		SetWindowLongPtrW(m_window, GWL_STYLE, m_windowedStyle);
+		SetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE, m_sessionHostStyle);
+		SetMenu(m_window, m_windowedMenu);
+		m_windowedMenu = nullptr;
+		for (HWND control : {m_connectButton, m_statusLabel, m_logEdit})
+			ShowWindow(control, SW_SHOW);
+		if (m_controller != nullptr && m_controller->supportsControlToggle())
+			ShowWindow(m_controlButton, SW_SHOW);
+		if (m_controller != nullptr && m_controller->supportsCommandSubmission())
+		{
+			ShowWindow(m_commandLabel, SW_SHOW);
+			ShowWindow(m_commandEdit, SW_SHOW);
+			ShowWindow(m_commandButton, SW_SHOW);
+		}
+		SetWindowTextW(m_fullscreenButton, L"Full screen");
+		SetWindowPlacement(m_window, &m_windowedPlacement);
+		SetWindowPos(m_window, nullptr, 0, 0, 0, 0,
+			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+	}
+	SetWindowPos(m_sessionHost, nullptr, 0, 0, 0, 0,
+		SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+	RECT clientArea = {};
+	if (GetClientRect(m_window, &clientArea))
+		layoutControls(clientArea.right, clientArea.bottom);
+}
+
+void RDSRelayAppWindow::resizeFullscreenToMonitor()
+{
+	MONITORINFO monitor = {};
+	monitor.cbSize = sizeof(monitor);
+	if (!GetMonitorInfoW(MonitorFromWindow(m_window, MONITOR_DEFAULTTONEAREST), &monitor))
+		return;
+	const RECT &bounds = monitor.rcMonitor;
+	SetWindowPos(m_window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+		bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+void RDSRelayAppWindow::updateFullscreenShortcut(bool active)
+{
+	if (active && m_viewerStreaming && !m_fullscreenShortcutRegistered)
+	{
+		m_fullscreenShortcutRegistered =
+			RegisterHotKey(m_window, FULLSCREEN_SHORTCUT_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RETURN) != FALSE;
+	}
+	else if ((!active || !m_viewerStreaming) && m_fullscreenShortcutRegistered)
+	{
+		UnregisterHotKey(m_window, FULLSCREEN_SHORTCUT_ID);
+		m_fullscreenShortcutRegistered = false;
+	}
+}
+
+void RDSRelayAppWindow::stopViewerPresentation()
+{
+	if (!m_viewerStreaming)
+		return;
+	m_viewerStreaming = false;
+	m_enterFullscreenOnRestore = false;
+	updateFullscreenShortcut(false);
+	setFullscreen(false);
+	ShowWindow(m_fullscreenButton, SW_HIDE);
+	SetWindowTextW(m_sessionHost, L"Waiting for a remote desktop session...");
+	InvalidateRect(m_sessionHost, nullptr, TRUE);
+}
+
 void RDSRelayAppWindow::toggleConnection()
 {
 	if (m_connectionActive || m_registrationRetry != 0)
@@ -1228,7 +1423,7 @@ void RDSRelayAppWindow::connectToRelay()
 		result = GeneratePairingToken(&token);
 	}
 	if (result == ERROR_SUCCESS)
-		result = m_connection.start(m_role, address, port, token, backendPolicy);
+		result = m_connection.start(m_role, address, port, token, backendPolicy, managedAccess);
 	m_connectionActive = result == ERROR_SUCCESS;
 	if (result == ERROR_SUCCESS && server)
 	{
@@ -1300,6 +1495,7 @@ void RDSRelayAppWindow::stopRelaySession()
 	if (m_controller != nullptr)
 		m_controller->stop();
 	m_connection.stop();
+	stopViewerPresentation();
 	// Drop events left by the joined worker before a new connection can reuse these observers.
 	MSG pending = {};
 	while (PeekMessageW(&pending, m_window, RELAY_EVENT_MESSAGE, RELAY_DATA_OFFER_MESSAGE, PM_REMOVE))
@@ -1339,8 +1535,14 @@ void RDSRelayAppWindow::toggleRegistrationRecovery()
 
 void RDSRelayAppWindow::scheduleRegistrationRetry()
 {
-	const UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS
+	UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS
 		<< (std::min)(m_registrationRetry, MAXIMUM_REGISTRATION_RETRIES);
+	if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent)
+	{
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			m_deviceAccessEnabledAt + TEMPORARY_DEVICE_ACCESS_LIFETIME - std::chrono::steady_clock::now()).count();
+		delay = static_cast<UINT>(std::clamp<std::chrono::milliseconds::rep>(remaining, 1, delay));
+	}
 	if (m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES)
 		++m_registrationRetry;
 	if (SetTimer(m_window, REGISTRATION_RETRY_TIMER_ID, delay, nullptr) == 0)
@@ -1351,8 +1553,8 @@ void RDSRelayAppWindow::scheduleRegistrationRetry()
 	}
 	setConnectionControlsEnabled(false);
 	SetWindowTextW(m_connectButton, L"Cancel retry");
-	const std::wstring status = m_deviceAccessPersistent
-		? L"Relay lost. Device will register again automatically."
+	const std::wstring status = !m_deviceAccessToken.empty()
+		? L"Relay lost. Device will register again automatically while the access password is valid."
 		: L"Relay lost. Registration retry " + std::to_wstring(m_registrationRetry)
 			+ L"/" + std::to_wstring(MAXIMUM_REGISTRATION_RETRIES) + L" scheduled; old sessions ended.";
 	appendLog(status);
@@ -1364,8 +1566,21 @@ void RDSRelayAppWindow::retryRegistration()
 	if (m_elevationPending || m_stoppingSession)
 		return;
 	KillTimer(m_window, REGISTRATION_RETRY_TIMER_ID);
-	if (m_registrationRecoveryEnabled && m_registrationRetry != 0 && !m_connectionActive)
-		connectToRelay();
+	if (!m_registrationRecoveryEnabled || m_registrationRetry == 0 || m_connectionActive)
+		return;
+	if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent && !isTemporaryAccessAvailable())
+	{
+		disconnectFromRelay();
+		setStatus(L"The temporary access password has expired or was already used.");
+		return;
+	}
+	connectToRelay();
+}
+
+bool RDSRelayAppWindow::isTemporaryAccessAvailable() const
+{
+	return !m_temporaryAccessConsumed
+		&& std::chrono::steady_clock::now() - m_deviceAccessEnabledAt < TEMPORARY_DEVICE_ACCESS_LIFETIME;
 }
 
 void RDSRelayAppWindow::renewDeviceAccess()
@@ -1441,7 +1656,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		if (m_registrationRetry != 0)
 		{
 			m_registrationRetry = 0;
-			const wchar_t *status = L"Relay registration recovered. Share the fresh token for a new session.";
+			const wchar_t *status = m_deviceAccessToken.empty()
+				? L"Relay registration recovered. Share the fresh token for a new session."
+				: L"Relay registration recovered. The device is available for a new connection.";
 			appendLog(status);
 			setStatus(status);
 		}
@@ -1452,8 +1669,7 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent
 			&& m_role == RDSRelayRole::ServerRelayRole)
 		{
-			if (m_temporaryAccessConsumed
-				|| std::chrono::steady_clock::now() - m_deviceAccessEnabledAt >= TEMPORARY_DEVICE_ACCESS_LIFETIME)
+			if (!isTemporaryAccessAvailable())
 			{
 				m_controller->onParticipantDisconnected(event.sessionId);
 				m_connection.closeSession(event.sessionId);
@@ -1495,6 +1711,7 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		if (m_controller == nullptr)
 			return;
 		const bool controllerDisconnected = m_controller->onParticipantDisconnected(event.sessionId);
+		stopViewerPresentation();
 		if (event.type == RDSRelayEventType::SessionResetRelayEventType && m_controlButton != nullptr)
 		{
 			SetWindowTextW(m_controlButton,
@@ -1509,10 +1726,11 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
 	{
 		const bool wasRetrying = m_registrationRetry != 0;
+		const bool retryAllowed = m_deviceAccessToken.empty()
+			? (m_registered || wasRetrying) && m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES
+			: m_deviceAccessPersistent || isTemporaryAccessAvailable();
 		const bool retry = m_role == RDSRelayRole::ServerRelayRole && !m_elevationPending
-			&& m_registrationRecoveryEnabled && event.retryableConnectionLoss
-			&& (m_registered || wasRetrying || m_deviceAccessPersistent)
-			&& (m_deviceAccessPersistent || m_registrationRetry < MAXIMUM_REGISTRATION_RETRIES);
+			&& m_registrationRecoveryEnabled && event.retryableConnectionLoss && retryAllowed;
 		stopRelaySession();
 		if (retry)
 		{
@@ -1521,7 +1739,10 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		}
 		m_registrationRetry = 0;
 		if (wasRetrying)
-			setStatus(L"Relay registration recovery ended. Register again with a fresh token.");
+		{
+			setStatus(m_deviceAccessToken.empty() ? L"Relay registration recovery ended. Register again with a fresh token."
+				: L"Relay registration recovery ended. Return to the device window to start receiving again.");
+		}
 	}
 }
 
@@ -1624,6 +1845,18 @@ void RDSRelayAppWindow::handleTaskMessage(
 	{
 		appendLog(status);
 		setStatus(status);
+	}
+	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
+		&& isManagedViewer() && !m_viewerStreaming)
+	{
+		m_viewerStreaming = true;
+		SetWindowTextW(m_sessionHost, L"");
+		InvalidateRect(m_sessionHost, nullptr, TRUE);
+		ShowWindow(m_fullscreenButton, SW_SHOW);
+		m_enterFullscreenOnRestore = IsIconic(m_window) != FALSE;
+		if (!m_enterFullscreenOnRestore)
+			setFullscreen(true);
+		updateFullscreenShortcut(GetActiveWindow() == m_window && !IsIconic(m_window));
 	}
 }
 

@@ -40,7 +40,7 @@ public:
 
 	virtual HRESULT initialize(HWND sessionHost) = 0;
 	virtual void setDeviceAccess(
-		const RDSSha256Digest &binding, const std::wstring &expectedId, bool unattended) = 0;
+		const RDSSha256Digest &binding, const std::wstring &expectedId) = 0;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,

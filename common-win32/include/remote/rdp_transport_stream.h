@@ -70,6 +70,7 @@ private:
 		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> callbacks;
 		RDSRelayConnection *connection = nullptr;
 		RDSKcpUdpSession *kcpSession = nullptr;
+		std::uint64_t streamGeneration = 0;
 		std::vector<std::uint8_t> data;
 	};
 
@@ -104,6 +105,7 @@ private:
 	std::deque<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> m_readyReads;
 	std::deque<RDSWriteRequest> m_pendingWrites;
 	std::size_t m_pendingWriteBytes;
+	std::uint64_t m_streamGeneration = 0;
 	std::thread m_worker;
 	bool m_open;
 	bool m_acceptingData;

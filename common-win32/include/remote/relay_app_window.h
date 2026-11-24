@@ -47,7 +47,7 @@ public:
 	std::wstring status() const;
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
-		const std::wstring &bindingKey, const std::wstring &expectedId, bool unattended, bool persistent);
+		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent);
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
 	virtual void onRelayDataOffer(
 		const RDSRelaySessionId &sessionId,
@@ -80,6 +80,14 @@ private:
 	bool createControls();
 	bool createApplicationMenu();
 	void layoutControls(int width, int height);
+	void layoutFullscreen(int width, int height);
+	void toggleFullscreen();
+	void setFullscreen(bool fullscreen);
+	void resizeFullscreenToMonitor();
+	void updateFullscreenShortcut(bool active);
+	void stopViewerPresentation();
+	bool isManagedViewer() const;
+	bool isTemporaryAccessAvailable() const;
 	void toggleConnection();
 	void connectToRelay();
 	void disconnectFromRelay();
@@ -145,7 +153,12 @@ private:
 	HWND m_statusLabel;
 	HWND m_sessionHost;
 	HWND m_logEdit;
+	HWND m_fullscreenButton;
 	HMENU m_sessionMenu;
+	HMENU m_windowedMenu;
+	WINDOWPLACEMENT m_windowedPlacement;
+	LONG_PTR m_windowedStyle;
+	LONG_PTR m_sessionHostStyle;
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
@@ -160,6 +173,10 @@ private:
 	bool m_registered;
 	bool m_registrationAttempted;
 	bool m_registrationRecoveryEnabled;
+	bool m_viewerStreaming;
+	bool m_fullscreen;
+	bool m_enterFullscreenOnRestore;
+	bool m_fullscreenShortcutRegistered;
 	unsigned int m_registrationRetry;
 	std::wstring m_registeredRelayAddress;
 	std::uint16_t m_registeredRelayPort;
