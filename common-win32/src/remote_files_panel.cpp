@@ -61,6 +61,15 @@ std::wstring ChildPath(const std::wstring &directory, const std::wstring &name)
 {
 	return (std::filesystem::path(directory) / name).wstring();
 }
+
+bool IsInDirectory(const std::wstring &directory, const std::wstring &candidate)
+{
+	const auto length = directory.size();
+	return directory.empty() || (candidate.size() >= length
+		&& _wcsnicmp(candidate.c_str(), directory.c_str(), length) == 0
+		&& (candidate.size() == length || candidate[length] == std::filesystem::path::preferred_separator
+			|| candidate[length] == L'/'));
+}
 }
 
 namespace remote
@@ -1133,10 +1142,15 @@ void RDSRemoteFilesPanel::finishQueueJob(std::size_t row, const RDSFileProgress 
 		m_queueRunning = false;
 		setStatus(text(IDS_FILES_STORE_FAILED));
 	}
-	if (progress.state == RDSFileProgressState::CompletedFileProgressState
-		&& !entry.job.upload && entry.job.destination == m_local.directory)
-	{
+	if (progress.state != RDSFileProgressState::CompletedFileProgressState)
+		return;
+	const auto &job = entry.job;
+	if (!job.upload && job.destination == m_local.directory)
 		refreshLocal(m_local.directory);
+	else if (job.upload && m_hasListing && !m_browsePending && job.scope == m_remoteScope
+		&& IsInDirectory(m_remote.directory, job.destination))
+	{
+		browse(m_remote.directory);
 	}
 }
 
