@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <utility>
 
+#include "remote/scoped_display_dpi.h"
+
 namespace
 {
 constexpr wchar_t WINDOW_CLASS[] = L"RDSWhiteboard";
@@ -35,6 +37,7 @@ bool RDSWhiteboardOverlay::open(HWND owner, HWND surface, Send send)
 {
 	if (m_ink != nullptr)
 		return true;
+	const RDSScopedDisplayDpi displayDpi;
 	HINSTANCE instance = GetModuleHandleW(nullptr);
 	WNDCLASSEXW windowClass{};
 	windowClass.cbSize = sizeof(windowClass);
@@ -82,6 +85,7 @@ void RDSWhiteboardOverlay::place(const RECT &bounds, bool visible)
 		return;
 	if (moved || (IsWindowVisible(m_ink) != FALSE) != show)
 	{
+		const RDSScopedDisplayDpi displayDpi;
 		placeWindow(m_input, show);
 		placeWindow(m_ink, show);
 	}
@@ -101,6 +105,7 @@ void RDSWhiteboardOverlay::placeWindow(HWND window, bool visible) const
 
 void RDSWhiteboardOverlay::followSurface()
 {
+	const RDSScopedDisplayDpi displayDpi;
 	RECT bounds{};
 	const bool positioned = GetWindowRect(m_surface, &bounds) != FALSE;
 	const bool visible = positioned && IsWindowVisible(m_surface) && !IsIconic(GetAncestor(m_surface, GA_ROOT));
@@ -184,6 +189,10 @@ LRESULT RDSWhiteboardOverlay::handleMessage(HWND window, UINT message, WPARAM wo
 		return MA_NOACTIVATE;
 	case WM_ERASEBKGND:
 		return 1;
+	case WM_DPICHANGED:
+		// The hosted viewport or the shared desktop defines the overlay bounds.
+		InvalidateRect(window, nullptr, FALSE);
+		return 0;
 	case WM_PAINT:
 	{
 		PAINTSTRUCT painting{};

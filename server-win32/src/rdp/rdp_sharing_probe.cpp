@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "remote/scoped_bstr.h"
+#include "remote/scoped_display_dpi.h"
 
 namespace remote
 {
@@ -56,6 +57,7 @@ BOOL CALLBACK AddDisplay(
 
 std::vector<RDSDisplayInformation> EnumerateDisplays()
 {
+	const remote::RDSScopedDisplayDpi displayDpi;
 	std::vector<RDSDisplayInformation> displays;
 	EnumDisplayMonitors(
 		nullptr,
@@ -355,6 +357,7 @@ HRESULT RDSSharingProbe::setSharedDesktopRect(const RECT &bounds)
 		return CO_E_NOTINITIALIZED;
 	if (IsRectEmpty(&bounds))
 		return E_INVALIDARG;
+	const RDSScopedDisplayDpi displayDpi;
 	return m_session->SetDesktopSharedRect(bounds.left, bounds.top, bounds.right, bounds.bottom);
 }
 
@@ -364,6 +367,7 @@ HRESULT RDSSharingProbe::getSharedDesktopRect(RECT *bounds) const
 		return E_POINTER;
 	if (!m_isOpen || !m_session)
 		return CO_E_NOTINITIALIZED;
+	const RDSScopedDisplayDpi displayDpi;
 	return m_session->GetDesktopSharedRect(
 		&bounds->left,
 		&bounds->top,

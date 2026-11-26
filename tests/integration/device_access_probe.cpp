@@ -162,6 +162,22 @@ bool GetPresentationArea(HWND window, RECT *area)
 	return sized;
 }
 
+bool MatchesPresentationSurface(HWND overlay, HWND surface)
+{
+	if (overlay == nullptr || surface == nullptr)
+		return false;
+	const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	if (previous == nullptr)
+		return false;
+	RECT overlayBounds{};
+	RECT surfaceBounds{};
+	const bool aligned = GetWindowRect(overlay, &overlayBounds) && GetWindowRect(surface, &surfaceBounds)
+		&& EqualRect(&overlayBounds, &surfaceBounds)
+		&& AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(overlay), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	SetThreadDpiAwarenessContext(previous);
+	return aligned;
+}
+
 bool HasInk(HWND window, int normalizedY)
 {
 	RECT area{};
@@ -226,7 +242,8 @@ bool PresentWhiteboard(RDSAccessClient &client)
 	const HWND clientMarks = FindPresentationWindow(L"Viewer presentation marks");
 	const HWND hostMarks = FindPresentationWindow(L"Shared desktop presentation marks");
 	RECT area{};
-	if (!GetPresentationArea(pen, &area) || clientMarks == nullptr || hostMarks == nullptr)
+	if (!GetPresentationArea(pen, &area) || !MatchesPresentationSurface(pen, client.controller.viewerSurface())
+		|| !MatchesPresentationSurface(clientMarks, client.controller.viewerSurface()) || hostMarks == nullptr)
 	{
 		std::cerr << "The two presentation overlays did not initialize.\n";
 		return false;
@@ -260,6 +277,15 @@ bool PresentWhiteboard(RDSAccessClient &client)
 	if (GetMenu(viewer) == nullptr || !client.controller.supportsApplicationAction(clear))
 	{
 		std::cerr << "Leaving full screen closed the whiteboard or failed to restore the window.\n";
+		return false;
+	}
+	if (!WaitFor([&]()
+	{
+		return MatchesPresentationSurface(pen, client.controller.viewerSurface())
+			&& MatchesPresentationSurface(clientMarks, client.controller.viewerSurface());
+	}, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "The presentation overlays did not follow the viewport in physical pixels.\n";
 		return false;
 	}
 	std::cout << "PASS full-screen whiteboard draws and clears over encrypted RDP and survives entering windowed mode.\n";
