@@ -10,6 +10,7 @@
 
 #include <commctrl.h>
 #include <shlobj.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
@@ -98,6 +99,7 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey, RDSRem
 	{
 		return false;
 	}
+	DragAcceptFiles(m_window, TRUE);
 	std::vector<RDSFileJob> jobs;
 	m_canSaveQueue = m_store.open(queueKey) && m_store.load(&jobs);
 	for (auto &job : jobs)
@@ -149,6 +151,32 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 	case WM_SIZE:
 		layout(LOWORD(parameter), HIWORD(parameter));
 		return 0;
+	case WM_MOUSEMOVE:
+		if (!m_dragJobs.empty())
+		{
+			const auto &target = m_dragJobs.front().upload ? m_remote : m_local;
+			const POINT point{GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)};
+			std::wstring directory;
+			const bool allowed = canDrop() && dropDirectory(target, point, &directory);
+			SetCursor(LoadCursorW(nullptr, allowed ? IDC_HAND : IDC_NO));
+		}
+		return 0;
+	case WM_LBUTTONUP:
+		acceptDrop(POINT{GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)});
+		return 0;
+	case WM_CAPTURECHANGED:
+		m_dragJobs.clear();
+		return 0;
+	case WM_CANCELMODE:
+		endDrag();
+		break;
+	case WM_DROPFILES:
+	{
+		const auto drop = reinterpret_cast<HDROP>(word);
+		acceptShellDrop(drop);
+		DragFinish(drop);
+		return 0;
+	}
 	case WM_CTLCOLORSTATIC:
 	{
 		const auto context = reinterpret_cast<HDC>(word);
@@ -191,10 +219,23 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 			updateControls();
 		auto *pane = notification->hwndFrom == m_local.list ? &m_local
 			: (notification->hwndFrom == m_remote.list ? &m_remote : nullptr);
-		if (pane != nullptr && (notification->code == NM_DBLCLK || (notification->code == LVN_KEYDOWN
-			&& reinterpret_cast<const NMLVKEYDOWN *>(parameter)->wVKey == VK_RETURN)))
+		if (pane == nullptr)
+			return 0;
+		if (notification->code == LVN_BEGINDRAG)
+		{
+			beginDrag(pane == &m_local);
+		}
+		else if (notification->code == NM_DBLCLK)
 		{
 			openSelectedFolder(*pane);
+		}
+		else if (notification->code == LVN_KEYDOWN)
+		{
+			const auto key = reinterpret_cast<const NMLVKEYDOWN *>(parameter)->wVKey;
+			if (key == VK_RETURN)
+				openSelectedFolder(*pane);
+			else if (key == VK_ESCAPE && !m_dragJobs.empty())
+				endDrag();
 		}
 		return 0;
 	}
@@ -353,6 +394,7 @@ void RDSRemoteFilesPanel::setReady(bool ready, bool managed)
 	}
 	else
 	{
+		endDrag();
 		if (m_activeId != 0)
 		{
 			m_queue[m_activeRow].progress.state = RDSFileProgressState::IdleFileProgressState;
@@ -665,23 +707,49 @@ void RDSRemoteFilesPanel::enqueueSelected(bool upload)
 		handleActionResult(result, status);
 		return;
 	}
-	if (!m_canSaveQueue || m_remoteScope.empty() || m_local.directory.empty())
-		return;
-	const auto previousCount = m_queue.size();
-	const bool hadPending = std::any_of(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &job)
+	if (ListView_GetSelectedCount(source.list) > MAXIMUM_FILE_QUEUE_JOBS)
 	{
-		return job.progress.state != RDSFileProgressState::CompletedFileProgressState;
-	});
+		setStatus(text(IDS_FILES_QUEUE_LIMIT));
+		return;
+	}
+	enqueueJobs(selectedJobs(upload), destination.directory);
+}
+
+std::vector<RDSFileJob> RDSRemoteFilesPanel::selectedJobs(bool upload) const
+{
+	const auto &source = upload ? m_local : m_remote;
+	std::vector<RDSFileJob> jobs;
 	for (int row = ListView_GetNextItem(source.list, -1, LVNI_SELECTED); row != -1;
 		row = ListView_GetNextItem(source.list, row, LVNI_SELECTED))
 	{
+		if (static_cast<std::size_t>(row) >= source.entries.size())
+			break;
 		const auto &entry = source.entries[row];
 		RDSFileJob job{};
 		job.upload = upload;
 		job.directory = entry.directory;
 		job.source = ChildPath(source.directory, entry.name);
-		job.destination = destination.directory;
 		job.scope = m_remoteScope;
+		jobs.push_back(std::move(job));
+	}
+	return jobs;
+}
+
+void RDSRemoteFilesPanel::enqueueJobs(std::vector<RDSFileJob> jobs, const std::wstring &directory)
+{
+	if (jobs.empty() || !m_ready || !m_managed || !m_canSaveQueue || m_remoteScope.empty()
+		|| jobs.front().scope != m_remoteScope || (!jobs.front().upload && directory.empty()))
+	{
+		return;
+	}
+	const auto previousCount = m_queue.size();
+	const bool hadPending = std::any_of(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &job)
+	{
+		return job.progress.state != RDSFileProgressState::CompletedFileProgressState;
+	});
+	for (auto &job : jobs)
+	{
+		job.destination = directory;
 		const bool queued = std::any_of(m_queue.begin(), m_queue.end(), [&](const RDSQueuedFile &existing)
 		{
 			return existing.progress.state != RDSFileProgressState::CompletedFileProgressState && existing.job.upload == job.upload
@@ -712,6 +780,115 @@ void RDSRemoteFilesPanel::enqueueSelected(bool upload)
 	updateQueueList();
 	if (!hadPending)
 		resumeQueue();
+}
+
+bool RDSRemoteFilesPanel::canDrop() const
+{
+	return m_ready && m_managed && m_canSaveQueue && !m_remoteScope.empty() && !m_browsePending;
+}
+
+bool RDSRemoteFilesPanel::dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory) const
+{
+	if (&pane == &m_local && pane.directory.empty())
+		return false;
+	MapWindowPoints(m_window, pane.list, &point, 1);
+	RECT bounds{};
+	if (!GetClientRect(pane.list, &bounds) || !PtInRect(&bounds, point))
+		return false;
+	LVHITTESTINFO hit{};
+	hit.pt = point;
+	const int row = ListView_SubItemHitTest(pane.list, &hit);
+	*directory = pane.directory;
+	if (row >= 0 && static_cast<std::size_t>(row) < pane.entries.size() && pane.entries[row].directory)
+		*directory = ChildPath(pane.directory, pane.entries[row].name);
+	return true;
+}
+
+void RDSRemoteFilesPanel::beginDrag(bool upload)
+{
+	if (!canDrop())
+		return;
+	const auto &pane = upload ? m_local : m_remote;
+	if (ListView_GetSelectedCount(pane.list) > MAXIMUM_FILE_QUEUE_JOBS)
+	{
+		setStatus(text(IDS_FILES_QUEUE_LIMIT));
+		return;
+	}
+	m_dragJobs = selectedJobs(upload);
+	if (m_dragJobs.empty())
+		return;
+	SetCapture(m_window);
+	if (GetCapture() != m_window)
+		m_dragJobs.clear();
+}
+
+void RDSRemoteFilesPanel::endDrag()
+{
+	m_dragJobs.clear();
+	if (GetCapture() == m_window)
+		ReleaseCapture();
+}
+
+void RDSRemoteFilesPanel::acceptDrop(POINT point)
+{
+	if (m_dragJobs.empty())
+		return;
+	auto jobs = std::move(m_dragJobs);
+	endDrag();
+	std::wstring directory;
+	if (canDrop() && dropDirectory(jobs.front().upload ? m_remote : m_local, point, &directory))
+		enqueueJobs(std::move(jobs), directory);
+}
+
+void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
+{
+	POINT point{};
+	std::wstring directory;
+	if (!canDrop() || !DragQueryPoint(drop, &point) || !dropDirectory(m_remote, point, &directory))
+	{
+		setStatus(text(IDS_FILES_DROP_TARGET));
+		return;
+	}
+	const UINT count = DragQueryFileW(drop, 0xFFFFFFFFU, nullptr, 0);
+	if (count == 0 || count > MAXIMUM_FILE_QUEUE_JOBS)
+	{
+		setStatus(text(IDS_FILES_QUEUE_LIMIT));
+		return;
+	}
+	std::vector<RDSFileJob> jobs;
+	for (UINT index = 0; index < count; ++index)
+	{
+		const UINT units = DragQueryFileW(drop, index, nullptr, 0);
+		if (units == 0 || units >= 32768)
+		{
+			setStatus(text(IDS_FILES_DROP_PATH));
+			return;
+		}
+		std::wstring path(units + 1, L'\0');
+		const UINT copied = DragQueryFileW(drop, index, path.data(), units + 1);
+		path.resize(copied);
+		std::wstring canonical;
+		if (!std::filesystem::path(path).is_absolute() || !CanonicalRemoteRoot(path, &canonical)
+			|| !HasSafePathComponents(canonical, false)
+			|| !IsSafeRemoteRelativePath(std::filesystem::path(canonical).filename().wstring(), false))
+		{
+			setStatus(text(IDS_FILES_DROP_PATH));
+			return;
+		}
+		const DWORD attributes = GetFileAttributesW(canonical.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+		{
+			setStatus(text(IDS_FILES_DROP_PATH));
+			return;
+		}
+		RDSFileJob job{};
+		job.upload = true;
+		job.directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		job.source = std::move(canonical);
+		job.scope = m_remoteScope;
+		jobs.push_back(std::move(job));
+	}
+	enqueueJobs(std::move(jobs), directory);
 }
 
 bool RDSRemoteFilesPanel::saveQueue() const

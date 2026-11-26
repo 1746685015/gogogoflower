@@ -10,6 +10,7 @@
 #define REMOTE_REMOTE_FILES_PANEL_H_
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <functional>
 #include <string>
@@ -88,6 +89,14 @@ private:
 	void browseUp(RDSFilePane &pane);
 	void openSelectedFolder(RDSFilePane &pane);
 	void enqueueSelected(bool upload);
+	std::vector<RDSFileJob> selectedJobs(bool upload) const;
+	void enqueueJobs(std::vector<RDSFileJob> jobs, const std::wstring &directory);
+	bool canDrop() const;
+	bool dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory) const;
+	void beginDrag(bool upload);
+	void endDrag();
+	void acceptDrop(POINT point);
+	void acceptShellDrop(HDROP drop);
 	bool saveQueue() const;
 	void updateQueueList();
 	void updateQueueRow(std::size_t row);
@@ -121,6 +130,7 @@ private:
 	std::wstring m_nextCursor;
 	RDSFileQueueStore m_store;
 	std::vector<RDSQueuedFile> m_queue;
+	std::vector<RDSFileJob> m_dragJobs;
 	std::size_t m_activeRow = 0;
 	std::uint64_t m_activeId = 0;
 	int m_dpi = 96;
