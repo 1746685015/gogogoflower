@@ -48,6 +48,8 @@ public:
 	bool hasAuthenticatedSession() const;
 	bool didAuthenticateSession() const;
 	bool isTemporaryAccessConsumed() const;
+	bool canRevokeControl() const;
+	void revokeControl();
 	std::wstring status() const;
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
@@ -88,6 +90,7 @@ private:
 	void layoutControls(int width, int height);
 	void layoutFullscreen(int width, int height);
 	void updateWhiteboardControls();
+	void setControlButtonLabel(const wchar_t *label);
 	void toggleFullscreen();
 	void setFullscreen(bool fullscreen);
 	void resizeFullscreenToMonitor();

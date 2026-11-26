@@ -903,14 +903,13 @@ bool RDSRelayAppWindow::createControls()
 	m_controlButton = CreateWindowExW(
 		0,
 		L"BUTTON",
-		m_role == RDSRelayRole::ServerRelayRole
-			? L"Approve request"
-			: L"Request control",
+		nullptr,
 		WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 		0, 0, 0, 0, m_window,
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONTROL_PERMISSION_ID)),
 		m_instance,
 		nullptr);
+	setControlButtonLabel(m_role == RDSRelayRole::ServerRelayRole ? L"Approve request" : L"Request control");
 	m_commandLabel = CreateWindowExW(
 		0, L"STATIC", L"Approved command", WS_CHILD,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
@@ -943,15 +942,19 @@ bool RDSRelayAppWindow::createControls()
 	if (isManagedViewer())
 	{
 		m_fullscreenButton = CreateWindowExW(
-			0, L"BUTTON", L"Full screen", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, L"BUTTON", SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"Full screen").c_str(),
+			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window,
 			reinterpret_cast<HMENU>(static_cast<INT_PTR>(FULLSCREEN_CONTROL_ID)), m_instance, nullptr);
 		if (m_fullscreenButton == nullptr)
 			return false;
 		ApplyDefaultFont(m_fullscreenButton);
-		m_whiteboardButton = CreateWindowExW(0, L"BUTTON", L"白板", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		m_whiteboardButton = CreateWindowExW(0, L"BUTTON",
+			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD, L"Whiteboard").c_str(), WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
-		m_clearWhiteboardButton = CreateWindowExW(0, L"BUTTON", L"清空白板", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+		m_clearWhiteboardButton = CreateWindowExW(0, L"BUTTON",
+			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_CLEAR, L"Clear whiteboard").c_str(),
+			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CLEAR_WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
 		if (m_whiteboardButton == nullptr || m_clearWhiteboardButton == nullptr)
 			return false;
@@ -1396,8 +1399,36 @@ void RDSRelayAppWindow::updateWhiteboardControls()
 	ShowWindow(m_clearWhiteboardButton, drawing ? SW_SHOWNA : SW_HIDE);
 	EnableWindow(m_whiteboardButton, available && !opening);
 	const auto label = opening ? SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_OPENING, L"Opening...")
-		: std::wstring(drawing ? L"结束白板" : L"白板");
+		: SessionUiText(m_instance, drawing ? IDS_SESSION_WHITEBOARD_CLOSE : IDS_SESSION_WHITEBOARD,
+			drawing ? L"End whiteboard" : L"Whiteboard");
 	SetWindowTextW(m_whiteboardButton, label.c_str());
+}
+
+void RDSRelayAppWindow::setControlButtonLabel(const wchar_t *label)
+{
+	if (m_controlButton == nullptr)
+		return;
+	struct RDSControlLabel
+	{
+		const wchar_t *text;
+		UINT resource;
+	};
+	constexpr RDSControlLabel LABELS[] = {
+		{L"Approve request", IDS_SESSION_CONTROL_APPROVE},
+		{L"Request control", IDS_SESSION_CONTROL_REQUEST},
+		{L"Request pending", IDS_SESSION_CONTROL_PENDING},
+		{L"Revoke control", IDS_SESSION_CONTROL_REVOKE},
+		{L"Release control", IDS_SESSION_CONTROL_RELEASE}
+	};
+	for (const auto &entry : LABELS)
+	{
+		if (std::wcscmp(label, entry.text) == 0)
+		{
+			SetWindowTextW(m_controlButton, SessionUiText(m_instance, entry.resource, label).c_str());
+			return;
+		}
+	}
+	SetWindowTextW(m_controlButton, label);
 }
 
 bool RDSRelayAppWindow::isManagedViewer() const
@@ -1433,7 +1464,7 @@ void RDSRelayAppWindow::setFullscreen(bool fullscreen)
 			ShowWindow(control, SW_HIDE);
 		}
 		ShowWindow(m_fullscreenButton, SW_SHOW);
-		SetWindowTextW(m_fullscreenButton, L"Exit full screen");
+		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_EXIT_FULLSCREEN, L"Exit full screen").c_str());
 		SetWindowLongPtrW(m_window, GWL_STYLE,
 			(m_windowedStyle & ~(static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW) | WS_MAXIMIZE)) | WS_POPUP);
 		SetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE, m_sessionHostStyle & ~WS_EX_CLIENTEDGE);
@@ -1458,7 +1489,7 @@ void RDSRelayAppWindow::setFullscreen(bool fullscreen)
 			ShowWindow(m_commandEdit, SW_SHOW);
 			ShowWindow(m_commandButton, SW_SHOW);
 		}
-		SetWindowTextW(m_fullscreenButton, L"Full screen");
+		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"Full screen").c_str());
 		SetWindowPlacement(m_window, &m_windowedPlacement);
 		SetWindowPos(m_window, nullptr, 0, 0, 0, 0,
 			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
@@ -1663,7 +1694,7 @@ void RDSRelayAppWindow::stopRelaySession()
 	setConnectionControlsEnabled(true);
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	SetWindowTextW(m_connectButton, server ? L"Register" : L"Connect");
-	SetWindowTextW(m_controlButton, server ? L"Approve request" : L"Request control");
+	setControlButtonLabel(server ? L"Approve request" : L"Request control");
 	m_stoppingSession = false;
 }
 
@@ -1871,13 +1902,13 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		stopViewerPresentation();
 		if (event.type == RDSRelayEventType::SessionResetRelayEventType && m_controlButton != nullptr)
 		{
-			SetWindowTextW(m_controlButton,
+			setControlButtonLabel(
 				m_role == RDSRelayRole::ServerRelayRole ? L"Approve request" : L"Request control");
 			setStatus(event.message);
 		}
 		else if (controllerDisconnected && m_controlButton != nullptr)
 		{
-			SetWindowTextW(m_controlButton, L"Approve request");
+			setControlButtonLabel(L"Approve request");
 		}
 	}
 	else if (event.type == RDSRelayEventType::DisconnectedRelayEventType)
@@ -1975,7 +2006,7 @@ void RDSRelayAppWindow::handleControlMessage(
 	}
 	appendLog(status);
 	setStatus(status);
-	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+	setControlButtonLabel(nextButtonLabel.c_str());
 }
 
 void RDSRelayAppWindow::handleTaskMessage(
@@ -2071,7 +2102,19 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 		status = HresultMessage(L"Session background task", result);
 	appendLog(status);
 	setStatus(status);
-	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+	setControlButtonLabel(nextButtonLabel.c_str());
+}
+
+bool RDSRelayAppWindow::canRevokeControl() const
+{
+	return m_role == RDSRelayRole::ServerRelayRole && m_connectionActive
+		&& m_controller != nullptr && m_controller->canRevokeControl();
+}
+
+void RDSRelayAppWindow::revokeControl()
+{
+	if (canRevokeControl())
+		toggleControlPermission();
 }
 
 void RDSRelayAppWindow::toggleControlPermission()
@@ -2089,7 +2132,7 @@ void RDSRelayAppWindow::toggleControlPermission()
 	}
 	appendLog(status);
 	setStatus(status);
-	SetWindowTextW(m_controlButton, nextButtonLabel.c_str());
+	setControlButtonLabel(nextButtonLabel.c_str());
 }
 
 void RDSRelayAppWindow::submitCommand()

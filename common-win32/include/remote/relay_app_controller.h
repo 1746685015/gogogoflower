@@ -76,6 +76,7 @@ public:
 	virtual void stop() = 0;
 	virtual void resize(int width, int height) = 0;
 	virtual bool supportsControlToggle() const = 0;
+	virtual bool canRevokeControl() const;
 	virtual HRESULT toggleControl(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) = 0;

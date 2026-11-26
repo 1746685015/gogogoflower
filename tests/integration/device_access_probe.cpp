@@ -270,7 +270,7 @@ bool PresentWhiteboard(RDSAccessClient &client)
 		std::cerr << "The clear action did not reach both endpoints.\n";
 		return false;
 	}
-	const HWND exitFullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"Exit full screen");
+	const HWND exitFullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"退出全屏");
 	if (exitFullscreen == nullptr)
 		return false;
 	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(exitFullscreen), BN_CLICKED), reinterpret_cast<LPARAM>(exitFullscreen));
@@ -344,10 +344,13 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, b
 		std::cout << "PASS concurrent viewer receives view-only access while control is occupied\n";
 	}
 
-	std::wstring status;
-	std::wstring buttonLabel;
-	if (FAILED(serverController.toggleControl(&status, &buttonLabel))
-		|| !WaitFor([&]() { return primary.window.status() == revoked; }, REGISTRATION_TIMEOUT))
+	if (!server.canRevokeControl())
+	{
+		std::cerr << "The owner could not revoke an active controller from the main application.\n";
+		return false;
+	}
+	server.revokeControl();
+	if (server.canRevokeControl() || !WaitFor([&]() { return primary.window.status() == revoked; }, REGISTRATION_TIMEOUT))
 	{
 		std::cerr << "Local owner could not revoke managed control.\n";
 		return false;

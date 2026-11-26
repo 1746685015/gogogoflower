@@ -588,7 +588,8 @@ void RDSDesktopWindow::drawButton(const DRAWITEMSTRUCT &item) const
 	const bool disabled = (item.itemState & ODS_DISABLED) != 0;
 	const bool pressed = (item.itemState & ODS_SELECTED) != 0;
 	const bool primary = item.CtlID == IDC_CONNECT_REMOTE || item.CtlID == IDC_COPY_ACCESS;
-	const bool onCanvas = item.CtlID == IDC_RELAY_SETTINGS || item.CtlID == IDC_RECEIVE_REMOTE || item.CtlID == IDC_OPEN_HOST;
+	const bool onCanvas = item.CtlID == IDC_RELAY_SETTINGS || item.CtlID == IDC_RECEIVE_REMOTE
+		|| item.CtlID == IDC_OPEN_HOST || item.CtlID == IDC_REVOKE_CONTROL;
 	COLORREF background = disabled || pressed ? DESKTOP_BACKGROUND : RGB(255, 255, 255);
 	COLORREF ink = disabled ? RGB(97, 112, 122) : DESKTOP_TEXT;
 	COLORREF border = DESKTOP_BORDER;
@@ -685,6 +686,10 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 		if (hostOpen())
 			m_host->window.show();
 		break;
+	case IDC_REVOKE_CONTROL:
+		if (hostOpen())
+			m_host->window.revokeControl();
+		break;
 	case IDOK:
 	case IDC_CONNECT_REMOTE:
 		connectToDevice();
@@ -717,6 +722,7 @@ void RDSDesktopWindow::updateControls()
 		InvalidateRect(GetDlgItem(m_dialog, IDC_LOCAL_STATUS), nullptr, TRUE);
 	}
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_HOST), hostIsOpen);
+	EnableWindow(GetDlgItem(m_dialog, IDC_REVOKE_CONTROL), hostIsOpen && m_host->window.canRevokeControl());
 	EnableWindow(GetDlgItem(m_dialog, IDC_RECEIVE_REMOTE),
 		hostIsOpen || (credentialsAvailable && !m_settings.address.empty() && m_relayPinApplied));
 	EnableWindow(GetDlgItem(m_dialog, IDC_SHOW_PASSWORD), passwordAvailable);

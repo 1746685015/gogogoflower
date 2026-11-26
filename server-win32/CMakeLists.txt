@@ -33,6 +33,7 @@ target_link_libraries(remote_server_controller PUBLIC remote_rdp_host remote_ui)
 
 add_executable(remote_server WIN32
 	../common-win32/resources/desktop_compatibility.manifest
+	../common-win32/resources/session_ui.rc
 	resources/remote_server.rc
 	src/app/ui_main.cpp
 )

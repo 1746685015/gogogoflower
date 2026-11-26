@@ -26,6 +26,7 @@
 #include "remote/task_protocol.h"
 #include "remote/remote_file_browser.h"
 #include "remote/dialog_owner.h"
+#include "remote/session_ui_text.h"
 
 namespace
 {
@@ -921,8 +922,9 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	dialog.nMaxFile = static_cast<DWORD>(path.size());
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
 	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-	const std::wstring title = L"Approve incoming file (" + std::to_wstring(offer.fileSize)
-		+ L" bytes) and choose its destination";
+	const HINSTANCE instance = GetModuleHandleW(nullptr);
+	const auto title = SessionUiText(instance, IDS_SESSION_FILE_RECEIVE_PROMPT, L"Choose where to save the incoming file")
+		+ L" (" + std::to_wstring(offer.fileSize) + L" " + SessionUiText(instance, IDS_SESSION_FILE_BYTES, L"bytes") + L")";
 	dialog.lpstrTitle = title.c_str();
 	if (!GetSaveFileNameW(&dialog))
 		return std::wstring();
@@ -931,8 +933,10 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	{
 		if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 			return std::wstring();
-		const std::wstring prompt = L"Replace the existing file after verification?\n\n" + std::wstring(path.data());
-		if (ShowSessionMessageBox(m_owner, prompt.c_str(), L"Approve file replacement",
+		const auto prompt = SessionUiText(instance, IDS_SESSION_FILE_REPLACE_PROMPT,
+			L"Replace the existing file after verification?") + L"\n\n" + path.data();
+		const auto replaceTitle = SessionUiText(instance, IDS_SESSION_FILE_REPLACE_TITLE, L"Approve file replacement");
+		if (ShowSessionMessageBox(m_owner, prompt.c_str(), replaceTitle.c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return std::wstring();
 		*overwriteApproved = true;

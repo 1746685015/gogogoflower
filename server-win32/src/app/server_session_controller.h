@@ -44,6 +44,7 @@ public:
 	RDSServerSessionController();
 	virtual ~RDSServerSessionController() override;
 	bool hasActiveSessions() const;
+	virtual bool canRevokeControl() const override;
 	virtual RDSConnectionCounters kcpCounters() const override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;

@@ -29,6 +29,7 @@ target_link_libraries(remote_client_controller PUBLIC remote_rdp_viewer remote_u
 
 add_executable(remote_client WIN32
 	../common-win32/resources/desktop_compatibility.manifest
+	../common-win32/resources/session_ui.rc
 	resources/remote_client.rc
 	src/app/ui_main.cpp
 )

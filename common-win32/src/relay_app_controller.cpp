@@ -12,6 +12,11 @@ namespace remote
 {
 IRDSRelayApplicationController::~IRDSRelayApplicationController() = default;
 
+bool IRDSRelayApplicationController::canRevokeControl() const
+{
+	return false;
+}
+
 bool IRDSRelayApplicationController::supportsManagedFiles() const
 {
 	return false;

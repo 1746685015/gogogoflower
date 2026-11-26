@@ -34,6 +34,7 @@
 #include "remote/diagnostics.h"
 #include "remote/invitation_xml.h"
 #include "remote/remote_file_browser.h"
+#include "remote/session_ui_text.h"
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
 #include "remote/trusted_device_store.h"
@@ -221,9 +222,11 @@ HRESULT SendTaskFailure(
 
 bool ChooseAuthorizedRoot(HWND sessionHost, std::wstring *root)
 {
+	const auto instruction = remote::SessionUiText(GetModuleHandleW(nullptr), IDS_SESSION_FILE_READ_ROOT,
+		L"Allow this session to read files and subfolders under the selected folder");
 	BROWSEINFOW dialog = {};
 	dialog.hwndOwner = remote::DialogOwner(sessionHost);
-	dialog.lpszTitle = L"Allow this session to read files and subfolders under the selected folder";
+	dialog.lpszTitle = instruction.c_str();
 	dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
 	dialog.lpfn = [](HWND picker, UINT message, LPARAM, LPARAM) -> int
 	{
@@ -297,6 +300,11 @@ bool RDSServerSessionController::hasActiveSessions() const
 {
 	return !m_participants.empty() || !m_pendingSecureSessions.empty()
 		|| !m_pendingTransports.empty() || !m_recoveringSessions.empty();
+}
+
+bool RDSServerSessionController::canRevokeControl() const
+{
+	return m_controllerSessionId != RDSRelaySessionId{};
 }
 
 RDSConnectionCounters RDSServerSessionController::kcpCounters() const
@@ -1034,9 +1042,13 @@ HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySess
 		if (authorized.size() >= 64)
 			return E_ACCESSDENIED;
 		participant->second.fileApprovalPending = true;
-		const std::wstring prompt = L"Allow this authenticated session to upload new files and folders to this directory?\n\n"
-			+ folder + L"\n\nExisting files and folders will be preserved.";
-		const bool approved = ShowSessionMessageBox(m_sessionHost, prompt.c_str(), L"Allow uploads to this folder",
+		const HINSTANCE instance = GetModuleHandleW(nullptr);
+		const auto prompt = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_PROMPT,
+			L"Allow this authenticated session to upload new files and folders to this directory?")
+			+ L"\n\n" + folder + L"\n\n"
+			+ SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_PRESERVE, L"Existing files and folders will be preserved.");
+		const auto title = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_TITLE, L"Allow uploads to this folder");
+		const bool approved = ShowSessionMessageBox(m_sessionHost, prompt.c_str(), title.c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 		participant = m_participants.find(sessionId);
 		if (participant == m_participants.end())
@@ -1338,15 +1350,18 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		const std::uint64_t size =
 			(static_cast<std::uint64_t>(information.nFileSizeHigh) << 32U)
 			| information.nFileSizeLow;
-		const std::wstring prompt = L"Send this file from the authorized browse root?\n\n"
-			+ relativePath + L"\n" + std::to_wstring(size) + L" bytes";
+		const HINSTANCE instance = GetModuleHandleW(nullptr);
+		const auto prompt = SessionUiText(instance, IDS_SESSION_FILE_DOWNLOAD_PROMPT,
+			L"Send this file from the authorized browse root?") + L"\n\n" + relativePath + L"\n"
+			+ std::to_wstring(size) + L" " + SessionUiText(instance, IDS_SESSION_FILE_BYTES, L"bytes");
+		const auto title = SessionUiText(instance, IDS_SESSION_FILE_DOWNLOAD_TITLE, L"Approve remote file download");
 		if (participant->second.fileApprovalPending)
 			return SendTaskFailure(connection, requestId, sessionId, L"File approval is already pending.", status);
 		participant->second.fileApprovalPending = true;
 		const bool approved = ShowSessionMessageBox(
 			m_sessionHost,
 			prompt.c_str(),
-			L"Approve remote file download",
+			title.c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 		participant = m_participants.find(sessionId);
 		if (m_connection != connection || participant == m_participants.end())
