@@ -20,14 +20,20 @@ namespace remote
 {
 constexpr std::size_t MAXIMUM_FILE_QUEUE_JOBS = 256;
 
+struct RDSStoredFileJob
+{
+	RDSFileJob job;
+	bool failed = false;
+};
+
 class RDSFileQueueStore
 {
 public:
 	RDSFileQueueStore() = default;
 	~RDSFileQueueStore();
 	bool open(const std::wstring &peer);
-	bool load(std::vector<RDSFileJob> *jobs) const;
-	bool save(const std::vector<RDSFileJob> &jobs) const;
+	bool load(std::vector<RDSStoredFileJob> *jobs) const;
+	bool save(const std::vector<RDSStoredFileJob> &jobs) const;
 
 private:
 	RDSFileQueueStore(const RDSFileQueueStore &) = delete;

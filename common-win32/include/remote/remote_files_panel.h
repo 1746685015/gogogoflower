@@ -100,7 +100,9 @@ private:
 	bool saveQueue() const;
 	void updateQueueList();
 	void updateQueueRow(std::size_t row);
-	void resumeQueue();
+	int selectedFailedJob() const;
+	void resumeQueue(bool retrySelected);
+	void finishQueueJob(std::size_t row, const RDSFileProgress &progress);
 	void pauseQueue();
 	void removeSelectedJob();
 	void showEntries(RDSFilePane &pane);

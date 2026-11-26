@@ -104,10 +104,15 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
 	}
 	DragAcceptFiles(m_window, TRUE);
 	m_peerCode = peerCode;
-	std::vector<RDSFileJob> jobs;
+	std::vector<RDSStoredFileJob> jobs;
 	m_canSaveQueue = m_store.open(queueKey) && m_store.load(&jobs);
-	for (auto &job : jobs)
-		m_queue.push_back({std::move(job), {}});
+	for (auto &entry : jobs)
+	{
+		RDSFileProgress progress{};
+		if (entry.failed)
+			progress.state = RDSFileProgressState::FailedFileProgressState;
+		m_queue.push_back({std::move(entry.job), std::move(progress)});
+	}
 	updateQueueList();
 	const auto localFolder = KnownFolder(FOLDERID_Downloads);
 	if (!localFolder.empty() && HasSafePathComponents(localFolder, false))
@@ -201,7 +206,7 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		case LOCAL_UP_ID: browseUp(m_local); break;
 		case DOWNLOAD_ID: enqueueSelected(false); break;
 		case UPLOAD_ID: enqueueSelected(true); break;
-		case RESUME_ID: resumeQueue(); break;
+		case RESUME_ID: resumeQueue(true); break;
 		case PAUSE_ID: pauseQueue(); break;
 		case REMOVE_ID: removeSelectedJob(); break;
 		case DETAILS_ID:
@@ -639,9 +644,11 @@ void RDSRemoteFilesPanel::updateControls()
 	EnableWindow(m_sendButton, m_ready && selectedLocal != 0 && (m_managed ? canQueue : selectedLocal == 1));
 	const bool waiting = std::any_of(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &job)
 	{
-		return job.progress.state != RDSFileProgressState::CompletedFileProgressState;
+		return job.progress.state == RDSFileProgressState::IdleFileProgressState;
 	});
-	EnableWindow(m_resumeButton, m_ready && canQueue && waiting && !m_queueRunning);
+	const bool retrySelected = selectedFailedJob() >= 0;
+	SetWindowTextW(m_resumeButton, text(retrySelected ? IDS_FILES_RETRY_SELECTED : IDS_FILES_RESUME).c_str());
+	EnableWindow(m_resumeButton, m_ready && canQueue && (waiting || retrySelected) && !m_queueRunning);
 	EnableWindow(m_cancelButton, m_ready && (m_managed ? m_queueRunning : static_cast<bool>(m_actions.cancel)));
 	const int selectedQueue = ListView_GetNextItem(m_queueList, -1, LVNI_SELECTED);
 	EnableWindow(m_removeButton, selectedQueue >= 0
@@ -750,16 +757,18 @@ void RDSRemoteFilesPanel::enqueueJobs(std::vector<RDSFileJob> jobs, const std::w
 		return;
 	}
 	const auto previousCount = m_queue.size();
-	const bool hadPending = std::any_of(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &job)
+	const bool hadPending = m_activeId != 0 || m_queueRunning
+		|| std::any_of(m_queue.begin(), m_queue.end(), [this](const RDSQueuedFile &job)
 	{
-		return job.progress.state != RDSFileProgressState::CompletedFileProgressState;
+		return job.progress.state == RDSFileProgressState::IdleFileProgressState && job.job.scope == m_remoteScope;
 	});
 	for (auto &job : jobs)
 	{
 		job.destination = directory;
 		const bool queued = std::any_of(m_queue.begin(), m_queue.end(), [&](const RDSQueuedFile &existing)
 		{
-			return existing.progress.state != RDSFileProgressState::CompletedFileProgressState && existing.job.upload == job.upload
+			return existing.progress.state != RDSFileProgressState::CompletedFileProgressState
+				&& existing.progress.state != RDSFileProgressState::FailedFileProgressState && existing.job.upload == job.upload
 				&& existing.job.source == job.source && existing.job.destination == job.destination && existing.job.scope == job.scope;
 		});
 		if (queued)
@@ -786,7 +795,7 @@ void RDSRemoteFilesPanel::enqueueJobs(std::vector<RDSFileJob> jobs, const std::w
 	}
 	updateQueueList();
 	if (!hadPending)
-		resumeQueue();
+		resumeQueue(false);
 }
 
 bool RDSRemoteFilesPanel::canDrop() const
@@ -900,11 +909,11 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 
 bool RDSRemoteFilesPanel::saveQueue() const
 {
-	std::vector<RDSFileJob> unfinished;
+	std::vector<RDSStoredFileJob> unfinished;
 	for (const auto &entry : m_queue)
 	{
 		if (entry.progress.state != RDSFileProgressState::CompletedFileProgressState)
-			unfinished.push_back(entry.job);
+			unfinished.push_back({entry.job, entry.progress.state == RDSFileProgressState::FailedFileProgressState});
 	}
 	return m_store.save(unfinished);
 }
@@ -955,10 +964,36 @@ void RDSRemoteFilesPanel::updateQueueRow(std::size_t row)
 	ListView_SetItemText(m_queueList, static_cast<int>(row), 3, state.data());
 }
 
-void RDSRemoteFilesPanel::resumeQueue()
+int RDSRemoteFilesPanel::selectedFailedJob() const
 {
-	if (!m_ready || !m_managed || !m_canSaveQueue || m_remoteScope.empty())
+	const int row = ListView_GetNextItem(m_queueList, -1, LVNI_SELECTED);
+	return row >= 0 && static_cast<std::size_t>(row) < m_queue.size()
+		&& m_queue[row].progress.state == RDSFileProgressState::FailedFileProgressState ? row : -1;
+}
+
+void RDSRemoteFilesPanel::resumeQueue(bool retrySelected)
+{
+	if (!m_ready || !m_managed || !m_canSaveQueue || m_remoteScope.empty() || m_queueRunning)
 		return;
+	const int row = retrySelected ? selectedFailedJob() : -1;
+	if (row >= 0)
+	{
+		auto &entry = m_queue[row];
+		if (entry.job.scope != m_remoteScope)
+		{
+			setStatus(text(IDS_FILES_SCOPE_CHANGED));
+			return;
+		}
+		auto previous = std::move(entry.progress);
+		entry.progress = {};
+		if (!saveQueue())
+		{
+			entry.progress = std::move(previous);
+			setStatus(text(IDS_FILES_STORE_FAILED));
+			return;
+		}
+		updateQueueRow(static_cast<std::size_t>(row));
+	}
 	m_queueRunning = true;
 	tick();
 	updateControls();
@@ -1006,67 +1041,75 @@ void RDSRemoteFilesPanel::tick()
 {
 	if (!m_ready || !m_managed)
 		return;
+	bool justFailed = false;
 	if (m_activeId != 0)
 	{
 		const auto progress = m_actions.progress();
 		if (progress.requestId != m_activeId)
 			return;
-		m_queue[m_activeRow].progress = progress;
-		updateQueueRow(m_activeRow);
 		const bool complete = progress.state == RDSFileProgressState::CompletedFileProgressState;
-		const bool failed = progress.state == RDSFileProgressState::FailedFileProgressState;
-		if ((complete || failed) && !AppendFileTransferRecord(m_peerCode, m_queue[m_activeRow].job, progress))
-			m_historyWriteFailed = true;
-		if (failed)
+		justFailed = progress.state == RDSFileProgressState::FailedFileProgressState;
+		if (complete || justFailed)
 		{
-			m_queueRunning = false;
 			m_activeId = 0;
-			setStatus(m_historyWriteFailed ? progress.error + L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : progress.error);
+			finishQueueJob(m_activeRow, progress);
 		}
-		if (complete)
+		else
 		{
-			const bool downloaded = !m_queue[m_activeRow].job.upload;
-			const bool displayed = m_queue[m_activeRow].job.destination == m_local.directory;
-			m_activeId = 0;
-			if (!saveQueue())
-			{
-				m_queueRunning = false;
-				setStatus(text(IDS_FILES_STORE_FAILED));
-			}
-			if (downloaded && displayed)
-				refreshLocal(m_local.directory);
+			m_queue[m_activeRow].progress = progress;
+			updateQueueRow(m_activeRow);
 		}
 	}
 	if (m_queueRunning && m_activeId == 0)
 	{
-		const auto next = std::find_if(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &entry)
+		const auto pending = [](const RDSQueuedFile &entry)
 		{
-			return entry.progress.state != RDSFileProgressState::CompletedFileProgressState;
+			return entry.progress.state == RDSFileProgressState::IdleFileProgressState;
+		};
+		const auto next = std::find_if(m_queue.begin(), m_queue.end(), [&](const RDSQueuedFile &entry)
+		{
+			return pending(entry) && entry.job.scope == m_remoteScope;
 		});
 		if (next == m_queue.end())
 		{
 			m_queueRunning = false;
-			setStatus(text(IDS_FILES_QUEUE_COMPLETED)
-				+ (m_historyWriteFailed ? L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : L""));
-		}
-		else if (next->job.scope != m_remoteScope)
-		{
-			m_queueRunning = false;
-			setStatus(text(IDS_FILES_SCOPE_CHANGED));
+			if (std::any_of(m_queue.begin(), m_queue.end(), pending))
+				setStatus(text(IDS_FILES_SCOPE_CHANGED));
+			else if (!justFailed)
+			{
+				const bool hasFailures = std::any_of(m_queue.begin(), m_queue.end(), [](const RDSQueuedFile &entry)
+				{
+					return entry.progress.state == RDSFileProgressState::FailedFileProgressState;
+				});
+				setStatus(text(hasFailures ? IDS_FILES_QUEUE_HAS_FAILURES : IDS_FILES_QUEUE_COMPLETED)
+					+ (m_historyWriteFailed ? L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : L""));
+			}
 		}
 		else
 		{
 			std::wstring status;
 			const HRESULT result = m_actions.beginJob(next->job, &m_activeId, &status);
+			const auto row = static_cast<std::size_t>(next - m_queue.begin());
 			if (FAILED(result))
 			{
 				m_activeId = 0;
-				m_queueRunning = false;
-				handleActionResult(result, status);
+				if (result == HRESULT_FROM_WIN32(ERROR_BUSY))
+				{
+					m_queueRunning = false;
+					handleActionResult(result, status);
+				}
+				else
+				{
+					RDSFileProgress failure{};
+					failure.state = RDSFileProgressState::FailedFileProgressState;
+					failure.error = status.empty()
+						? text(IDS_FILES_ACTION_FAILED) + L" " + std::to_wstring(static_cast<unsigned long>(result)) : status;
+					finishQueueJob(row, failure);
+				}
 			}
 			else
 			{
-				m_activeRow = static_cast<std::size_t>(next - m_queue.begin());
+				m_activeRow = row;
 				next->progress = m_actions.progress();
 				updateQueueRow(m_activeRow);
 				setStatus(text(IDS_FILES_QUEUE_WAITING));
@@ -1074,6 +1117,27 @@ void RDSRemoteFilesPanel::tick()
 		}
 	}
 	updateControls();
+}
+
+void RDSRemoteFilesPanel::finishQueueJob(std::size_t row, const RDSFileProgress &progress)
+{
+	auto &entry = m_queue[row];
+	entry.progress = progress;
+	updateQueueRow(row);
+	if (!AppendFileTransferRecord(m_peerCode, entry.job, progress))
+		m_historyWriteFailed = true;
+	if (progress.state == RDSFileProgressState::FailedFileProgressState)
+		setStatus(m_historyWriteFailed ? progress.error + L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : progress.error);
+	if (!saveQueue())
+	{
+		m_queueRunning = false;
+		setStatus(text(IDS_FILES_STORE_FAILED));
+	}
+	if (progress.state == RDSFileProgressState::CompletedFileProgressState
+		&& !entry.job.upload && entry.job.destination == m_local.directory)
+	{
+		refreshLocal(m_local.directory);
+	}
 }
 
 void RDSRemoteFilesPanel::handleActionResult(HRESULT result, const std::wstring &status)

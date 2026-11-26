@@ -19,7 +19,8 @@
 
 namespace
 {
-constexpr wchar_t QUEUE_VERSION[] = L"RDSQ1";
+constexpr wchar_t QUEUE_VERSION[] = L"RDSQ2";
+constexpr wchar_t QUEUE_VERSION_WITHOUT_STATUS[] = L"RDSQ1";
 constexpr std::size_t MAXIMUM_QUEUE_BYTES = 4U * 1024U * 1024U;
 
 bool IsAbsoluteQueuePath(const std::wstring &path)
@@ -84,7 +85,7 @@ bool RDSFileQueueStore::open(const std::wstring &peer)
 	return m_lock != INVALID_HANDLE_VALUE;
 }
 
-bool RDSFileQueueStore::load(std::vector<RDSFileJob> *jobs) const
+bool RDSFileQueueStore::load(std::vector<RDSStoredFileJob> *jobs) const
 {
 	if (m_lock == INVALID_HANDLE_VALUE || jobs == nullptr)
 		return false;
@@ -107,46 +108,51 @@ bool RDSFileQueueStore::load(std::vector<RDSFileJob> *jobs) const
 		return false;
 	std::wistringstream input(contents);
 	std::wstring line;
-	if (!std::getline(input, line) || line != QUEUE_VERSION)
+	if (!std::getline(input, line) || (line != QUEUE_VERSION && line != QUEUE_VERSION_WITHOUT_STATUS))
 		return false;
-	std::vector<RDSFileJob> decoded;
+	const bool hasStatus = line == QUEUE_VERSION;
+	const std::size_t scopeStart = hasStatus ? 4 : 3;
+	std::vector<RDSStoredFileJob> decoded;
 	while (std::getline(input, line))
 	{
-		if (decoded.size() >= MAXIMUM_FILE_QUEUE_JOBS || line.size() < 5
-			|| (line[0] != L'U' && line[0] != L'D') || (line[1] != L'F' && line[1] != L'D') || line[2] != L'\t')
+		if (decoded.size() >= MAXIMUM_FILE_QUEUE_JOBS || line.size() < scopeStart + 2
+			|| (line[0] != L'U' && line[0] != L'D') || (line[1] != L'F' && line[1] != L'D')
+			|| line[scopeStart - 1] != L'\t' || (hasStatus && line[2] != L'P' && line[2] != L'F'))
 		{
 			return false;
 		}
-		const auto scopeEnd = line.find(L'\t', 3);
+		const auto scopeEnd = line.find(L'\t', scopeStart);
 		const auto sourceEnd = scopeEnd == std::wstring::npos ? scopeEnd : line.find(L'\t', scopeEnd + 1);
 		if (scopeEnd == std::wstring::npos || sourceEnd == std::wstring::npos)
 			return false;
 		RDSFileJob job{};
 		job.upload = line[0] == L'U';
 		job.directory = line[1] == L'D';
-		job.scope = line.substr(3, scopeEnd - 3);
+		job.scope = line.substr(scopeStart, scopeEnd - scopeStart);
 		job.source = line.substr(scopeEnd + 1, sourceEnd - scopeEnd - 1);
 		job.destination = line.substr(sourceEnd + 1);
 		if (!IsValidFileJob(job))
 			return false;
-		decoded.push_back(std::move(job));
+		decoded.push_back({std::move(job), hasStatus && line[2] == L'F'});
 	}
 	*jobs = std::move(decoded);
 	return true;
 }
 
-bool RDSFileQueueStore::save(const std::vector<RDSFileJob> &jobs) const
+bool RDSFileQueueStore::save(const std::vector<RDSStoredFileJob> &jobs) const
 {
 	if (m_lock == INVALID_HANDLE_VALUE || jobs.size() > MAXIMUM_FILE_QUEUE_JOBS)
 		return false;
 	std::wstring output = QUEUE_VERSION;
 	output += L'\n';
-	for (const auto &job : jobs)
+	for (const auto &entry : jobs)
 	{
+		const auto &job = entry.job;
 		if (!IsValidFileJob(job))
 			return false;
 		output += job.upload ? L'U' : L'D';
 		output += job.directory ? L'D' : L'F';
+		output += entry.failed ? L'F' : L'P';
 		output += L"\t" + job.scope + L"\t" + job.source + L"\t" + job.destination + L"\n";
 	}
 	if (output.size() > MAXIMUM_QUEUE_BYTES / sizeof(wchar_t))
