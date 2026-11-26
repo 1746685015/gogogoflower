@@ -2137,6 +2137,7 @@ void RDSRelayAppWindow::toggleControlPermission()
 	std::wstring status;
 	std::wstring nextButtonLabel;
 	const HRESULT result = m_controller->toggleControl(&status, &nextButtonLabel);
+	updateWhiteboardControls();
 	if (FAILED(result))
 	{
 		appendLog(HresultMessage(L"Control permission change", result));

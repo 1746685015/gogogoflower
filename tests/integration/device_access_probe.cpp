@@ -402,9 +402,33 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, b
 	if (!persistent)
 		return true;
 	RDSAccessClient reconnected;
-	if (!reconnected.start(instance, port, access, false) || !WaitForAccess(reconnected, server, granted))
+	if (!reconnected.start(instance, port, access, whiteboard) || !WaitForAccess(reconnected, server, granted))
 		return false;
 	std::cout << "PASS reconnect with the same long-term device credentials and Server registration\n";
+	if (whiteboard)
+	{
+		const HWND viewer = GetAncestor(reconnected.controller.viewerSurface(), GA_ROOT);
+		const HWND exitFullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"退出全屏");
+		if (viewer == nullptr || exitFullscreen == nullptr)
+			return false;
+		SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(exitFullscreen), BN_CLICKED),
+			reinterpret_cast<LPARAM>(exitFullscreen));
+		const HWND release = FindWindowExW(viewer, nullptr, L"BUTTON", L"释放控制");
+		const HWND button = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
+		if (release == nullptr || button == nullptr || !IsWindowVisible(release) || !IsWindowEnabled(button)
+			|| !KillTimer(viewer, 1))
+		{
+			std::cerr << "The reconnected viewer did not expose its windowed controls.\n";
+			return false;
+		}
+		SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(release), BN_CLICKED), reinterpret_cast<LPARAM>(release));
+		if (IsWindowEnabled(button) || !WaitFor([&]() { return !server.canRevokeControl(); }, REGISTRATION_TIMEOUT))
+		{
+			std::cerr << "Releasing control did not disable the idle whiteboard button immediately.\n";
+			return false;
+		}
+		std::cout << "PASS releasing control disables the idle whiteboard button without the UI timer.\n";
+	}
 	return true;
 }
 }
