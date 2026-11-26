@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <string>
 
+#include "remote/rdp_whiteboard_channel.h"
+
 namespace remote
 {
 class RDSSharingProbe
@@ -44,6 +46,9 @@ public:
 	HRESULT refreshSharedDisplay(std::wstring *description);
 	HRESULT setSharedDesktopRect(const RECT &bounds);
 	HRESULT getSharedDesktopRect(RECT *bounds) const;
+	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
+	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
+	bool isWhiteboardAttendee(long attendee) const;
 	HRESULT updateCapturePacing(std::uint64_t queuedMilliseconds);
 	void close();
 	bool isOpen() const;
@@ -58,6 +63,8 @@ private:
 	long m_captureIntervalMs;
 	bool m_capturePacingSupported;
 	std::chrono::steady_clock::time_point m_lastCapturePressure;
+	RDSRdpWhiteboardChannel m_whiteboardChannel;
+	long m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
 };
 }
 

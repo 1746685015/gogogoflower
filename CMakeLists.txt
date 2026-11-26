@@ -125,6 +125,11 @@ target_compile_options(rdp_viewer_events_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(rdp_viewer_events_tests PRIVATE remote_rdp_viewer)
 add_test(NAME rdp_viewer_events_tests COMMAND rdp_viewer_events_tests)
 
+add_executable(whiteboard_protocol_tests tests/protocol/whiteboard_protocol_tests.cpp)
+target_compile_options(whiteboard_protocol_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(whiteboard_protocol_tests PRIVATE remote_common)
+add_test(NAME whiteboard_protocol_tests COMMAND whiteboard_protocol_tests)
+
 add_executable(udp_envelope_tests
 	tests/protocol/udp_envelope_tests.cpp
 )
@@ -263,7 +268,10 @@ target_compile_definitions(relay_connection_probe PRIVATE UNICODE _UNICODE WIN32
 target_compile_options(relay_connection_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(relay_connection_probe PRIVATE remote_relay)
 
-add_executable(device_access_probe tests/integration/device_access_probe.cpp)
+add_executable(device_access_probe
+	common-win32/resources/desktop_compatibility.manifest
+	tests/integration/device_access_probe.cpp
+)
 target_compile_definitions(device_access_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(device_access_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(device_access_probe PRIVATE remote_client_controller remote_server_controller)

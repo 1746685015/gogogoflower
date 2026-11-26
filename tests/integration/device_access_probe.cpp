@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cwchar>
 #include <iostream>
 #include <string>
 
@@ -73,8 +74,23 @@ struct RDSAccessFixture
 
 struct RDSAccessClient
 {
-	bool start(HINSTANCE instance, std::uint16_t port, const RDSAccessFixture &access)
+	~RDSAccessClient()
 	{
+		window.close();
+		if (owner != nullptr)
+			DestroyWindow(owner);
+	}
+
+	bool start(HINSTANCE instance, std::uint16_t port, const RDSAccessFixture &access, bool managedViewer)
+	{
+		if (managedViewer)
+		{
+			owner = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+				0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+			if (owner == nullptr)
+				return false;
+			window.setOwnerWindow(owner);
+		}
 		const int configuration = window.configureDeviceAccess(
 			L"127.0.0.1", port, access.token, access.binding, access.deviceCode, false);
 		const int started = configuration == ERROR_SUCCESS ? window.init(instance, SW_HIDE) : configuration;
@@ -86,6 +102,7 @@ struct RDSAccessClient
 
 	remote::RDSClientSessionController controller;
 	remote::RDSRelayAppWindow window{remote::RDSRelayRole::ClientRelayRole, &controller, false};
+	HWND owner = nullptr;
 };
 
 bool WaitForAccess(
@@ -112,7 +129,132 @@ bool WaitForAccess(
 	return connected;
 }
 
-bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
+HWND FindPresentationWindow(const wchar_t *caption)
+{
+	struct RDSWindowMatch
+	{
+		const wchar_t *caption;
+		HWND window = nullptr;
+	} match{caption};
+	EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM data) -> BOOL
+	{
+		auto *candidate = reinterpret_cast<RDSWindowMatch *>(data);
+		wchar_t title[80]{};
+		if (GetWindowTextW(window, title, static_cast<int>(std::size(title))) > 0
+			&& std::wcscmp(title, candidate->caption) == 0)
+		{
+			candidate->window = window;
+			return FALSE;
+		}
+		return TRUE;
+	}, reinterpret_cast<LPARAM>(&match));
+	return match.window;
+}
+
+bool GetPresentationArea(HWND window, RECT *area)
+{
+	if (window == nullptr)
+		return false;
+	const auto previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+	const bool sized = GetClientRect(window, area) && area->right >= 4 && area->bottom >= 4;
+	if (previous != nullptr)
+		SetThreadDpiAwarenessContext(previous);
+	return sized;
+}
+
+bool HasInk(HWND window, int normalizedY)
+{
+	RECT area{};
+	if (!GetPresentationArea(window, &area))
+		return false;
+	const HDC canvas = CreateCompatibleDC(nullptr);
+	BITMAPINFO format{};
+	format.bmiHeader.biSize = sizeof(format.bmiHeader);
+	format.bmiHeader.biWidth = 1;
+	format.bmiHeader.biHeight = -1;
+	format.bmiHeader.biPlanes = 1;
+	format.bmiHeader.biBitCount = 32;
+	void *pixels = nullptr;
+	const HBITMAP bitmap = CreateDIBSection(canvas, &format, DIB_RGB_COLORS, &pixels, nullptr, 0);
+	bool drawn = false;
+	if (canvas != nullptr && bitmap != nullptr && pixels != nullptr)
+	{
+		const auto previous = SelectObject(canvas, bitmap);
+		const int x = area.right / 2;
+		const int y = MulDiv(normalizedY, area.bottom - 1, 65535);
+		SetViewportOrgEx(canvas, -x, -y, nullptr);
+		SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(canvas), PRF_CLIENT);
+		const COLORREF value = GetPixel(canvas, x, y);
+		drawn = value != CLR_INVALID && GetRValue(value) > 200 && GetGValue(value) < 100;
+		SelectObject(canvas, previous);
+	}
+	DeleteObject(bitmap);
+	DeleteDC(canvas);
+	return drawn;
+}
+
+bool PresentWhiteboard(RDSAccessClient &client)
+{
+	const auto clear = remote::RDSApplicationAction::ClearWhiteboardApplicationAction;
+	const HWND viewer = GetAncestor(client.controller.viewerSurface(), GA_ROOT);
+	const HWND whiteboard = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
+	if (viewer == nullptr || GetMenu(viewer) != nullptr || whiteboard == nullptr
+		|| !WaitFor([&]() { return IsWindowEnabled(whiteboard) != FALSE; }, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "The full-screen whiteboard button did not become available.\n";
+		return false;
+	}
+	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(whiteboard), BN_CLICKED), reinterpret_cast<LPARAM>(whiteboard));
+	if (!WaitFor([&]() { return client.controller.supportsApplicationAction(clear); }, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "Whiteboard handshake failed.\n";
+		return false;
+	}
+	const HWND pen = FindPresentationWindow(L"Whiteboard pen input");
+	const HWND clientMarks = FindPresentationWindow(L"Viewer presentation marks");
+	const HWND hostMarks = FindPresentationWindow(L"Shared desktop presentation marks");
+	RECT area{};
+	if (!GetPresentationArea(pen, &area) || clientMarks == nullptr || hostMarks == nullptr)
+	{
+		std::cerr << "The two presentation overlays did not initialize.\n";
+		return false;
+	}
+	SendMessageW(pen, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(area.right / 4, area.bottom / 4));
+	const bool captured = GetCapture() == pen;
+	SendMessageW(pen, WM_LBUTTONUP, 0, MAKELPARAM(area.right * 3 / 4, area.bottom / 4));
+	const int normalizedY = MulDiv(area.bottom / 4, 65535, area.bottom - 1);
+	const bool clientInk = HasInk(clientMarks, normalizedY);
+	const bool hostInk = WaitFor([&]() { return HasInk(hostMarks, normalizedY); }, REGISTRATION_TIMEOUT);
+	if (!clientInk || !hostInk)
+	{
+		std::cerr << "The stroke was not painted on both endpoints (capture=" << captured
+			<< ", viewer=" << clientInk << ", host=" << hostInk << ", host overlay=" << IsWindow(hostMarks) << ").\n";
+		return false;
+	}
+	const HWND clearButton = FindWindowExW(viewer, nullptr, L"BUTTON", L"清空白板");
+	if (clearButton == nullptr)
+		return false;
+	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(clearButton), BN_CLICKED), reinterpret_cast<LPARAM>(clearButton));
+	if (HasInk(clientMarks, normalizedY)
+		|| !WaitFor([&]() { return IsWindow(hostMarks) && !HasInk(hostMarks, normalizedY); }, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "The clear action did not reach both endpoints.\n";
+		return false;
+	}
+	const HWND exitFullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"Exit full screen");
+	if (exitFullscreen == nullptr)
+		return false;
+	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(exitFullscreen), BN_CLICKED), reinterpret_cast<LPARAM>(exitFullscreen));
+	if (GetMenu(viewer) == nullptr || !client.controller.supportsApplicationAction(clear))
+	{
+		std::cerr << "Leaving full screen closed the whiteboard or failed to restore the window.\n";
+		return false;
+	}
+	std::cout << "PASS full-screen whiteboard draws and clears over encrypted RDP and survives entering windowed mode.\n";
+	return true;
+}
+
+bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, bool whiteboard)
 {
 	RDSAccessFixture access;
 	if (!access.initialize(persistent))
@@ -132,13 +274,15 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
 	}
 	if (!WaitFor([&]() { return server.isRegistered(); }, REGISTRATION_TIMEOUT))
 	{
-		std::cerr << "Local Server did not register.\n";
+		std::wcerr << L"Local Server did not register. " << server.status() << L'\n';
 		return false;
 	}
 
 	const std::wstring granted = L"Keyboard and mouse control granted.";
 	RDSAccessClient primary;
-	if (!primary.start(instance, port, access) || !WaitForAccess(primary, server, granted))
+	if (!primary.start(instance, port, access, whiteboard) || !WaitForAccess(primary, server, granted))
+		return false;
+	if (whiteboard && !PresentWhiteboard(primary))
 		return false;
 
 	const auto holdUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -154,8 +298,10 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
 	if (persistent)
 	{
 		RDSAccessClient competing;
-		if (!competing.start(instance, port, access)
+		if (!competing.start(instance, port, access, false)
 			|| !WaitForAccess(competing, server, L"Control request denied; another controller may be active."))
+			return false;
+		if (whiteboard && competing.controller.supportsApplicationAction(remote::RDSApplicationAction::ToggleWhiteboardApplicationAction))
 			return false;
 		std::cout << "PASS concurrent viewer receives view-only access while control is occupied\n";
 	}
@@ -168,6 +314,15 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
 		std::cerr << "Local owner could not revoke managed control.\n";
 		return false;
 	}
+	if (whiteboard && !WaitFor([&]()
+	{
+		return FindPresentationWindow(L"Shared desktop presentation marks") == nullptr
+			&& FindPresentationWindow(L"Whiteboard pen input") == nullptr;
+	}, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "Revoking control left the presentation open.\n";
+		return false;
+	}
 	primary.window.close();
 	std::cout << "PASS " << (persistent ? "long-term" : "temporary")
 		<< " device access: KCP/AEAD streaming, automatic control, no lease expiry, explicit revocation\n";
@@ -175,7 +330,7 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent)
 	if (!persistent)
 		return true;
 	RDSAccessClient reconnected;
-	if (!reconnected.start(instance, port, access) || !WaitForAccess(reconnected, server, granted))
+	if (!reconnected.start(instance, port, access, false) || !WaitForAccess(reconnected, server, granted))
 		return false;
 	std::cout << "PASS reconnect with the same long-term device credentials and Server registration\n";
 	return true;
@@ -186,7 +341,8 @@ int wmain(int argumentCount, wchar_t *arguments[])
 {
 	std::size_t consumed = 0;
 	unsigned long portValue = 0;
-	if (argumentCount == 2)
+	const bool whiteboard = argumentCount == 3 && std::wcscmp(arguments[2], L"--whiteboard") == 0;
+	if (argumentCount == 2 || whiteboard)
 	{
 		const std::wstring portText(arguments[1]);
 		if (portText.size() <= 5 && portText.find_first_not_of(L"0123456789") == std::wstring::npos
@@ -197,7 +353,7 @@ int wmain(int argumentCount, wchar_t *arguments[])
 	}
 	if (consumed == 0 || portValue == 0 || portValue > UINT16_MAX)
 	{
-		std::cerr << "Usage: device_access_probe <loopback-control-port>\n";
+		std::cerr << "Usage: device_access_probe <loopback-control-port> [--whiteboard]\n";
 		return 2;
 	}
 	const auto port = static_cast<std::uint16_t>(portValue);
@@ -214,5 +370,6 @@ int wmain(int argumentCount, wchar_t *arguments[])
 		std::cerr << "Could not set a one-second lease for the probe.\n";
 		return 1;
 	}
-	return RunAccessFixture(instance, port, false) && RunAccessFixture(instance, port, true) ? 0 : 1;
+	return RunAccessFixture(instance, port, false, whiteboard)
+		&& RunAccessFixture(instance, port, true, whiteboard) ? 0 : 1;
 }

@@ -1,5 +1,6 @@
 add_library(remote_common STATIC
 	src/com_apartment.cpp
+	src/rdp_whiteboard_channel.cpp
 	src/scoped_bstr.cpp
 )
 
@@ -63,6 +64,7 @@ add_library(remote_ui STATIC
 	src/relay_app_window.cpp
 	src/remote_files_panel.cpp
 	src/trusted_device_store.cpp
+	src/whiteboard_overlay.cpp
 )
 
 target_include_directories(remote_ui

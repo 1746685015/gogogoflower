@@ -17,6 +17,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "remote/scoped_bstr.h"
 
@@ -322,6 +323,7 @@ LRESULT CALLBACK RDSViewerProbe::viewerHostProcedure(
 
 void RDSViewerProbe::disconnect()
 {
+	m_whiteboardChannel.close();
 	const bool wasConnected = m_isConnected;
 	m_isConnected = false;
 	if (wasConnected && m_viewer)
@@ -357,6 +359,20 @@ RDSViewerConnectionState RDSViewerProbe::connectionState() const
 HWND RDSViewerProbe::surfaceWindow() const
 {
 	return m_hostWindow;
+}
+
+HRESULT RDSViewerProbe::enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive)
+{
+	if (!m_viewer)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
+	const HRESULT result = m_viewer->get_VirtualChannelManager(manager.GetAddressOf());
+	return SUCCEEDED(result) ? m_whiteboardChannel.open(m_viewer.Get(), manager.Get(), std::move(receive)) : result;
+}
+
+HRESULT RDSViewerProbe::sendWhiteboard(const RDSWhiteboardMessage &message)
+{
+	return m_whiteboardChannel.send(CONST_ATTENDEE_ID_HOST, message);
 }
 
 HRESULT RDSViewerProbe::lastConnectionError() const

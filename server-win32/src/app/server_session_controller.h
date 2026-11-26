@@ -33,6 +33,7 @@
 #include "remote/loopback_bridge.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/whiteboard_overlay.h"
 #include "remote/transport_readiness.h"
 
 namespace remote
@@ -134,6 +135,8 @@ private:
 		bool deviceAccess = false;
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
+	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
+	void updateWhiteboard();
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -185,6 +188,9 @@ private:
 	RDSRelayConnection *m_connection;
 	RDSSha256Digest m_deviceAccessBinding;
 	RDSSharingProbe m_sharing;
+	RDSWhiteboardOverlay m_whiteboard;
+	RECT m_whiteboardBounds{};
+	RDSRelaySessionId m_whiteboardSessionId{};
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;

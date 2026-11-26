@@ -31,7 +31,9 @@ enum class RDSApplicationAction
 	BrowseRemoteFilesApplicationAction,
 	DownloadRemoteFileApplicationAction,
 	CancelFileTasksApplicationAction,
-	CancelExecutionApplicationAction
+	CancelExecutionApplicationAction,
+	ToggleWhiteboardApplicationAction,
+	ClearWhiteboardApplicationAction
 };
 
 class IRDSRelayApplicationController

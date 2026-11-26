@@ -87,6 +87,7 @@ private:
 	void showConnectionDetails();
 	void layoutControls(int width, int height);
 	void layoutFullscreen(int width, int height);
+	void updateWhiteboardControls();
 	void toggleFullscreen();
 	void setFullscreen(bool fullscreen);
 	void resizeFullscreenToMonitor();
@@ -160,6 +161,8 @@ private:
 	HWND m_sessionHost;
 	HWND m_logEdit;
 	HWND m_fullscreenButton;
+	HWND m_whiteboardButton = nullptr;
+	HWND m_clearWhiteboardButton = nullptr;
 	HWND m_detailsButton = nullptr;
 	HMENU m_sessionMenu;
 	HMENU m_windowedMenu;

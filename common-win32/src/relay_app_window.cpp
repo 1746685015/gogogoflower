@@ -59,6 +59,8 @@ constexpr int SUBMIT_COMMAND_ID = 1003;
 constexpr int COMMAND_EDIT_ID = 1004;
 constexpr int FULLSCREEN_CONTROL_ID = 1005;
 constexpr int CONNECTION_DETAILS_CONTROL_ID = 1006;
+constexpr int WHITEBOARD_CONTROL_ID = 1007;
+constexpr int CLEAR_WHITEBOARD_CONTROL_ID = 1008;
 constexpr int FULLSCREEN_SHORTCUT_ID = 1;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
@@ -672,6 +674,12 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			toggleFullscreen();
 		else if (command == CONNECTION_DETAILS_CONTROL_ID)
 			showConnectionDetails();
+		else if (command == WHITEBOARD_CONTROL_ID || command == CLEAR_WHITEBOARD_CONTROL_ID)
+		{
+			performApplicationAction(command == WHITEBOARD_CONTROL_ID
+				? RDSApplicationAction::ToggleWhiteboardApplicationAction : RDSApplicationAction::ClearWhiteboardApplicationAction);
+			updateWhiteboardControls();
+		}
 		else if (command == SEND_FILE_MENU_ID)
 			offerFile();
 		else if (command == REQUEST_DIAGNOSTICS_MENU_ID)
@@ -954,6 +962,14 @@ bool RDSRelayAppWindow::createControls()
 		if (m_fullscreenButton == nullptr)
 			return false;
 		ApplyDefaultFont(m_fullscreenButton);
+		m_whiteboardButton = CreateWindowExW(0, L"BUTTON", L"白板", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
+		m_clearWhiteboardButton = CreateWindowExW(0, L"BUTTON", L"清空白板", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CLEAR_WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
+		if (m_whiteboardButton == nullptr || m_clearWhiteboardButton == nullptr)
+			return false;
+		ApplyDefaultFont(m_whiteboardButton);
+		ApplyDefaultFont(m_clearWhiteboardButton);
 	}
 	if (m_ownerWindow != nullptr && !m_fileOnly)
 	{
@@ -1282,6 +1298,11 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 		MoveWindow(m_fullscreenButton, margin + buttonWidth + margin, margin, scaled(100), editHeight, TRUE);
 	if (m_detailsButton != nullptr)
 		MoveWindow(m_detailsButton, (std::max)(margin, width - margin - scaled(106)), margin, scaled(106), editHeight, TRUE);
+	if (m_whiteboardButton != nullptr)
+	{
+		MoveWindow(m_whiteboardButton, (std::max)(margin, width - margin - scaled(276)), margin, scaled(76), editHeight, TRUE);
+		MoveWindow(m_clearWhiteboardButton, (std::max)(margin, width - margin - scaled(194)), margin, scaled(82), editHeight, TRUE);
+	}
 
 	const int statusY = (managedAccess ? margin : editY) + editHeight + margin;
 	const bool showControlButton = m_controller != nullptr
@@ -1367,10 +1388,26 @@ void RDSRelayAppWindow::layoutFullscreen(int width, int height)
 		MoveWindow(m_detailsButton, (std::max)(0, width - exitWidth - scaled(122)), scaled(3),
 			scaled(106), scaled(25), TRUE);
 	}
+	MoveWindow(m_whiteboardButton, (std::max)(0, width - exitWidth - scaled(292)), scaled(3), scaled(76), scaled(25), TRUE);
+	MoveWindow(m_clearWhiteboardButton, (std::max)(0, width - exitWidth - scaled(210)), scaled(3), scaled(82), scaled(25), TRUE);
 	const int sessionHeight = (std::max)(0, height - stripHeight);
 	MoveWindow(m_sessionHost, 0, stripHeight, width, sessionHeight, TRUE);
 	if (m_controller != nullptr)
 		m_controller->resize(width, sessionHeight);
+}
+
+void RDSRelayAppWindow::updateWhiteboardControls()
+{
+	if (m_whiteboardButton == nullptr || m_controller == nullptr)
+		return;
+	const bool available = m_viewerStreaming
+		&& m_controller->supportsApplicationAction(RDSApplicationAction::ToggleWhiteboardApplicationAction);
+	const bool drawing = available
+		&& m_controller->supportsApplicationAction(RDSApplicationAction::ClearWhiteboardApplicationAction);
+	ShowWindow(m_whiteboardButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
+	ShowWindow(m_clearWhiteboardButton, drawing ? SW_SHOWNA : SW_HIDE);
+	EnableWindow(m_whiteboardButton, available ? TRUE : FALSE);
+	SetWindowTextW(m_whiteboardButton, drawing ? L"结束白板" : L"白板");
 }
 
 bool RDSRelayAppWindow::isManagedViewer() const
@@ -1477,6 +1514,7 @@ void RDSRelayAppWindow::stopViewerPresentation()
 	updateFullscreenShortcut(false);
 	setFullscreen(false);
 	ShowWindow(m_fullscreenButton, SW_HIDE);
+	updateWhiteboardControls();
 	SetWindowTextW(m_sessionHost, L"Waiting for a remote desktop session...");
 	InvalidateRect(m_sessionHost, nullptr, TRUE);
 }
@@ -2032,6 +2070,7 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 	const HRESULT result = m_controller->updateControlLease(
 		&status,
 		&nextButtonLabel);
+	updateWhiteboardControls();
 	if (m_remoteFiles)
 		m_remoteFiles->tick();
 	if (result == S_FALSE)

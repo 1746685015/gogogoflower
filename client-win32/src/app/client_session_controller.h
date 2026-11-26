@@ -25,6 +25,7 @@
 #include "remote/loopback_bridge.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/whiteboard_overlay.h"
 #include "remote/transport_readiness.h"
 
 namespace remote
@@ -105,6 +106,9 @@ private:
 		std::wstring *status);
 	HRESULT completeKeyExchange(std::wstring *status);
 	HRESULT recoverTransport(RDSTransportFailureReason reason, std::wstring *status);
+	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
+	HRESULT performWhiteboardAction(RDSApplicationAction action, std::wstring *status);
+	void closeWhiteboard();
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
@@ -120,6 +124,9 @@ private:
 	std::chrono::steady_clock::time_point m_fileHandshakeDeadline;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
+	RDSWhiteboardOverlay m_whiteboard;
+	std::chrono::steady_clock::time_point m_whiteboardDeadline{};
+	bool m_whiteboardChannelReady = false;
 	bool m_loopback;
 	std::unique_ptr<RDSLoopbackBridge> m_bridge;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;

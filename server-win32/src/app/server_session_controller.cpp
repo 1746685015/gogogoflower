@@ -323,8 +323,66 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 			return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 	}
 	if (SUCCEEDED(result))
+	{
 		result = m_sharing.open();
+		if (SUCCEEDED(result))
+		{
+			m_sharing.enableWhiteboard([this](long sender, const RDSWhiteboardMessage &message)
+			{
+				receiveWhiteboard(sender, message);
+			});
+		}
+	}
 	return result;
+}
+
+void RDSServerSessionController::receiveWhiteboard(long sender, const RDSWhiteboardMessage &message)
+{
+	const auto participant = m_participants.find(m_controllerSessionId);
+	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
+		|| !m_sharing.isWhiteboardAttendee(sender))
+	{
+		return;
+	}
+	if (message.operation != RDSWhiteboardOperation::OpenWhiteboardOperation && m_whiteboardSessionId != m_controllerSessionId)
+		return;
+	switch (message.operation)
+	{
+	case RDSWhiteboardOperation::OpenWhiteboardOperation:
+		if (SUCCEEDED(m_sharing.getSharedDesktopRect(&m_whiteboardBounds)) && !IsRectEmpty(&m_whiteboardBounds)
+			&& m_whiteboard.open(nullptr, nullptr, {}))
+		{
+			m_whiteboard.clear();
+			m_whiteboard.place(m_whiteboardBounds, true);
+			m_whiteboardSessionId = m_controllerSessionId;
+			if (FAILED(m_sharing.sendWhiteboard({RDSWhiteboardOperation::OpenWhiteboardOperation, {}})))
+				m_whiteboard.close();
+		}
+		break;
+	case RDSWhiteboardOperation::AppendWhiteboardOperation:
+		m_whiteboard.append(message.segments);
+		break;
+	case RDSWhiteboardOperation::ClearWhiteboardOperation:
+		m_whiteboard.clear();
+		break;
+	case RDSWhiteboardOperation::CloseWhiteboardOperation:
+		m_whiteboard.close();
+		break;
+	}
+}
+
+void RDSServerSessionController::updateWhiteboard()
+{
+	if (!m_whiteboard.isOpen())
+		return;
+	RECT bounds{};
+	if (m_controllerSessionId != m_whiteboardSessionId || FAILED(m_sharing.getSharedDesktopRect(&bounds))
+		|| !EqualRect(&bounds, &m_whiteboardBounds))
+	{
+		if (m_controllerSessionId == m_whiteboardSessionId)
+			m_sharing.sendWhiteboard({RDSWhiteboardOperation::CloseWhiteboardOperation, {}});
+		m_whiteboard.close();
+	}
 }
 
 HRESULT RDSServerSessionController::onPaired(
@@ -827,6 +885,7 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		participant->second.fileTasks->stop();
 	if (controllerDisconnected)
 	{
+		m_whiteboard.close();
 		int changedAttendees = 0;
 		m_sharing.setAttendeeControlLevel(participant->second.name, CTRL_LEVEL_VIEW, &changedAttendees);
 		m_controllerSessionId = RDSRelaySessionId();
@@ -930,6 +989,7 @@ HRESULT RDSServerSessionController::onControlMessage(
 				return result;
 			m_controllerSessionId = RDSRelaySessionId();
 			m_controlLeaseExpires = std::chrono::steady_clock::time_point();
+			m_whiteboard.close();
 		}
 		*status = participant->second.name + L" released control and remains view-only.";
 		*nextButtonLabel = L"Approve request";
@@ -1789,6 +1849,7 @@ void RDSServerSessionController::runTerminalTask(
 
 void RDSServerSessionController::stop()
 {
+	m_whiteboard.close();
 	m_screenRecorder.stop();
 	m_terminalCancelRequested.store(true);
 	m_terminalCanReply.store(false);
@@ -1849,6 +1910,7 @@ HRESULT RDSServerSessionController::toggleControl(
 		if (controller == m_participants.end())
 		{
 			m_controllerSessionId = RDSRelaySessionId();
+			m_whiteboard.close();
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 		}
 		int changedAttendees = 0;
@@ -1863,6 +1925,7 @@ HRESULT RDSServerSessionController::toggleControl(
 			m_controllerSessionId);
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
+		m_whiteboard.close();
 		if (sendResult != ERROR_SUCCESS)
 			return HRESULT_FROM_WIN32(sendResult);
 		*status = controller->second.name + L" control revoked; all viewers are view-only.";
@@ -1981,6 +2044,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
+	updateWhiteboard();
 	std::uint64_t queuedMilliseconds = 0;
 	for (const auto &entry : m_participants)
 	{
@@ -2134,6 +2198,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 	{
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
+		m_whiteboard.close();
 		return S_FALSE;
 	}
 
@@ -2149,6 +2214,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 		m_controllerSessionId);
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
+	m_whiteboard.close();
 	if (sendResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(sendResult);
 

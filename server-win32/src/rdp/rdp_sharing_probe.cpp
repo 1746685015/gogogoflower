@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include "remote/scoped_bstr.h"
@@ -253,7 +254,24 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 			{
 				result = attendee->put_ControlLevel(controlLevel);
 				if (SUCCEEDED(result))
+				{
 					++(*changedAttendees);
+					long id = CONST_ATTENDEE_ID_HOST;
+					if (m_whiteboardChannel.isOpen() && SUCCEEDED(attendee->get_Id(&id)) && id > CONST_ATTENDEE_ID_HOST)
+					{
+						if (controlLevel == CTRL_LEVEL_INTERACTIVE)
+						{
+							if (m_whiteboardAttendee > CONST_ATTENDEE_ID_HOST && m_whiteboardAttendee != id)
+								m_whiteboardChannel.setAccess(m_whiteboardAttendee, false);
+							m_whiteboardAttendee = SUCCEEDED(m_whiteboardChannel.setAccess(id, true)) ? id : CONST_ATTENDEE_ID_HOST;
+						}
+						else if (controlLevel == CTRL_LEVEL_VIEW && m_whiteboardAttendee == id)
+						{
+							m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
+							m_whiteboardChannel.setAccess(id, false);
+						}
+					}
+				}
 			}
 		}
 		VariantClear(&item);
@@ -353,8 +371,30 @@ HRESULT RDSSharingProbe::getSharedDesktopRect(RECT *bounds) const
 		&bounds->bottom);
 }
 
+HRESULT RDSSharingProbe::enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive)
+{
+	if (!m_session)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
+	const HRESULT result = m_session->get_VirtualChannelManager(manager.GetAddressOf());
+	return SUCCEEDED(result) ? m_whiteboardChannel.open(m_session.Get(), manager.Get(), std::move(receive)) : result;
+}
+
+HRESULT RDSSharingProbe::sendWhiteboard(const RDSWhiteboardMessage &message)
+{
+	return m_whiteboardAttendee > CONST_ATTENDEE_ID_HOST
+		? m_whiteboardChannel.send(m_whiteboardAttendee, message) : E_ACCESSDENIED;
+}
+
+bool RDSSharingProbe::isWhiteboardAttendee(long attendee) const
+{
+	return attendee > CONST_ATTENDEE_ID_HOST && attendee == m_whiteboardAttendee;
+}
+
 void RDSSharingProbe::close()
 {
+	m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
+	m_whiteboardChannel.close();
 	if (m_isOpen && m_session)
 		m_session->Close();
 	m_isOpen = false;

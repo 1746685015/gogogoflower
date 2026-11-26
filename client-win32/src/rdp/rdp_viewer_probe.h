@@ -17,6 +17,7 @@
 #include <string>
 
 #include "rdp/rdp_viewer_events.h"
+#include "remote/rdp_whiteboard_channel.h"
 
 namespace remote
 {
@@ -41,6 +42,8 @@ public:
 	void disconnect();
 	bool isConnected() const;
 	HWND surfaceWindow() const;
+	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
+	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
 	RDSViewerConnectionState connectionState() const;
 	HRESULT lastConnectionError() const;
 
@@ -60,6 +63,7 @@ private:
 	HMODULE m_atlModule;
 	HWND m_hostWindow;
 	bool m_isConnected;
+	RDSRdpWhiteboardChannel m_whiteboardChannel;
 };
 }
 

@@ -536,6 +536,10 @@ HRESULT RDSClientSessionController::onInvitation(
 	HRESULT result = m_viewer.initHosted(m_sessionHost);
 	if (SUCCEEDED(result))
 	{
+		m_whiteboardChannelReady = SUCCEEDED(m_viewer.enableWhiteboard([this](long sender, const RDSWhiteboardMessage &message)
+		{
+			receiveWhiteboard(sender, message);
+		}));
 		if (m_loopback)
 		{
 			m_bridge = std::make_unique<RDSLoopbackBridge>();
@@ -597,6 +601,7 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		closeWhiteboard();
 		*status = L"Control request denied; another controller may be active.";
 		*nextButtonLabel = L"Request control";
 		return S_OK;
@@ -605,6 +610,7 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		closeWhiteboard();
 		*status = L"Server revoked control; this Client remains view-only.";
 		*nextButtonLabel = L"Request control";
 		return S_OK;
@@ -905,6 +911,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 
 void RDSClientSessionController::stop()
 {
+	closeWhiteboard();
+	m_whiteboardChannelReady = false;
 	m_fileTasks.stop();
 	if (m_bridge)
 		m_bridge->stop();
@@ -992,6 +1000,7 @@ HRESULT RDSClientSessionController::toggleControl(
 	{
 		m_controlGranted = false;
 		m_controlPending = false;
+		closeWhiteboard();
 		*status = L"Control released; this Client remains view-only.";
 		*nextButtonLabel = L"Request control";
 	}
@@ -1042,6 +1051,16 @@ HRESULT RDSClientSessionController::updateControlLease(
 		return E_POINTER;
 	*nextButtonLabel = L"Request control";
 	const auto now = std::chrono::steady_clock::now();
+	const bool whiteboardTimedOut = m_whiteboardDeadline != std::chrono::steady_clock::time_point()
+		&& now >= m_whiteboardDeadline;
+	if (whiteboardTimedOut || m_whiteboard.sendFailed())
+	{
+		m_viewer.sendWhiteboard({RDSWhiteboardOperation::CloseWhiteboardOperation, {}});
+		closeWhiteboard();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = whiteboardTimedOut ? L"对方没有开启白板。请确认双方使用支持白板的版本。" : L"白板同步中断。";
+		return S_OK;
+	}
 	if (m_fileOnlySession)
 	{
 		if (!m_fileSessionReady && now >= m_fileHandshakeDeadline)
@@ -1290,12 +1309,72 @@ HRESULT RDSClientSessionController::beginFileJob(const RDSFileJob &job, std::uin
 bool RDSClientSessionController::supportsApplicationAction(
 	RDSApplicationAction action) const
 {
+	if (action == RDSApplicationAction::ToggleWhiteboardApplicationAction)
+		return m_whiteboardChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
+	if (action == RDSApplicationAction::ClearWhiteboardApplicationAction)
+		return m_controlGranted && m_whiteboard.isOpen();
 	return action == RDSApplicationAction::RequestDiagnosticsApplicationAction
 		|| action == RDSApplicationAction::ToggleTerminalApplicationAction
 		|| action == RDSApplicationAction::OfferBackupApplicationAction
 		|| action == RDSApplicationAction::CancelFileTasksApplicationAction
 		|| action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction;
+}
+
+void RDSClientSessionController::receiveWhiteboard(long sender, const RDSWhiteboardMessage &message)
+{
+	if (sender != CONST_ATTENDEE_ID_HOST || !m_controlGranted || !m_transportReadiness.isStreaming())
+		return;
+	if (message.operation == RDSWhiteboardOperation::OpenWhiteboardOperation
+		&& m_whiteboardDeadline != std::chrono::steady_clock::time_point())
+	{
+		const HWND surface = m_viewer.surfaceWindow();
+		if (surface != nullptr && m_whiteboard.open(GetAncestor(surface, GA_ROOT), surface,
+			[this](const RDSWhiteboardMessage &update) { return m_viewer.sendWhiteboard(update); }))
+		{
+			m_whiteboardDeadline = {};
+		}
+	}
+	else if (message.operation == RDSWhiteboardOperation::CloseWhiteboardOperation)
+	{
+		closeWhiteboard();
+	}
+}
+
+HRESULT RDSClientSessionController::performWhiteboardAction(RDSApplicationAction action, std::wstring *status)
+{
+	if (!supportsApplicationAction(action))
+		return E_ACCESSDENIED;
+	if (action == RDSApplicationAction::ClearWhiteboardApplicationAction)
+	{
+		const HRESULT result = m_viewer.sendWhiteboard({RDSWhiteboardOperation::ClearWhiteboardOperation, {}});
+		if (SUCCEEDED(result))
+		{
+			m_whiteboard.clear();
+			*status = L"白板已清空。";
+		}
+		return result;
+	}
+	if (m_whiteboard.isOpen() || m_whiteboardDeadline != std::chrono::steady_clock::time_point())
+	{
+		const HRESULT result = m_viewer.sendWhiteboard({RDSWhiteboardOperation::CloseWhiteboardOperation, {}});
+		closeWhiteboard();
+		*status = L"已结束白板演示。";
+		return result;
+	}
+	m_whiteboardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	const HRESULT result = m_viewer.sendWhiteboard({RDSWhiteboardOperation::OpenWhiteboardOperation, {}});
+	if (FAILED(result))
+		closeWhiteboard();
+	else
+		*status = L"正在开启白板。";
+	return result;
+}
+
+void RDSClientSessionController::closeWhiteboard()
+{
+	m_whiteboardDeadline = {};
+	m_whiteboard.close();
 }
 
 HRESULT RDSClientSessionController::performApplicationAction(
@@ -1305,6 +1384,11 @@ HRESULT RDSClientSessionController::performApplicationAction(
 {
 	if (status == nullptr)
 		return E_POINTER;
+	if (action == RDSApplicationAction::ToggleWhiteboardApplicationAction
+		|| action == RDSApplicationAction::ClearWhiteboardApplicationAction)
+	{
+		return performWhiteboardAction(action, status);
+	}
 	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
 	{
 		m_managedPullId = 0;
