@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "remote/backup_archive.h"
+#include "remote/dialog_owner.h"
 #include "remote/diagnostics.h"
 #include "remote/invitation_xml.h"
 #include "remote/remote_file_browser.h"
@@ -218,12 +219,18 @@ HRESULT SendTaskFailure(
 	return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 }
 
-bool ChooseAuthorizedRoot(HWND owner, std::wstring *root)
+bool ChooseAuthorizedRoot(HWND sessionHost, std::wstring *root)
 {
 	BROWSEINFOW dialog = {};
-	dialog.hwndOwner = owner;
+	dialog.hwndOwner = remote::DialogOwner(sessionHost);
 	dialog.lpszTitle = L"Allow this session to read files and subfolders under the selected folder";
 	dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+	dialog.lpfn = [](HWND picker, UINT message, LPARAM, LPARAM) -> int
+	{
+		if (message == BFFM_INITIALIZED && !SetForegroundWindow(picker))
+			SetWindowPos(picker, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		return 0;
+	};
 	PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&dialog);
 	if (item == nullptr)
 		return false;
@@ -663,8 +670,8 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 				+ L"\nSession code: " + authenticationCode
 				+ L"\n\nCompare the code through a trusted channel. Approving pins this "
 					L"device identity for future change detection.";
-		const bool accepted = MessageBoxW(
-			GetParent(m_sessionHost),
+		const bool accepted = ShowSessionMessageBox(
+			m_sessionHost,
 			prompt.c_str(),
 			L"Verify end-to-end encryption",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
@@ -1029,7 +1036,7 @@ HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySess
 		participant->second.fileApprovalPending = true;
 		const std::wstring prompt = L"Allow this authenticated session to upload new files and folders to this directory?\n\n"
 			+ folder + L"\n\nExisting files and folders will be preserved.";
-		const bool approved = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), L"Allow uploads to this folder",
+		const bool approved = ShowSessionMessageBox(m_sessionHost, prompt.c_str(), L"Allow uploads to this folder",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 		participant = m_participants.find(sessionId);
 		if (participant == m_participants.end())
@@ -1163,7 +1170,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		{
 			participant->second.fileApprovalPending = true;
 			std::wstring root;
-			const bool approved = ChooseAuthorizedRoot(GetParent(m_sessionHost), &root);
+			const bool approved = ChooseAuthorizedRoot(m_sessionHost, &root);
 			participant = m_participants.find(sessionId);
 			if (m_connection != connection || participant == m_participants.end())
 				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
@@ -1336,8 +1343,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (participant->second.fileApprovalPending)
 			return SendTaskFailure(connection, requestId, sessionId, L"File approval is already pending.", status);
 		participant->second.fileApprovalPending = true;
-		const bool approved = MessageBoxW(
-			GetParent(m_sessionHost),
+		const bool approved = ShowSessionMessageBox(
+			m_sessionHost,
 			prompt.c_str(),
 			L"Approve remote file download",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
@@ -1527,8 +1534,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
 			return RejectTaskRequest(connection, RDSRelayMessageType::TaskErrorRelayMessageType,
 				sessionId, requestId, reason, status);
-		const bool approved = MessageBoxW(
-				GetParent(m_sessionHost),
+		const bool approved = ShowSessionMessageBox(
+				m_sessionHost,
 				L"A Viewer requests a bounded diagnostic summary containing system "
 				L"capacity, display geometry, and application session counts. No "
 				L"screenshots, command output, file contents, host name, or pairing "
@@ -1581,7 +1588,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			L"returned");
 		if (sendResult == ERROR_SUCCESS)
 		{
-			const int attach = MessageBoxW(GetParent(m_sessionHost),
+			const int attach = ShowSessionMessageBox(m_sessionHost,
 				L"The summary was returned. Attach one log, error report, or existing screenshot for this Viewer? "
 				L"You will choose the file explicitly. The Viewer will choose where to save it for review.",
 				L"Select diagnostic material", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
@@ -1589,7 +1596,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 			if (attach == IDYES)
 			{
-				const std::wstring selected = ChooseDiagnosticMaterial(GetParent(m_sessionHost));
+				const std::wstring selected = ChooseDiagnosticMaterial(DialogOwner(m_sessionHost));
 				if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
 					return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 				if (!selected.empty())
@@ -1723,7 +1730,7 @@ bool RDSServerSessionController::confirmExecution(const std::wstring &prompt, co
 {
 	// The modal message loop can dispatch requests from another Viewer before this prompt returns.
 	m_executionApprovalPending = true;
-	const bool approved = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), title,
+	const bool approved = ShowSessionMessageBox(m_sessionHost, prompt.c_str(), title,
 		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 	m_executionApprovalPending = false;
 	return approved;
@@ -2340,8 +2347,8 @@ HRESULT RDSServerSessionController::performApplicationAction(
 		}
 		if (argument.empty())
 			return E_INVALIDARG;
-		if (MessageBoxW(
-				GetParent(m_sessionHost),
+		if (ShowSessionMessageBox(
+				m_sessionHost,
 				L"Record the currently shared desktop region to the selected AVI file? "
 				L"Recording remains visible in the application status and can be stopped "
 				L"from the Tools menu.",

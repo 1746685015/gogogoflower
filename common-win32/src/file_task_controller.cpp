@@ -25,6 +25,7 @@
 #include "remote/task_audit.h"
 #include "remote/task_protocol.h"
 #include "remote/remote_file_browser.h"
+#include "remote/dialog_owner.h"
 
 namespace
 {
@@ -435,7 +436,7 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 #if defined(RDS_FILE_TASK_TEST_FIXTURE)
 			AutoApproveTasks() ||
 #endif
-			MessageBoxW(m_owner, prompt.c_str(), L"Approve backup upload",
+			ShowSessionMessageBox(m_owner, prompt.c_str(), L"Approve backup upload",
 				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 		if (m_connection != connection || m_sessionId != sessionId || m_senderRequestId != requestId
 			|| m_stopRequested.load())
@@ -905,7 +906,7 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	std::copy(offer.fileName.begin(), offer.fileName.end(), path.begin());
 	OPENFILENAMEW dialog = {};
 	dialog.lStructSize = sizeof(dialog);
-	dialog.hwndOwner = m_owner;
+	dialog.hwndOwner = DialogOwner(m_owner);
 	dialog.lpstrFile = path.data();
 	dialog.nMaxFile = static_cast<DWORD>(path.size());
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
@@ -921,7 +922,7 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 		if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 			return std::wstring();
 		const std::wstring prompt = L"Replace the existing file after verification?\n\n" + std::wstring(path.data());
-		if (MessageBoxW(m_owner, prompt.c_str(), L"Approve file replacement",
+		if (ShowSessionMessageBox(m_owner, prompt.c_str(), L"Approve file replacement",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return std::wstring();
 		*overwriteApproved = true;
