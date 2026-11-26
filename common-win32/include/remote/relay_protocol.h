@@ -91,6 +91,30 @@ enum class RDSRelayProtocolResult
 	TruncatedFrameRelayProtocolResult
 };
 
+constexpr std::array<std::uint8_t, 4> FILE_SESSION_READY_TAG{'R', 'F', 'R', '1'};
+constexpr std::array<std::uint8_t, 4> FILE_SESSION_MANAGED_TAG{'R', 'F', 'R', '2'};
+
+inline bool IsFileSessionTask(RDSRelayMessageType type)
+{
+	switch (type)
+	{
+	case RDSRelayMessageType::FileOfferRelayMessageType:
+	case RDSRelayMessageType::FileAcceptRelayMessageType:
+	case RDSRelayMessageType::FileChunkRelayMessageType:
+	case RDSRelayMessageType::FileAckRelayMessageType:
+	case RDSRelayMessageType::FileFinishRelayMessageType:
+	case RDSRelayMessageType::FileVerifyRelayMessageType:
+	case RDSRelayMessageType::FileCancelRelayMessageType:
+	case RDSRelayMessageType::TaskErrorRelayMessageType:
+	case RDSRelayMessageType::FileListRequestRelayMessageType:
+	case RDSRelayMessageType::FileListResultRelayMessageType:
+	case RDSRelayMessageType::FilePullRequestRelayMessageType:
+		return true;
+	default:
+		return false;
+	}
+}
+
 struct RDSRelayHeader
 {
 	RDSRelayHeader();

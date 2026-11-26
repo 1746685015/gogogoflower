@@ -24,6 +24,8 @@ namespace remote
 {
 namespace
 {
+constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 33;
+
 struct RDSDisplayInformation
 {
 	std::wstring device;
@@ -78,6 +80,9 @@ RDSSharingProbe::RDSSharingProbe()
 	: m_session()
 	, m_sharedDisplayDevice()
 	, m_isOpen(false)
+	, m_captureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
+	, m_capturePacingSupported(true)
+	, m_lastCapturePressure()
 {
 }
 
@@ -323,11 +328,16 @@ HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
 		bounds = selected->bounds;
 		*description = DisplayDescription(*selected);
 	}
-	return m_session->SetDesktopSharedRect(
-		bounds.left,
-		bounds.top,
-		bounds.right,
-		bounds.bottom);
+	return setSharedDesktopRect(bounds);
+}
+
+HRESULT RDSSharingProbe::setSharedDesktopRect(const RECT &bounds)
+{
+	if (!m_isOpen || !m_session)
+		return CO_E_NOTINITIALIZED;
+	if (IsRectEmpty(&bounds))
+		return E_INVALIDARG;
+	return m_session->SetDesktopSharedRect(bounds.left, bounds.top, bounds.right, bounds.bottom);
 }
 
 HRESULT RDSSharingProbe::getSharedDesktopRect(RECT *bounds) const
@@ -348,8 +358,50 @@ void RDSSharingProbe::close()
 	if (m_isOpen && m_session)
 		m_session->Close();
 	m_isOpen = false;
+	m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
+	m_capturePacingSupported = true;
+	m_lastCapturePressure = {};
 	m_sharedDisplayDevice.clear();
 	m_session.Reset();
+}
+
+HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
+{
+	if (!m_isOpen || !m_capturePacingSupported)
+		return S_FALSE;
+	// Let RDP coalesce desktop changes before encoding when the link falls behind.
+	long interval = DEFAULT_CAPTURE_INTERVAL_MS;
+	if (queuedMilliseconds >= 350)
+		interval = 125;
+	else if (queuedMilliseconds >= 100)
+		interval = 66;
+	const auto now = std::chrono::steady_clock::now();
+	if (interval >= m_captureIntervalMs)
+		m_lastCapturePressure = now;
+	if (interval == m_captureIntervalMs
+		|| (interval < m_captureIntervalMs && now - m_lastCapturePressure < std::chrono::seconds(2)))
+	{
+		return S_FALSE;
+	}
+
+	Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
+	HRESULT result = m_session->get_Properties(properties.GetAddressOf());
+	if (FAILED(result))
+		return result;
+	RDSScopedBStr name(L"FrameCaptureIntervalInMs");
+	if (!name.isValid())
+		return E_OUTOFMEMORY;
+	VARIANT value{};
+	value.vt = VT_I4;
+	value.lVal = interval;
+	result = properties->put_Property(name.value(), value);
+	if (SUCCEEDED(result))
+		m_captureIntervalMs = interval;
+	else if (m_captureIntervalMs == DEFAULT_CAPTURE_INTERVAL_MS
+		&& (result == E_NOTIMPL || result == DISP_E_MEMBERNOTFOUND || result == DISP_E_UNKNOWNNAME
+			|| result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)))
+		m_capturePacingSupported = false;
+	return result;
 }
 
 bool RDSSharingProbe::isOpen() const

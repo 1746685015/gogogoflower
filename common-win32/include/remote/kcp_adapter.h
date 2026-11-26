@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "remote/udp_envelope.h"
@@ -46,12 +47,15 @@ struct RDSKcpMetrics
 	RDSKcpMetrics();
 
 	std::uint64_t acknowledgedSegments;
+	std::uint64_t settledDatagrams = 0;
+	std::uint64_t missingDatagrams = 0;
 	std::uint32_t timeoutRetransmissions;
 	std::uint32_t congestionWindow;
 	std::uint32_t remoteWindow;
 	int smoothedRttMilliseconds;
 	int retransmissionTimeoutMilliseconds;
 	int pendingSendSegments;
+	int queuedSendSegments;
 	std::uint16_t transmitKeyEpoch;
 	std::uint16_t receiveKeyEpoch;
 };
@@ -86,7 +90,8 @@ public:
 		std::size_t *bytesRead);
 	RDSKcpAdapterResult inputDatagram(
 		const std::uint8_t *data,
-		std::size_t length);
+		std::size_t length,
+		std::optional<std::uint32_t> arrivalMilliseconds = std::nullopt);
 	RDSKcpAdapterResult update(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 

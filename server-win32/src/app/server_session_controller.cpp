@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cwchar>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -221,14 +222,14 @@ bool ChooseAuthorizedRoot(HWND owner, std::wstring *root)
 {
 	BROWSEINFOW dialog = {};
 	dialog.hwndOwner = owner;
-	dialog.lpszTitle = L"Choose the only folder this Viewer may browse for this session";
+	dialog.lpszTitle = L"Allow this session to read files and subfolders under the selected folder";
 	dialog.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
 	PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&dialog);
 	if (item == nullptr)
 		return false;
-	std::array<wchar_t, MAX_PATH> path = {};
-	const bool selected = SHGetPathFromIDListW(item, path.data()) != FALSE
-		&& remote::CanonicalRemoteRoot(path.data(), root);
+	std::vector<wchar_t> path(32768);
+	const bool selected = SHGetPathFromIDListEx(item, path.data(), static_cast<DWORD>(path.size()), GPFIDL_DEFAULT)
+		&& remote::CanonicalRemoteRoot(path.data(), root) && remote::HasSafePathComponents(*root, false);
 	CoTaskMemFree(item);
 	return selected;
 }
@@ -285,6 +286,25 @@ void RDSServerSessionController::setDeviceAccess(
 	m_deviceAccessBinding = binding;
 }
 
+bool RDSServerSessionController::hasActiveSessions() const
+{
+	return !m_participants.empty() || !m_pendingSecureSessions.empty()
+		|| !m_pendingTransports.empty() || !m_recoveringSessions.empty();
+}
+
+RDSConnectionCounters RDSServerSessionController::kcpCounters() const
+{
+	const auto controller = m_participants.find(m_controllerSessionId);
+	if (controller != m_participants.end() && controller->second.kcpSession)
+		return controller->second.kcpSession->connectionCounters();
+	for (const auto &participant : m_participants)
+	{
+		if (participant.second.kcpSession)
+			return participant.second.kcpSession->connectionCounters();
+	}
+	return {};
+}
+
 HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 {
 	if (sessionHost == nullptr)
@@ -321,6 +341,26 @@ HRESULT RDSServerSessionController::onPaired(
 	if (m_pendingTransports.find(sessionId) != m_pendingTransports.end())
 		return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
 	m_connection = connection;
+	if (backend == RDSRdpBackend::FilesOnlyRdpBackend)
+	{
+		if (m_deviceAccessBinding == RDSSha256Digest{} || m_pendingSecureSessions.count(sessionId) != 0)
+		{
+			connection->closeSession(sessionId);
+			return E_ACCESSDENIED;
+		}
+		RDSPendingSecureSession fileSession;
+		fileSession.fileOnly = true;
+		fileSession.expires = std::chrono::steady_clock::now() + std::chrono::seconds(TRANSPORT_READY_TIMEOUT_SECONDS);
+		fileSession.keyExchange = std::make_unique<RDSKeyExchange>();
+		auto inserted = m_pendingSecureSessions.emplace(sessionId, std::move(fileSession));
+		const HRESULT result = beginKeyExchange(connection, sessionId, &inserted.first->second);
+		if (FAILED(result))
+		{
+			m_pendingSecureSessions.erase(inserted.first);
+			connection->closeSession(sessionId);
+		}
+		return result;
+	}
 	const bool loopback = backend == RDSRdpBackend::LoopbackRdpBackend;
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending != m_pendingSecureSessions.end())
@@ -471,10 +511,15 @@ HRESULT RDSServerSessionController::beginKeyExchange(
 		return E_INVALIDARG;
 	std::vector<std::uint8_t> commitMessage;
 	pendingSession->deviceAccess = m_deviceAccessBinding != RDSSha256Digest{};
-	const RDSKeyExchangeResult result = pendingSession->deviceAccess
-		? pendingSession->keyExchange->initializeWithAccessBinding(
-			sessionId, pendingSession->offer, 1, m_deviceAccessBinding, &commitMessage)
-		: pendingSession->keyExchange->initialize(sessionId, pendingSession->offer, 1, &commitMessage);
+	RDSKeyExchangeResult result;
+	if (pendingSession->fileOnly)
+		result = pendingSession->keyExchange->initializeFileSession(sessionId, RDSDataEndpointRole::ServerDataEndpointRole,
+			m_deviceAccessBinding, &commitMessage);
+	else if (pendingSession->deviceAccess)
+		result = pendingSession->keyExchange->initializeWithAccessBinding(
+			sessionId, pendingSession->offer, 1, m_deviceAccessBinding, &commitMessage);
+	else
+		result = pendingSession->keyExchange->initialize(sessionId, pendingSession->offer, 1, &commitMessage);
 	if (result != RDSKeyExchangeResult::SuccessKeyExchangeResult)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	const int sendResult = connection->sendTaskMessage(
@@ -634,6 +679,41 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 	const auto pending = m_pendingSecureSessions.find(sessionId);
 	if (pending == m_pendingSecureSessions.end() || !pending->second.keyExchange)
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+	if (pending->second.fileOnly)
+	{
+		if (pending->second.keyExchange->state() != RDSKeyExchangeState::ReadyKeyExchangeState)
+			return E_ACCESSDENIED;
+		RDSServerParticipant participant{};
+		participant.name = ParticipantName(sessionId);
+		participant.deviceAccess = true;
+		participant.fileOnly = true;
+		participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
+		participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
+		participant.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
+			std::wstring *destination)
+		{
+			return approveManagedDestination(sessionId, offer, destination);
+		});
+		m_participants.emplace(sessionId, std::move(participant));
+		m_pendingSecureSessions.erase(pending);
+		const std::vector<std::uint8_t> ready(FILE_SESSION_READY_TAG.begin(), FILE_SESSION_READY_TAG.end());
+		int result = connection->sendTaskMessage(RDSRelayMessageType::StreamingRelayMessageType,
+			TRANSPORT_READY_REQUEST_ID, sessionId, ready);
+		if (result == ERROR_SUCCESS)
+		{
+			const std::vector<std::uint8_t> managed(FILE_SESSION_MANAGED_TAG.begin(), FILE_SESSION_MANAGED_TAG.end());
+			result = connection->sendTaskMessage(RDSRelayMessageType::StreamingRelayMessageType,
+				TRANSPORT_READY_REQUEST_ID, sessionId, managed);
+		}
+		if (result != ERROR_SUCCESS)
+		{
+			onParticipantDisconnected(sessionId);
+			connection->closeSession(sessionId);
+			return HRESULT_FROM_WIN32(result);
+		}
+		*status = L"Remote files connected.";
+		return S_OK;
+	}
 	std::wstring peerFingerprint;
 	if (pending->second.keyExchange->peerIdentityFingerprint(&peerFingerprint)
 		!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
@@ -797,6 +877,8 @@ HRESULT RDSServerSessionController::onControlMessage(
 	const auto participant = m_participants.find(sessionId);
 	if (participant == m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+	if (participant->second.fileOnly)
+		return E_ACCESSDENIED;
 
 	if (messageType == RDSRelayMessageType::ControlRequestRelayMessageType)
 	{
@@ -854,6 +936,51 @@ HRESULT RDSServerSessionController::onControlMessage(
 		return S_OK;
 	}
 	return E_UNEXPECTED;
+}
+
+HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySessionId &sessionId,
+	const RDSFileOffer &offer, std::wstring *destination)
+{
+	auto participant = m_participants.find(sessionId);
+	if (participant == m_participants.end() || !participant->second.fileOnly
+		|| participant->second.fileApprovalPending || participant->second.authorizedFileRoot.empty()
+		|| !IsSafeRemoteRelativePath(offer.fileName, false)
+		|| offer.scope != FileDirectoryScope(participant->second.authorizedFileRoot))
+	{
+		return E_ACCESSDENIED;
+	}
+	std::wstring folder;
+	if (!ResolveRemotePath(participant->second.authorizedFileRoot, offer.folder, true, &folder)
+		|| !HasSafePathComponents(folder, false))
+	{
+		return E_ACCESSDENIED;
+	}
+	const DWORD attributes = GetFileAttributesW(folder.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+		return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+	const auto &authorized = participant->second.authorizedWriteFolders;
+	if (std::none_of(authorized.begin(), authorized.end(), [&](const auto &path)
+	{
+		return _wcsicmp(path.c_str(), folder.c_str()) == 0;
+	}))
+	{
+		if (authorized.size() >= 64)
+			return E_ACCESSDENIED;
+		participant->second.fileApprovalPending = true;
+		const std::wstring prompt = L"Allow this authenticated session to upload new files and folders to this directory?\n\n"
+			+ folder + L"\n\nExisting files and folders will be preserved.";
+		const bool approved = MessageBoxW(GetParent(m_sessionHost), prompt.c_str(), L"Allow uploads to this folder",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+		participant = m_participants.find(sessionId);
+		if (participant == m_participants.end())
+			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+		participant->second.fileApprovalPending = false;
+		if (!approved || offer.scope != FileDirectoryScope(participant->second.authorizedFileRoot))
+			return E_ACCESSDENIED;
+		participant->second.authorizedWriteFolders.push_back(folder);
+	}
+	*destination = (std::filesystem::path(folder) / offer.fileName).wstring();
+	return S_OK;
 }
 
 HRESULT RDSServerSessionController::onTaskMessage(
@@ -922,9 +1049,12 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		*status = participant->second.name + L" [Viewer Ready] Client authenticated; validating the RDP attendee.";
 		return S_OK;
 	}
-	if (m_participants.find(sessionId) == m_participants.end())
+	const auto activeParticipant = m_participants.find(sessionId);
+	if (activeParticipant == m_participants.end())
 		return E_INVALIDARG;
-	if (!m_participants.at(sessionId).readiness.isStreaming())
+	if (activeParticipant->second.fileOnly && !IsFileSessionTask(messageType))
+		return E_ACCESSDENIED;
+	if (!activeParticipant->second.fileOnly && !activeParticipant->second.readiness.isStreaming())
 		return E_PENDING;
 	if (messageType == RDSRelayMessageType::CommandCancelRelayMessageType)
 	{
@@ -941,9 +1071,21 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	if (messageType == RDSRelayMessageType::FileListRequestRelayMessageType)
 	{
 		std::wstring relativePath;
-		if (DecodeTaskText(payload, &relativePath)
-			!= RDSTaskDecodeResult::SuccessTaskDecodeResult
-			|| !IsSafeRemoteRelativePath(relativePath, true))
+		const auto decoded = DecodeTaskText(payload, &relativePath);
+		const bool managed = activeParticipant->second.fileOnly && relativePath.rfind(MANAGED_FILE_LIST_PREFIX, 0) == 0;
+		std::wstring after;
+		if (managed)
+		{
+			relativePath.erase(0, std::size(MANAGED_FILE_LIST_PREFIX) - 1);
+			const auto delimiter = relativePath.find(L'\n');
+			if (delimiter != std::wstring::npos)
+			{
+				after = relativePath.substr(delimiter + 1);
+				relativePath.resize(delimiter);
+			}
+		}
+		if (decoded != RDSTaskDecodeResult::SuccessTaskDecodeResult || !IsSafeRemoteRelativePath(relativePath, true)
+			|| (!after.empty() && !IsSafeTransferFileName(after)))
 		{
 			return SendTaskFailure(
 				connection,
@@ -1000,7 +1142,16 @@ HRESULT RDSServerSessionController::onTaskMessage(
 				status);
 		}
 		std::wstring listing;
-		HRESULT result = BuildRemoteDirectoryListing(directory, relativePath, &listing);
+		HRESULT result = managed ? BuildRemoteDirectoryPage(directory, relativePath, after, &listing)
+			: BuildRemoteDirectoryListing(directory, relativePath, &listing);
+		if (SUCCEEDED(result) && managed)
+		{
+			const auto scope = FileDirectoryScope(participant->second.authorizedFileRoot);
+			if (scope.empty())
+				result = E_ACCESSDENIED;
+			else
+				listing.insert(listing.find(L"\r\n") + 2, L"R\t" + scope + L"\r\n");
+		}
 		std::vector<std::uint8_t> response;
 		if (SUCCEEDED(result) && EncodeTaskText(listing, &response)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
@@ -1031,8 +1182,28 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	if (messageType == RDSRelayMessageType::FilePullRequestRelayMessageType)
 	{
 		std::wstring relativePath;
-		if (DecodeTaskText(payload, &relativePath)
-			!= RDSTaskDecodeResult::SuccessTaskDecodeResult
+		const auto decoded = DecodeTaskText(payload, &relativePath);
+		const bool managed = activeParticipant->second.fileOnly && relativePath.rfind(MANAGED_FILE_PULL_PREFIX, 0) == 0;
+		RDSFileOffer placement;
+		bool managedFormat = true;
+		if (managed)
+		{
+			constexpr std::size_t PREFIX_SIZE = std::size(MANAGED_FILE_PULL_PREFIX) - 1;
+			constexpr std::size_t SCOPE_OFFSET = PREFIX_SIZE + 2;
+			constexpr std::size_t PATH_OFFSET = SCOPE_OFFSET + 65;
+			managedFormat = relativePath.size() > PATH_OFFSET && relativePath[PREFIX_SIZE + 1] == L'\n'
+				&& relativePath[PATH_OFFSET - 1] == L'\n'
+				&& (relativePath[PREFIX_SIZE] == L'D' || relativePath[PREFIX_SIZE] == L'F');
+			if (managedFormat)
+			{
+				placement.kind = relativePath[PREFIX_SIZE] == L'D' ? RDSFileOfferKind::FolderFileOfferKind
+					: RDSFileOfferKind::ManagedFileOfferKind;
+				placement.scope = relativePath.substr(SCOPE_OFFSET, 64);
+				managedFormat = IsFileDirectoryScope(placement.scope);
+				relativePath.erase(0, PATH_OFFSET);
+			}
+		}
+		if (decoded != RDSTaskDecodeResult::SuccessTaskDecodeResult || !managedFormat
 			|| !IsSafeRemoteRelativePath(relativePath, false))
 		{
 			return SendTaskFailure(
@@ -1059,7 +1230,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			participant->second.authorizedFileRoot,
 			relativePath,
 			false,
-			&filePath))
+			&filePath) || !HasSafePathComponents(filePath, false))
 		{
 			return SendTaskFailure(
 				connection,
@@ -1068,13 +1239,18 @@ HRESULT RDSServerSessionController::onTaskMessage(
 				L"Remote file escapes the authorized root.",
 				status);
 		}
+		if (managed && placement.scope != FileDirectoryScope(participant->second.authorizedFileRoot))
+			return SendTaskFailure(connection, requestId, sessionId, L"The authorized root has changed.", status);
+		if (participant->second.fileTasks->isCancelled(requestId))
+			return S_FALSE;
 		WIN32_FILE_ATTRIBUTE_DATA information = {};
 		if (!GetFileAttributesExW(
 			filePath.c_str(),
 			GetFileExInfoStandard,
 			&information)
-			|| (information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY
-				| FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+			|| (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+			|| ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+				!= (placement.kind == RDSFileOfferKind::FolderFileOfferKind))
 		{
 			return SendTaskFailure(
 				connection,
@@ -1082,6 +1258,15 @@ HRESULT RDSServerSessionController::onTaskMessage(
 				sessionId,
 				L"Remote file is unavailable or not authorized.",
 				status);
+		}
+		if (managed)
+		{
+			placement.fileName = std::filesystem::path(filePath).filename().wstring();
+			std::uint64_t offered = 0;
+			const HRESULT result = participant->second.fileTasks->offerManagedFile(filePath, placement, requestId, &offered, status);
+			return FAILED(result)
+				? SendTaskFailure(connection, requestId, sessionId, L"Could not prepare the selected file or folder.", status)
+				: result;
 		}
 		const std::uint64_t size =
 			(static_cast<std::uint64_t>(information.nFileSizeHigh) << 32U)
@@ -1112,7 +1297,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			*status = L"Remote file download denied by the Server user.";
 			return S_OK;
 		}
-		const HRESULT result = participant->second.fileTasks->offerFile(filePath, status);
+		const HRESULT result = participant->second.fileTasks->offerFile(filePath, status,
+			participant->second.fileOnly ? requestId : 0);
 		if (SUCCEEDED(result))
 		{
 			AppendTaskAuditRecord(
@@ -1795,7 +1981,36 @@ HRESULT RDSServerSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
+	std::uint64_t queuedMilliseconds = 0;
+	for (const auto &entry : m_participants)
+	{
+		const auto &participant = entry.second;
+		if (!participant.readiness.isStreaming())
+			continue;
+		const std::uint64_t peerQueue = participant.kcpSession
+			? participant.kcpSession->metrics().estimatedSendQueueMilliseconds() : 0;
+		// Capture cadence is shared. Follow the interactive controller when present.
+		if (entry.first == m_controllerSessionId)
+		{
+			queuedMilliseconds = peerQueue;
+			break;
+		}
+		queuedMilliseconds = (std::max)(queuedMilliseconds, peerQueue);
+	}
+	m_sharing.updateCapturePacing(queuedMilliseconds);
 	const auto now = std::chrono::steady_clock::now();
+	for (auto pending = m_pendingSecureSessions.begin(); pending != m_pendingSecureSessions.end();)
+	{
+		if (pending->second.fileOnly && now >= pending->second.expires)
+		{
+			m_connection->closeSession(pending->first);
+			pending = m_pendingSecureSessions.erase(pending);
+		}
+		else
+		{
+			++pending;
+		}
+	}
 	for (auto recovery = m_recoveringSessions.begin(); recovery != m_recoveringSessions.end(); ++recovery)
 	{
 		if (now < recovery->second)

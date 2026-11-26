@@ -260,6 +260,51 @@ bool TestEncryptedChannelRejectsReplay()
 		&& std::equal(expected.begin(), expected.end(), received.begin());
 }
 
+bool TestReceiveLossKeepsReorderedDatagrams()
+{
+	const auto offer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	remote::RDSAeadKeyMaterial senderKeys;
+	remote::RDSAeadKeyMaterial receiverKeys;
+	if (!BuildTestKeyPair(offer, &senderKeys, &receiverKeys))
+		return false;
+	remote::RDSAeadCodec sender;
+	remote::RDSKcpChannel receiver(offer, 1000U, receiverKeys);
+	if (sender.init(senderKeys) != remote::RDSAeadResult::SuccessAeadResult || !Activate(&receiver, offer))
+		return false;
+	std::vector<std::uint8_t> delayed;
+	for (std::uint64_t sequence = 10; sequence <= 76; ++sequence)
+	{
+		if (sequence == 11)
+			continue;
+		remote::RDSUdpEnvelope data;
+		data.type = remote::RDSUdpPacketType::DataUdpPacketType;
+		data.sequence = sequence;
+		data.routeId = offer.routeId;
+		data.generation = offer.generation;
+		data.payload.resize(24, 0);
+		for (std::size_t index = 0; index < 4; ++index)
+			data.payload[index] = static_cast<std::uint8_t>(offer.conversationId >> (8U * index));
+		data.payload[4] = 82; // KCP ACK, with no application payload.
+		std::vector<std::uint8_t> packet;
+		if (sender.encrypt(&data) != remote::RDSAeadResult::SuccessAeadResult
+			|| remote::EncodeUdpEnvelope(data, &packet) != remote::RDSUdpEnvelopeResult::SuccessUdpEnvelopeResult)
+		{
+			return false;
+		}
+		if (sequence == 12)
+		{
+			delayed = std::move(packet);
+			continue;
+		}
+		if (receiver.inputPacket(packet) != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+			return false;
+		if (sequence == 13 && receiver.inputPacket(delayed) != remote::RDSKcpChannelResult::SuccessKcpChannelResult)
+			return false;
+	}
+	const auto metrics = receiver.metrics();
+	return metrics.settledDatagrams == 3 && metrics.missingDatagrams == 1;
+}
+
 bool TestKeyRotationWithLostControlPackets()
 {
 	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
@@ -407,6 +452,11 @@ int main()
 	if (!TestEncryptedChannelRejectsReplay())
 	{
 		std::cerr << "Encrypted KCP channel replay test failed.\n";
+		return 1;
+	}
+	if (!TestReceiveLossKeepsReorderedDatagrams())
+	{
+		std::cerr << "KCP loss sampling counted a reordered datagram as missing.\n";
 		return 1;
 	}
 	if (!TestKeyRotationWithLostControlPackets())

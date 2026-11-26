@@ -17,7 +17,8 @@ enum class RDSRdpBackend : std::uint8_t
 {
 	UnspecifiedRdpBackend = 0,
 	DirectRdpBackend = 1,
-	LoopbackRdpBackend = 2
+	LoopbackRdpBackend = 2,
+	FilesOnlyRdpBackend = 3
 };
 
 enum class RDSRdpBackendPolicy : std::uint8_t
@@ -25,7 +26,8 @@ enum class RDSRdpBackendPolicy : std::uint8_t
 	LegacyRdpBackendPolicy = 0,
 	DirectOnlyRdpBackendPolicy = 1,
 	LoopbackOnlyRdpBackendPolicy = 2,
-	AutomaticRdpBackendPolicy = 3
+	AutomaticRdpBackendPolicy = 3,
+	FilesOnlyRdpBackendPolicy = 4
 };
 }
 

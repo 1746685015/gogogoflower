@@ -25,16 +25,28 @@ param(
 	[int]$VisualSamples = 0,
 	[switch]$VisualDocument,
 	[switch]$VisualBurst,
+	[ValidateRange(0, 500)]
+	[int]$VisualLinkDelayMs = 0,
+	[ValidateRange(0, 100)]
+	[int]$VisualLinkMbps = 0,
 	[ValidateSet("auto", "kcp", "tcp")]
 	[string]$TransportMode = "auto",
 	[ValidateSet("direct", "loopback")]
 	[string]$Backend = "direct",
 	[ValidateRange(1024, 65535)]
 	[int]$DataPort = 39201,
-	[string]$ResultDirectory = ""
+	[string]$ResultDirectory = "",
+	[string]$ProbePath = ""
 )
 
 $ErrorActionPreference = "Stop"
+$visualLink = $VisualLinkMbps -gt 0
+if (($VisualLinkDelayMs -gt 0 -and -not $visualLink) -or ($visualLink -and
+	($VisualSamples -eq 0 -or -not $Kcp -or $TransportMode -ne "kcp" -or $WildcardDataListener -or
+	$ProxyPort -in @($DataPort, $Port))))
+{
+	throw "The visual link requires a positive rate, visual samples, explicit KCP, and a distinct loopback proxy port."
+}
 if (($VisualDocument -or $VisualBurst) -and $VisualSamples -eq 0)
 {
 	throw "Document sampling requires at least one visual sample."
@@ -104,7 +116,14 @@ else
 $relayName = if ($Kcp) { "kturn.exe" } else { "relay.exe" }
 $relayExecutable = Join-Path $resultDirectory $relayName
 $relayTarget = if ($Kcp) { "./cmd/kturn" } else { "./cmd/relay" }
-$probeExecutable = Join-Path $repositoryRoot "out\build\windows-$Architecture\$Configuration\rdp_transport_probe.exe"
+$probeExecutable = if ($ProbePath)
+{
+	(Resolve-Path -LiteralPath $ProbePath).Path
+}
+else
+{
+	Join-Path $repositoryRoot "out\build\windows-$Architecture\$Configuration\rdp_transport_probe.exe"
+}
 $serverOutput = Join-Path $resultDirectory "server-output.log"
 $serverError = Join-Path $resultDirectory "server-error.log"
 $clientOutput = Join-Path $resultDirectory "client-output.log"
@@ -186,7 +205,7 @@ try
 		$env:RDS_TEST_STREAM_FILE_DIRECTORY = $streamFileDirectory
 	}
 	if ($FilePayloadMiB -gt 0) { $env:RDS_TEST_STREAM_FILE_MIB = $FilePayloadMiB.ToString() }
-	if ($RebindDataPort)
+	if ($RebindDataPort -or $visualLink)
 	{
 		$env:RDS_TEST_UDP_PROXY = $ProxyPort.ToString()
 	}
@@ -196,6 +215,10 @@ try
 		$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "127.0.0.1:$DataPort",
 			"-data-public-address", "127.0.0.1:$DataPort",
 			"-tls-cert", $tlsMaterial.CertificatePath, "-tls-key", $tlsMaterial.PrivateKeyPath)
+		if ($VisualSamples -gt 0 -and -not $WildcardDataListener)
+		{
+			$relayArguments += "-allow-legacy-pairing=true"
+		}
 		if ($WildcardDataListener)
 		{
 			$relayArguments = @("-control-address", "127.0.0.1:$Port", "-data-address", "0.0.0.0:$DataPort",
@@ -221,7 +244,20 @@ try
 	{
 		throw "Go Relay exited before the RDP transport test started."
 	}
-	if ($FallbackAfterAckTimeout -or $RebindDataPort)
+	if ($visualLink)
+	{
+		$pythonCommand = Get-Command python -ErrorAction Stop
+		$linkScript = Join-Path $PSScriptRoot "test-rdp-visual-link.py"
+		$proxyProcess = Start-Process -FilePath $pythonCommand.Source -PassThru -WindowStyle Hidden `
+			-ArgumentList @('"' + $linkScript + '"', $ProxyPort, $DataPort, $VisualLinkDelayMs, $VisualLinkMbps) `
+			-RedirectStandardOutput $proxyOutput -RedirectStandardError $proxyError
+		Start-Sleep -Milliseconds 300
+		if ($proxyProcess.HasExited)
+		{
+			throw "Visual link simulator exited before the test."
+		}
+	}
+	elseif ($FallbackAfterAckTimeout -or $RebindDataPort)
 	{
 		$proxyArguments = @("-address", "127.0.0.1:$ProxyPort", "-target", "127.0.0.1:$DataPort")
 		if ($RebindDataPort) { $proxyArguments += @("-rebind-after", "3s") }
@@ -289,7 +325,8 @@ try
 		-RedirectStandardError $clientError
 	$clientProcessHandle = $clientProcess.Handle
 	$testWatch = [System.Diagnostics.Stopwatch]::StartNew()
-	$testTimeoutSeconds = 65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2 + $VisualSamples * 24
+	$secondsPerVisualSample = if ($VisualBurst) { 45 } else { 24 }
+	$testTimeoutSeconds = 65 + $LeaseHoldSeconds + $LiveHoldSeconds + $FilePayloadMiB * 2 + $VisualSamples * $secondsPerVisualSample
 	$nextResourceSample = 0
 	while (-not $clientProcess.WaitForExit(1000))
 	{

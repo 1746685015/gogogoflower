@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "remote/aead_codec.h"
@@ -64,7 +65,8 @@ public:
 		const RDSDataPlaneNonce &nonce,
 		std::uint64_t sequence,
 		std::vector<std::uint8_t> *packet) const;
-	RDSKcpChannelResult inputPacket(const std::vector<std::uint8_t> &packet);
+	RDSKcpChannelResult inputPacket(const std::vector<std::uint8_t> &packet,
+		std::optional<std::uint32_t> arrivalMilliseconds = std::nullopt);
 	RDSKcpChannelResult write(const std::uint8_t *data, std::size_t length);
 	RDSKcpChannelResult read(
 		std::uint8_t *buffer,

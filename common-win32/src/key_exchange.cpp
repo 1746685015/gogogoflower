@@ -247,7 +247,8 @@ public:
 		const RDSDataOffer &offer,
 		std::uint16_t keyEpoch,
 		const RDSSha256Digest &accessBinding,
-		std::vector<std::uint8_t> *commitMessage);
+		std::vector<std::uint8_t> *commitMessage,
+		bool fileSession = false);
 	RDSKeyExchangeState state() const;
 	RDSKeyExchangeResult receiveCommit(
 		const std::vector<std::uint8_t> &commitMessage,
@@ -330,14 +331,14 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
 	const RDSDataOffer &offer,
 	std::uint16_t keyEpoch,
 	const RDSSha256Digest &accessBinding,
-	std::vector<std::uint8_t> *commitMessage)
+	std::vector<std::uint8_t> *commitMessage,
+	bool fileSession)
 {
 	if (m_state != RDSKeyExchangeState::UninitializedKeyExchangeState)
 		return RDSKeyExchangeResult::InvalidStateKeyExchangeResult;
 	std::vector<std::uint8_t> encodedOffer;
 	if (sessionId == RDSRelaySessionId() || keyEpoch == 0 || commitMessage == nullptr
-		|| EncodeDataOffer(offer, &encodedOffer)
-			!= RDSDataOfferResult::SuccessDataOfferResult)
+		|| (!fileSession && EncodeDataOffer(offer, &encodedOffer) != RDSDataOfferResult::SuccessDataOfferResult))
 		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
 	m_sessionId = sessionId;
 	m_offer = offer;
@@ -894,6 +895,28 @@ RDSKeyExchangeResult RDSKeyExchange::initializeWithAccessBinding(
 	if (accessBinding == RDSSha256Digest{})
 		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
 	return m_data->initialize(sessionId, offer, keyEpoch, accessBinding, commitMessage);
+}
+
+RDSKeyExchangeResult RDSKeyExchange::initializeFileSession(
+	const RDSRelaySessionId &sessionId,
+	RDSDataEndpointRole role,
+	const RDSSha256Digest &accessBinding,
+	std::vector<std::uint8_t> *commitMessage)
+{
+	if (accessBinding == RDSSha256Digest{} || (role != RDSDataEndpointRole::ServerDataEndpointRole
+		&& role != RDSDataEndpointRole::ClientDataEndpointRole))
+	{
+		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
+	}
+	// A file session uses the Relay session ID and a distinct transcript context.
+	// No UDP offer or desktop transport is created.
+	RDSDataOffer context;
+	context.routeId = sessionId;
+	context.generation = 1;
+	context.conversationId = 0x46494C45U;
+	context.role = role;
+	context.maximumDatagram = 0;
+	return m_data->initialize(sessionId, context, 1, accessBinding, commitMessage, true);
 }
 
 RDSKeyExchangeState RDSKeyExchange::state() const

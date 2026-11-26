@@ -16,10 +16,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "remote/backup_archive.h"
+#include "remote/crypto_hash.h"
+#include "remote/remote_file_browser.h"
 
 namespace
 {
@@ -152,7 +157,8 @@ bool FileExists(const std::wstring &path)
 
 bool WriteOfferMetadata(
 	const std::wstring &path,
-	const remote::RDSFileOffer &offer)
+	const remote::RDSFileOffer &offer,
+	DWORD creation)
 {
 	std::vector<std::uint8_t> payload;
 	if (remote::EncodeFileOffer(offer, &payload)
@@ -163,8 +169,8 @@ bool WriteOfferMetadata(
 		GENERIC_WRITE,
 		0,
 		nullptr,
-		CREATE_ALWAYS,
-		FILE_ATTRIBUTE_HIDDEN,
+		creation,
+		FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
 		return false;
@@ -175,7 +181,8 @@ bool WriteOfferMetadata(
 		static_cast<DWORD>(payload.size()),
 		&bytesWritten,
 		nullptr) != FALSE
-		&& bytesWritten == payload.size();
+		&& bytesWritten == payload.size()
+		&& FlushFileBuffers(file.get()) != FALSE;
 }
 
 bool OfferMetadataMatches(
@@ -188,13 +195,14 @@ bool OfferMetadataMatches(
 		FILE_SHARE_READ,
 		nullptr,
 		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
 		return false;
 	LARGE_INTEGER size = {};
 	if (!GetFileSizeEx(file.get(), &size) || size.QuadPart <= 0
-		|| size.QuadPart > static_cast<LONGLONG>(remote::TASK_MAXIMUM_FILE_NAME_BYTES + 64U))
+		|| size.QuadPart > static_cast<LONGLONG>(remote::TASK_MAXIMUM_FILE_NAME_BYTES
+			+ remote::TASK_MAXIMUM_FILE_FOLDER_BYTES + 128U))
 		return false;
 	std::vector<std::uint8_t> payload(static_cast<std::size_t>(size.QuadPart));
 	DWORD bytesRead = 0;
@@ -210,7 +218,38 @@ bool OfferMetadataMatches(
 		== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
 		&& stored.fileName == offer.fileName
 		&& stored.fileSize == offer.fileSize
-		&& stored.sha256 == offer.sha256;
+		&& stored.sha256 == offer.sha256
+		&& stored.kind == offer.kind && stored.scope == offer.scope && stored.folder == offer.folder;
+}
+
+std::wstring ManagedStagingPath(const std::wstring &target, const remote::RDSFileOffer &offer)
+{
+	const auto directory = std::filesystem::path(target).parent_path() / L".rds-transfer";
+	if ((!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+		|| !remote::HasSafePathComponents(directory.wstring(), false))
+	{
+		return {};
+	}
+	const DWORD attributes = GetFileAttributesW(directory.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+		return {};
+	std::wstring key = target + offer.scope + static_cast<wchar_t>(offer.kind);
+	for (const auto value : offer.sha256)
+		key += static_cast<wchar_t>(value);
+	remote::RDSSha256Digest digest{};
+	if (remote::ComputeSha256(reinterpret_cast<const std::uint8_t *>(key.data()), key.size() * sizeof(wchar_t), &digest)
+		!= remote::RDSCryptoHashResult::SuccessCryptoHashResult)
+	{
+		return {};
+	}
+	constexpr wchar_t HEX[] = L"0123456789abcdef";
+	std::wstring filename;
+	for (const auto value : digest)
+	{
+		filename.push_back(HEX[value >> 4U]);
+		filename.push_back(HEX[value & 15U]);
+	}
+	return (directory / (filename + L".part")).wstring();
 }
 }
 
@@ -346,7 +385,9 @@ bool IsSafeTransferFileName(const std::wstring &fileName)
 		return false;
 	}
 	std::wstring base = fileName.substr(0, fileName.find(L'.'));
-	for (const wchar_t *reserved : {L"CON", L"PRN", L"AUX", L"NUL"})
+	while (!base.empty() && base.back() == L' ')
+		base.pop_back();
+	for (const wchar_t *reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"})
 	{
 		if (_wcsicmp(base.c_str(), reserved) == 0)
 			return false;
@@ -498,26 +539,43 @@ HRESULT RDSFileSink::prepare(
 		return E_INVALIDARG;
 	if (m_data->file != INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(ERROR_BUSY);
-	if (!allowOverwrite && FileExists(targetPath))
+	const bool managed = offer.kind != RDSFileOfferKind::LegacyFileOfferKind;
+	if (managed && (!HasSafePathComponents(targetPath, true)
+		|| _wcsicmp(offer.fileName.c_str(), L".rds-transfer") == 0))
+	{
+		return E_ACCESSDENIED;
+	}
+	if (!allowOverwrite && (managed ? GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES : FileExists(targetPath)))
 		return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
 
-	const std::wstring stagingPath = targetPath + L".rds.part";
+	const std::wstring stagingPath = managed ? ManagedStagingPath(targetPath, offer) : targetPath + L".rds.part";
+	if (stagingPath.empty())
+		return E_ACCESSDENIED;
 	const std::wstring metadataPath = stagingPath + L".meta";
-	const bool resumeExisting = allowResume
-		&& FileExists(stagingPath)
-		&& OfferMetadataMatches(metadataPath, offer);
-	const DWORD creation = resumeExisting ? OPEN_EXISTING : CREATE_ALWAYS;
+	if (managed && (!HasSafePathComponents(stagingPath, true) || !HasSafePathComponents(metadataPath, true)))
+		return E_ACCESSDENIED;
+	const bool hasPartial = FileExists(stagingPath);
+	const bool metadataMatches = allowResume && OfferMetadataMatches(metadataPath, offer);
+	const bool resumeExisting = hasPartial && metadataMatches;
+	if (managed && !metadataMatches)
+	{
+		if (hasPartial || FileExists(metadataPath))
+			return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+		if (!WriteOfferMetadata(metadataPath, offer, CREATE_NEW))
+			return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+	}
+	const DWORD creation = resumeExisting ? OPEN_EXISTING : (managed ? CREATE_NEW : CREATE_ALWAYS);
 	RDSScopedHandle file(CreateFileW(
 		stagingPath.c_str(),
 		GENERIC_READ | GENERIC_WRITE,
 		0,
 		nullptr,
 		creation,
-		FILE_ATTRIBUTE_NORMAL,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
-	if (!resumeExisting && !WriteOfferMetadata(metadataPath, offer))
+	if (!managed && !resumeExisting && !WriteOfferMetadata(metadataPath, offer, CREATE_ALWAYS))
 	{
 		const DWORD error = GetLastError();
 		return HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_WRITE_FAULT : error);
@@ -600,7 +658,19 @@ HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
 		return result;
 	if (size != m_data->fileOffer.fileSize || digest != m_data->fileOffer.sha256)
 		return HRESULT_FROM_WIN32(ERROR_CRC);
-	if (!MoveFileExW(
+	if (m_data->fileOffer.kind != RDSFileOfferKind::LegacyFileOfferKind
+		&& !HasSafePathComponents(m_data->targetPath, true))
+	{
+		return E_ACCESSDENIED;
+	}
+	if (m_data->fileOffer.kind == RDSFileOfferKind::FolderFileOfferKind)
+	{
+		result = RestoreFolderArchive(m_data->stagingPath, m_data->targetPath, cancelRequested);
+		if (FAILED(result))
+			return result;
+		DeleteFileW(m_data->stagingPath.c_str());
+	}
+	else if (!MoveFileExW(
 		m_data->stagingPath.c_str(),
 		m_data->targetPath.c_str(),
 		MOVEFILE_WRITE_THROUGH | (m_data->allowOverwrite ? MOVEFILE_REPLACE_EXISTING : 0U)))

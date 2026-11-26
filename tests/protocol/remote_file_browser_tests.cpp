@@ -33,6 +33,32 @@ bool WriteTestFile(const std::wstring &path)
 	CloseHandle(file);
 	return result != FALSE && written == sizeof(content) - 1U;
 }
+
+bool TestPagedListing(const std::wstring &directory)
+{
+	bool created = true;
+	for (unsigned int item = 1000; item < 1260; ++item)
+	{
+		if (!WriteTestFile(directory + L"\\" + std::to_wstring(item) + L".txt"))
+		{
+			created = false;
+			break;
+		}
+	}
+	std::wstring first;
+	std::wstring second;
+	const std::wstring cursor = L"1255.txt";
+	const bool paged = created && SUCCEEDED(remote::BuildRemoteDirectoryPage(directory, L"nested", L"", &first))
+		&& first.find(L"C\t" + cursor + L"\r\n") != std::wstring::npos
+		&& first.find(L"1256.txt") == std::wstring::npos
+		&& SUCCEEDED(remote::BuildRemoteDirectoryPage(directory, L"nested", cursor, &second))
+		&& second.find(L"1256.txt") != std::wstring::npos
+		&& second.find(L"1259.txt") != std::wstring::npos
+		&& second.find(L"C\t") == std::wstring::npos;
+	for (unsigned int item = 1000; item < 1260; ++item)
+		DeleteFileW((directory + L"\\" + std::to_wstring(item) + L".txt").c_str());
+	return paged;
+}
 }
 
 int main()
@@ -71,7 +97,7 @@ int main()
 		&& !remote::ResolveRemotePath(root, L"nested\\..\\sample.txt", false, &resolved)
 		&& !remote::ResolveRemotePath(root, L"C:\\Windows", false, &resolved)
 		&& SUCCEEDED(remote::BuildRemoteDirectoryListing(nested, L"nested", &listing))
-		&& listing.find(L"F\t7\tsample.txt") != std::wstring::npos;
+		&& listing.find(L"F\t7\tsample.txt") != std::wstring::npos && TestPagedListing(nested);
 	DeleteFileW((nested + L"\\sample.txt").c_str());
 	RemoveDirectoryW(nested.c_str());
 	RemoveDirectoryW(rootInput.c_str());

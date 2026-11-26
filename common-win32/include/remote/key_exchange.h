@@ -62,6 +62,11 @@ public:
 		std::uint16_t keyEpoch,
 		const RDSSha256Digest &accessBinding,
 		std::vector<std::uint8_t> *commitMessage);
+	RDSKeyExchangeResult initializeFileSession(
+		const RDSRelaySessionId &sessionId,
+		RDSDataEndpointRole role,
+		const RDSSha256Digest &accessBinding,
+		std::vector<std::uint8_t> *commitMessage);
 	RDSKeyExchangeState state() const;
 	RDSKeyExchangeResult receiveCommit(
 		const std::vector<std::uint8_t> &commitMessage,

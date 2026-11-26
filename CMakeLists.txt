@@ -66,6 +66,12 @@ target_compile_options(device_identity_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(device_identity_tests PRIVATE remote_relay)
 add_test(NAME device_identity_tests COMMAND device_identity_tests)
 
+add_executable(device_access_tests tests/protocol/device_access_tests.cpp)
+target_compile_definitions(device_access_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(device_access_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(device_access_tests PRIVATE remote_ui)
+add_test(NAME device_access_tests COMMAND device_access_tests)
+
 add_executable(trusted_device_store_tests
 	tests/protocol/trusted_device_store_tests.cpp
 )

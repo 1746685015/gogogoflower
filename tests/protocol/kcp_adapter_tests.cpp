@@ -210,6 +210,38 @@ bool TestSingleOwnerEnforcement()
 	return result == remote::RDSKcpAdapterResult::WrongThreadKcpAdapterResult;
 }
 
+bool TestAggregatedAcksAndTimeout()
+{
+	remote::RDSKcpConfiguration configuration;
+	configuration.sendWindow = 16;
+	remote::RDSKcpAdapter sender(40U, configuration);
+	remote::RDSKcpAdapter receiver(40U, configuration);
+	std::vector<std::uint8_t> payload(48U * 1024U, 0x42);
+	if (sender.write(payload.data(), payload.size()) != remote::RDSKcpAdapterResult::SuccessKcpAdapterResult
+		|| sender.update(0) != remote::RDSKcpAdapterResult::SuccessKcpAdapterResult
+		|| sender.pendingOutputDatagramCount() != 10)
+	{
+		return false;
+	}
+	std::vector<std::uint8_t> packet;
+	while (sender.takeOutputDatagram(&packet))
+	{
+		if (receiver.inputDatagram(packet.data(), packet.size()) != remote::RDSKcpAdapterResult::SuccessKcpAdapterResult)
+			return false;
+	}
+	receiver.update(10);
+	if (!receiver.takeOutputDatagram(&packet) || receiver.pendingOutputDatagramCount() != 0
+		|| sender.inputDatagram(packet.data(), packet.size(), 100U) != remote::RDSKcpAdapterResult::SuccessKcpAdapterResult
+		|| sender.metrics().congestionWindow != static_cast<std::uint32_t>(configuration.sendWindow)
+		|| sender.metrics().smoothedRttMilliseconds != 100 || sender.metrics().retransmissionTimeoutMilliseconds < 200)
+	{
+		return false;
+	}
+	sender.update(110);
+	sender.update(3000);
+	return sender.metrics().congestionWindow == 1 && sender.metrics().timeoutRetransmissions > 0;
+}
+
 } // namespace
 
 int main()
@@ -232,6 +264,11 @@ int main()
 	if (!TestSingleOwnerEnforcement())
 	{
 		std::cerr << "KCP single-owner test failed.\n";
+		return 1;
+	}
+	if (!TestAggregatedAcksAndTimeout())
+	{
+		std::cerr << "KCP aggregated ACK growth and timeout recovery test failed.\n";
 		return 1;
 	}
 

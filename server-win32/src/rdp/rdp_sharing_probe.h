@@ -13,6 +13,8 @@
 #include <rdpencomapi.h>
 #include <wrl/client.h>
 
+#include <chrono>
+#include <cstdint>
 #include <string>
 
 namespace remote
@@ -40,7 +42,9 @@ public:
 		int *changedAttendees);
 	HRESULT selectNextSharedDisplay(std::wstring *description);
 	HRESULT refreshSharedDisplay(std::wstring *description);
+	HRESULT setSharedDesktopRect(const RECT &bounds);
 	HRESULT getSharedDesktopRect(RECT *bounds) const;
+	HRESULT updateCapturePacing(std::uint64_t queuedMilliseconds);
 	void close();
 	bool isOpen() const;
 
@@ -51,6 +55,9 @@ private:
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
+	long m_captureIntervalMs;
+	bool m_capturePacingSupported;
+	std::chrono::steady_clock::time_point m_lastCapturePressure;
 };
 }
 

@@ -152,6 +152,9 @@ RDSFileOffer::RDSFileOffer()
 	: fileName()
 	, fileSize(0)
 	, sha256()
+	, kind(RDSFileOfferKind::LegacyFileOfferKind)
+	, scope()
+	, folder()
 {
 }
 
@@ -242,11 +245,26 @@ RDSTaskDecodeResult EncodeFileOffer(
 		return RDSTaskDecodeResult::InvalidEncodingTaskDecodeResult;
 	if (fileName.empty() || fileName.size() > TASK_MAXIMUM_FILE_NAME_BYTES)
 		return RDSTaskDecodeResult::PayloadTooLargeTaskDecodeResult;
+	const bool managed = offer.kind != RDSFileOfferKind::LegacyFileOfferKind;
+	std::vector<std::uint8_t> folder;
+	if (managed && (offer.kind > RDSFileOfferKind::FolderFileOfferKind || offer.scope.size() != 64
+		|| offer.scope.find_first_not_of(L"0123456789abcdef") != std::wstring::npos
+		|| !WideToUtf8(offer.folder, &folder) || folder.size() > TASK_MAXIMUM_FILE_FOLDER_BYTES))
+	{
+		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+	}
 	payload->resize(FILE_OFFER_HEADER_SIZE + fileName.size());
 	WriteUint16(static_cast<std::uint16_t>(fileName.size()), payload->data());
 	WriteUint64(offer.fileSize, payload->data() + 2);
 	std::copy(offer.sha256.begin(), offer.sha256.end(), payload->begin() + 10);
 	std::copy(fileName.begin(), fileName.end(), payload->begin() + FILE_OFFER_HEADER_SIZE);
+	if (managed)
+	{
+		payload->push_back(static_cast<std::uint8_t>(offer.kind));
+		for (const wchar_t character : offer.scope)
+			payload->push_back(static_cast<std::uint8_t>(character));
+		payload->insert(payload->end(), folder.begin(), folder.end());
+	}
 	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
 }
 
@@ -259,8 +277,9 @@ RDSTaskDecodeResult DecodeFileOffer(
 	if (payload.size() <= FILE_OFFER_HEADER_SIZE)
 		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
 	const std::size_t nameSize = ReadUint16(payload.data());
+	const std::size_t legacySize = FILE_OFFER_HEADER_SIZE + nameSize;
 	if (nameSize == 0 || nameSize > TASK_MAXIMUM_FILE_NAME_BYTES
-		|| payload.size() != FILE_OFFER_HEADER_SIZE + nameSize)
+		|| payload.size() < legacySize)
 		return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
 	std::wstring fileName;
 	if (!Utf8ToWide(
@@ -268,9 +287,28 @@ RDSTaskDecodeResult DecodeFileOffer(
 		nameSize,
 		&fileName) || fileName.empty())
 		return RDSTaskDecodeResult::InvalidEncodingTaskDecodeResult;
-	offer->fileName = fileName;
-	offer->fileSize = ReadUint64(payload.data() + 2);
-	std::copy_n(payload.begin() + 10, TASK_SHA256_SIZE, offer->sha256.begin());
+	RDSFileOffer decoded;
+	decoded.fileName = std::move(fileName);
+	decoded.fileSize = ReadUint64(payload.data() + 2);
+	std::copy_n(payload.begin() + 10, TASK_SHA256_SIZE, decoded.sha256.begin());
+	if (payload.size() != legacySize)
+	{
+		constexpr std::size_t EXTENSION_SIZE = 65;
+		if (payload.size() < legacySize + EXTENSION_SIZE
+			|| payload.size() > legacySize + EXTENSION_SIZE + TASK_MAXIMUM_FILE_FOLDER_BYTES)
+			return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+		decoded.kind = static_cast<RDSFileOfferKind>(payload[legacySize]);
+		const auto scope = payload.begin() + legacySize + 1;
+		decoded.scope.assign(scope, scope + 64);
+		if (decoded.kind < RDSFileOfferKind::ManagedFileOfferKind || decoded.kind > RDSFileOfferKind::FolderFileOfferKind
+			|| decoded.scope.find_first_not_of(L"0123456789abcdef") != std::wstring::npos
+			|| !Utf8ToWide(payload.data() + legacySize + EXTENSION_SIZE,
+				payload.size() - legacySize - EXTENSION_SIZE, &decoded.folder))
+		{
+			return RDSTaskDecodeResult::InvalidPayloadTaskDecodeResult;
+		}
+	}
+	*offer = std::move(decoded);
 	return RDSTaskDecodeResult::SuccessTaskDecodeResult;
 }
 

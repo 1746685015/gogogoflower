@@ -80,6 +80,11 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) override;
+	virtual bool supportsManagedFiles() const override;
+	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status) override;
+	virtual RDSFileProgress fileProgress() const override;
+	virtual RDSConnectionCounters kcpCounters() const override;
+	virtual HWND viewerSurface() const override;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
@@ -106,6 +111,13 @@ private:
 	RDSSha256Digest m_deviceAccessBinding;
 	std::wstring m_expectedDeviceId;
 	bool m_deviceAccessSession;
+	bool m_fileOnlySession;
+	bool m_fileExchangeAuthenticated;
+	bool m_fileSessionReady;
+	bool m_managedFileSession = false;
+	std::uint64_t m_managedPullId = 0;
+	RDSFileJob m_managedPull{};
+	std::chrono::steady_clock::time_point m_fileHandshakeDeadline;
 	RDSRelaySessionId m_sessionId;
 	RDSViewerProbe m_viewer;
 	bool m_loopback;

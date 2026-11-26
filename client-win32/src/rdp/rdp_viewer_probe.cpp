@@ -354,6 +354,11 @@ RDSViewerConnectionState RDSViewerProbe::connectionState() const
 	return m_events ? m_events->state() : RDSViewerConnectionState::IdleViewerConnectionState;
 }
 
+HWND RDSViewerProbe::surfaceWindow() const
+{
+	return m_hostWindow;
+}
+
 HRESULT RDSViewerProbe::lastConnectionError() const
 {
 	return m_events ? m_events->lastError() : S_OK;

@@ -11,4 +11,29 @@
 namespace remote
 {
 IRDSRelayApplicationController::~IRDSRelayApplicationController() = default;
+
+bool IRDSRelayApplicationController::supportsManagedFiles() const
+{
+	return false;
+}
+
+HRESULT IRDSRelayApplicationController::beginFileJob(const RDSFileJob &, std::uint64_t *, std::wstring *)
+{
+	return E_NOTIMPL;
+}
+
+RDSFileProgress IRDSRelayApplicationController::fileProgress() const
+{
+	return {};
+}
+
+RDSConnectionCounters IRDSRelayApplicationController::kcpCounters() const
+{
+	return {};
+}
+
+HWND IRDSRelayApplicationController::viewerSurface() const
+{
+	return nullptr;
+}
 }

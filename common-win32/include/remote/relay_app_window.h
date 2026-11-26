@@ -21,6 +21,8 @@
 
 namespace remote
 {
+class RDSRemoteFilesPanel;
+class RDSConnectionDetails;
 class RDSRelayAppWindow
 	: public IRDSRelayConnectionObserver
 	, public IRDSRelayDataOfferObserver
@@ -43,11 +45,13 @@ public:
 	bool isOpen() const;
 	bool isRegistered() const;
 	bool isConnectionActive() const;
+	bool hasAuthenticatedSession() const;
+	bool didAuthenticateSession() const;
 	bool isTemporaryAccessConsumed() const;
 	std::wstring status() const;
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
-		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent);
+		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent, bool fileOnly = false);
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
 	virtual void onRelayDataOffer(
 		const RDSRelaySessionId &sessionId,
@@ -79,6 +83,8 @@ private:
 		LPARAM longParameter);
 	bool createControls();
 	bool createApplicationMenu();
+	bool createRemoteFilesPanel();
+	void showConnectionDetails();
 	void layoutControls(int width, int height);
 	void layoutFullscreen(int width, int height);
 	void toggleFullscreen();
@@ -154,6 +160,7 @@ private:
 	HWND m_sessionHost;
 	HWND m_logEdit;
 	HWND m_fullscreenButton;
+	HWND m_detailsButton = nullptr;
 	HMENU m_sessionMenu;
 	HMENU m_windowedMenu;
 	WINDOWPLACEMENT m_windowedPlacement;
@@ -170,6 +177,8 @@ private:
 	bool m_elevationPending;
 	bool m_stoppingSession;
 	bool m_connectionActive;
+	bool m_authenticatedSession = false;
+	bool m_didAuthenticateSession = false;
 	bool m_registered;
 	bool m_registrationAttempted;
 	bool m_registrationRecoveryEnabled;
@@ -181,9 +190,13 @@ private:
 	std::wstring m_registeredRelayAddress;
 	std::uint16_t m_registeredRelayPort;
 	std::wstring m_deviceAccessToken;
+	std::wstring m_fileQueueKey;
 	bool m_deviceAccessPersistent;
+	bool m_fileOnly;
 	bool m_temporaryAccessConsumed;
 	std::chrono::steady_clock::time_point m_deviceAccessEnabledAt;
+	std::unique_ptr<RDSRemoteFilesPanel> m_remoteFiles;
+	std::unique_ptr<RDSConnectionDetails> m_connectionDetails;
 };
 
 int RunRelayApplication(

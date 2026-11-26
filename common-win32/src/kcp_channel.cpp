@@ -79,7 +79,8 @@ public:
 		const RDSDataPlaneNonce &nonce,
 		std::uint64_t sequence,
 		std::vector<std::uint8_t> *packet) const;
-	RDSKcpChannelResult inputPacket(const std::vector<std::uint8_t> &packet);
+	RDSKcpChannelResult inputPacket(const std::vector<std::uint8_t> &packet,
+		std::optional<std::uint32_t> arrivalMilliseconds);
 	RDSKcpChannelResult write(const std::uint8_t *data, std::size_t length);
 	RDSKcpChannelResult read(
 		std::uint8_t *buffer,
@@ -93,6 +94,7 @@ public:
 
 private:
 	bool matchesRoute(const RDSUdpEnvelope &envelope) const;
+	void observeSequence(std::uint64_t sequence);
 	RDSKcpChannelResult collectOutput();
 	RDSKcpChannelResult queuePacket(RDSUdpPacketType type, std::vector<std::uint8_t> payload);
 	RDSKcpChannelResult updateKeys(std::uint32_t now);
@@ -114,6 +116,11 @@ private:
 	std::uint64_t m_epochBytes;
 	std::uint64_t m_epochPackets;
 	bool m_clockInitialized;
+	std::uint64_t m_firstReceivedSequence = 0;
+	std::uint64_t m_highestReceivedSequence = 0;
+	std::uint64_t m_recentSequenceMask = 0;
+	std::uint64_t m_settledDatagrams = 0;
+	std::uint64_t m_missingDatagrams = 0;
 };
 
 RDSKcpChannel::RDSKcpChannelData::RDSKcpChannelData(
@@ -185,7 +192,7 @@ bool RDSKcpChannel::RDSKcpChannelData::matchesRoute(
 }
 
 RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
-	const std::vector<std::uint8_t> &packet)
+	const std::vector<std::uint8_t> &packet, std::optional<std::uint32_t> arrivalMilliseconds)
 {
 	if (m_state == RDSKcpChannelState::InvalidKcpChannelState
 		|| m_state == RDSKcpChannelState::FailedKcpChannelState)
@@ -219,6 +226,7 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 		const RDSAeadResult result = m_aeadCodec->decrypt(&envelope, m_now);
 		if (result != RDSAeadResult::SuccessAeadResult)
 			return MapAeadResult(result);
+		observeSequence(envelope.sequence);
 	}
 	else if (envelope.flags != 0)
 	{
@@ -227,7 +235,43 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::inputPacket(
 	if (keyMessage)
 		return receiveKeyUpdate(envelope);
 	return MapAdapterResult(
-		m_adapter.inputDatagram(envelope.payload.data(), envelope.payload.size()));
+		m_adapter.inputDatagram(envelope.payload.data(), envelope.payload.size(), arrivalMilliseconds));
+}
+
+void RDSKcpChannel::RDSKcpChannelData::observeSequence(std::uint64_t sequence)
+{
+	constexpr std::uint64_t WINDOW_SIZE = 64;
+	if (m_firstReceivedSequence == 0)
+	{
+		m_firstReceivedSequence = sequence;
+		m_highestReceivedSequence = sequence;
+		m_recentSequenceMask = 1;
+		return;
+	}
+	if (sequence <= m_highestReceivedSequence)
+	{
+		const auto distance = m_highestReceivedSequence - sequence;
+		if (distance < WINDOW_SIZE)
+			m_recentSequenceMask |= std::uint64_t{1} << distance;
+		return;
+	}
+	// Count only sequences that have aged out of the reorder window.
+	const auto oldestTracked = (std::max)(m_firstReceivedSequence,
+		m_highestReceivedSequence >= WINDOW_SIZE ? m_highestReceivedSequence - WINDOW_SIZE + 1 : 0);
+	const auto settledThrough = sequence >= WINDOW_SIZE ? sequence - WINDOW_SIZE : 0;
+	if (settledThrough >= oldestTracked)
+	{
+		const auto count = settledThrough - oldestTracked + 1;
+		std::uint64_t received = 0;
+		const auto stop = (std::min)(settledThrough, m_highestReceivedSequence);
+		for (auto candidate = oldestTracked; candidate <= stop; ++candidate)
+			received += (m_recentSequenceMask >> (m_highestReceivedSequence - candidate)) & 1U;
+		m_settledDatagrams += count;
+		m_missingDatagrams += count - received;
+	}
+	const auto distance = sequence - m_highestReceivedSequence;
+	m_recentSequenceMask = distance < WINDOW_SIZE ? (m_recentSequenceMask << distance) | 1U : 1U;
+	m_highestReceivedSequence = sequence;
 }
 
 RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::write(
@@ -447,6 +491,8 @@ RDSKcpChannel::~RDSKcpChannel() = default;
 RDSKcpMetrics RDSKcpChannel::RDSKcpChannelData::metrics() const
 {
 	auto metrics = m_adapter.metrics();
+	metrics.settledDatagrams = m_settledDatagrams;
+	metrics.missingDatagrams = m_missingDatagrams;
 	if (m_aeadCodec)
 	{
 		metrics.transmitKeyEpoch = m_aeadCodec->transmitEpoch();
@@ -474,9 +520,9 @@ RDSKcpChannelResult RDSKcpChannel::buildHello(
 }
 
 RDSKcpChannelResult RDSKcpChannel::inputPacket(
-	const std::vector<std::uint8_t> &packet)
+	const std::vector<std::uint8_t> &packet, std::optional<std::uint32_t> arrivalMilliseconds)
 {
-	return m_data->inputPacket(packet);
+	return m_data->inputPacket(packet, arrivalMilliseconds);
 }
 
 RDSKcpChannelResult RDSKcpChannel::write(

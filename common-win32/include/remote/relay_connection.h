@@ -16,6 +16,7 @@
 
 #include "remote/data_offer.h"
 #include "remote/rdp_backend.h"
+#include "remote/connection_counters.h"
 #include "remote/relay_protocol.h"
 #include "remote/transport_policy.h"
 
@@ -145,6 +146,7 @@ public:
 		bool monitorLiveness = false);
 	void stop();
 	bool isRunning() const;
+	RDSConnectionCounters tcpCounters() const;
 	void setDataObserver(
 		const RDSRelaySessionId &sessionId,
 		IRDSRelayDataObserver *observer);

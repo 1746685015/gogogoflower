@@ -22,6 +22,69 @@ namespace
 constexpr int KCP_PROTOCOL_HEADER_SIZE = 24;
 constexpr int KCP_MAXIMUM_FRAGMENTS_PER_SEND = 127;
 
+constexpr IUINT32 KCP_INITIAL_WINDOW_SEGMENTS = 10;
+constexpr IUINT32 KCP_INITIAL_SLOW_START_THRESHOLD = 32;
+constexpr IINT32 KCP_MAXIMUM_ACK_ALLOWANCE_MS = 100;
+constexpr IINT32 KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS = 60000;
+
+int InitializeDesktopWindow(ikcpcb *control)
+{
+	control->cwnd = (std::min)(control->snd_wnd, KCP_INITIAL_WINDOW_SEGMENTS);
+	control->incr = control->cwnd * control->mss;
+	control->ssthresh = (std::min)(control->snd_wnd, KCP_INITIAL_SLOW_START_THRESHOLD);
+	return 0;
+}
+
+void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUINT32 priorInFlight)
+{
+	// KCP can pack many acknowledgements into one datagram. Give credit for the
+	// payload delivered, including when a receiver aggregates an entire flight.
+	const IUINT32 limit = (std::min)(control->snd_wnd, control->rmt_wnd);
+	if (deliveredBytes == 0 || control->cwnd >= limit
+		|| (control->nsnd_que == 0 && priorInFlight < control->cwnd))
+	{
+		return;
+	}
+	const std::uint64_t segmentBytes = control->mss;
+	const std::uint64_t threshold = segmentBytes * (std::min)(control->ssthresh, limit);
+	std::uint64_t windowBytes = (std::max)(segmentBytes * control->cwnd, std::uint64_t{control->incr});
+	std::uint64_t credit = deliveredBytes;
+	if (windowBytes < threshold)
+	{
+		const std::uint64_t growth = (std::min)(threshold - windowBytes, credit);
+		windowBytes += growth;
+		credit -= growth;
+	}
+	// Congestion avoidance grows by about one segment per acknowledged window.
+	windowBytes += credit * segmentBytes / windowBytes;
+	windowBytes = (std::min)(windowBytes, segmentBytes * limit);
+	control->incr = static_cast<IUINT32>(windowBytes);
+	control->cwnd = static_cast<IUINT32>(windowBytes / segmentBytes);
+}
+
+void AllowForAckScheduling(ikcpcb *control, IINT32)
+{
+	// A burst of ACKs with equal timestamps drives KCP's RTT variance almost to
+	// zero. Allow for both endpoints' scheduled flushes and a delayed flight.
+	// Fast retransmit can still repair a gap as soon as later packets are ACKed.
+	const auto flushMargin = static_cast<IINT32>(control->interval) * 4;
+	const auto margin = (std::min)(KCP_MAXIMUM_ACK_ALLOWANCE_MS, (std::max)(flushMargin, control->rx_srtt));
+	const auto floor = (std::min)(std::int64_t{KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS},
+		std::int64_t{control->rx_srtt} + margin);
+	control->rx_rto = (std::max)(control->rx_rto, static_cast<IINT32>(floor));
+}
+
+const IKCPOPS DESKTOP_CONGESTION_CONTROL = []()
+{
+	IKCPOPS operations{};
+	operations.name = "desktop-byte-counting";
+	operations.init = &InitializeDesktopWindow;
+	operations.on_ack = &GrowWindowOnDelivery;
+	operations.on_rtt = &AllowForAckScheduling;
+	// The unset loss and timeout hooks use upstream KCP's multiplicative decrease.
+	return operations;
+}();
+
 struct RDSKcpControlBlockDeleter
 {
 	void operator()(ikcpcb *controlBlock) const
@@ -86,6 +149,7 @@ RDSKcpMetrics::RDSKcpMetrics()
 	, smoothedRttMilliseconds(0)
 	, retransmissionTimeoutMilliseconds(0)
 	, pendingSendSegments(0)
+	, queuedSendSegments(0)
 	, transmitKeyEpoch(0)
 	, receiveKeyEpoch(0)
 {
@@ -107,7 +171,8 @@ public:
 		std::size_t *bytesRead);
 	RDSKcpAdapterResult inputDatagram(
 		const std::uint8_t *data,
-		std::size_t length);
+		std::size_t length,
+		std::optional<std::uint32_t> arrivalMilliseconds);
 	RDSKcpAdapterResult update(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool takeOutputDatagram(std::vector<std::uint8_t> *datagram);
@@ -170,6 +235,8 @@ RDSKcpAdapter::RDSKcpAdapterData::RDSKcpAdapterData(
 	}
 
 	m_controlBlock->stream = 1;
+	if (!configuration.disableCongestionControl)
+		ikcp_setcc(m_controlBlock.get(), &DESKTOP_CONGESTION_CONTROL);
 	ikcp_setoutput(m_controlBlock.get(), Output);
 }
 
@@ -263,7 +330,8 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::read(
 
 RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::inputDatagram(
 	const std::uint8_t *data,
-	std::size_t length)
+	std::size_t length,
+	std::optional<std::uint32_t> arrivalMilliseconds)
 {
 	if (!isOwnerThread())
 		return RDSKcpAdapterResult::WrongThreadKcpAdapterResult;
@@ -274,6 +342,10 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::inputDatagram(
 		|| length > static_cast<std::size_t>(std::numeric_limits<long>::max()))
 		return RDSKcpAdapterResult::InvalidArgumentKcpAdapterResult;
 
+	// Receive can wake the worker between ticks. Timestamp this ACK before
+	// running its RTT estimator, without flushing a retransmission ahead of it.
+	if (arrivalMilliseconds)
+		m_controlBlock->current = *arrivalMilliseconds;
 	const std::uint32_t oldUnacknowledgedSequence = m_controlBlock->snd_una;
 	const int result = ikcp_input(
 		m_controlBlock.get(),
@@ -349,6 +421,7 @@ RDSKcpMetrics RDSKcpAdapter::RDSKcpAdapterData::metrics() const
 	snapshot.smoothedRttMilliseconds = m_controlBlock->rx_srtt;
 	snapshot.retransmissionTimeoutMilliseconds = m_controlBlock->rx_rto;
 	snapshot.pendingSendSegments = ikcp_waitsnd(m_controlBlock.get());
+	snapshot.queuedSendSegments = static_cast<int>(m_controlBlock->nsnd_que);
 	return snapshot;
 }
 
@@ -416,9 +489,10 @@ RDSKcpAdapterResult RDSKcpAdapter::read(
 
 RDSKcpAdapterResult RDSKcpAdapter::inputDatagram(
 	const std::uint8_t *data,
-	std::size_t length)
+	std::size_t length,
+	std::optional<std::uint32_t> arrivalMilliseconds)
 {
-	return m_data->inputDatagram(data, length);
+	return m_data->inputDatagram(data, length, arrivalMilliseconds);
 }
 
 RDSKcpAdapterResult RDSKcpAdapter::update(std::uint32_t currentMilliseconds)

@@ -29,7 +29,9 @@ const (
 	capabilityBackendAgreement uint64 = 1 << 13
 	capabilityBackendDirect    uint64 = 1 << 14
 	capabilityBackendLoopback  uint64 = 1 << 15
-	backendModeCapabilities           = capabilityBackendDirect | capabilityBackendLoopback
+	capabilityBackendFiles     uint64 = 1 << 16
+	desktopModeCapabilities           = capabilityBackendDirect | capabilityBackendLoopback
+	backendModeCapabilities           = desktopModeCapabilities | capabilityBackendFiles
 
 	requiredEndpointCapabilities = capabilityDirectStream |
 		capabilityE2EAEAD | capabilityDeviceIdentityV2 | capabilityTransportReady | capabilityStreamStartup
@@ -84,7 +86,10 @@ func decodeHelloRequest(payload []byte, serverMaximumPayload uint32) (helloReque
 		return helloRequest{}, errors.New("required endpoint capability is missing")
 	}
 	if (request.Capabilities&capabilityBackendAgreement != 0) != (request.Capabilities&backendModeCapabilities != 0) {
-		return helloRequest{}, errors.New("backend agreement requires at least one allowed RDP backend")
+		return helloRequest{}, errors.New("backend agreement requires at least one allowed session mode")
+	}
+	if request.Capabilities&capabilityBackendFiles != 0 && request.Capabilities&capabilityTaskChannels == 0 {
+		return helloRequest{}, errors.New("remote file sessions require task channels")
 	}
 	if len(request.Nonce) != 64 {
 		return helloRequest{}, errors.New("HELLO nonce must contain 64 hexadecimal characters")
@@ -97,6 +102,10 @@ func decodeHelloRequest(payload []byte, serverMaximumPayload uint32) (helloReque
 		return helloRequest{}, errors.New("maximum payload must be greater than zero")
 	}
 	return request, nil
+}
+
+func requestsFilesOnly(capabilities uint64) bool {
+	return capabilities&backendModeCapabilities == capabilityBackendFiles
 }
 
 func rejectDuplicateHelloFields(payload []byte) error {

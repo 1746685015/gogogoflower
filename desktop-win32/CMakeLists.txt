@@ -1,7 +1,10 @@
 add_executable(remote_desktop WIN32
 	../common-win32/resources/desktop_compatibility.manifest
 	resources/remote_desktop.rc
+	resources/remote_files_panel.rc
+	src/desktop_activity.cpp
 	src/desktop_main.cpp
+	src/linux_access.cpp
 )
 
 set(RDS_DEFAULT_RELAY_ADDRESS "" CACHE STRING "Default relay hostname or IP for the unified client")

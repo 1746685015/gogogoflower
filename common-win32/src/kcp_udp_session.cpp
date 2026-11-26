@@ -181,6 +181,19 @@ RDSKcpUdpSessionMetrics::RDSKcpUdpSessionMetrics()
 {
 }
 
+std::uint64_t RDSKcpUdpSessionMetrics::estimatedSendQueueMilliseconds() const
+{
+	// In-flight data is normal. Count only data still waiting to enter the network.
+	const std::uint64_t unsent = kcp.queuedSendSegments
+		+ (pendingWriteBytes + KCP_MAXIMUM_DATAGRAM_SIZE - 1) / KCP_MAXIMUM_DATAGRAM_SIZE;
+	if (unsent == 0 || kcp.smoothedRttMilliseconds <= 0)
+		return 0;
+	const auto window = (std::min)(kcp.congestionWindow, kcp.remoteWindow);
+	if (window == 0)
+		return 1000;
+	return unsent * static_cast<std::uint64_t>(kcp.smoothedRttMilliseconds) / window;
+}
+
 class RDSKcpUdpSession::RDSKcpUdpSessionData
 {
 public:
@@ -744,7 +757,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::receivePackets(
 			}
 			continue;
 		}
-		if (channel->inputPacket(packet)
+		if (channel->inputPacket(packet, MonotonicMilliseconds())
 			!= RDSKcpChannelResult::SuccessKcpChannelResult)
 		{
 			m_rejectedDatagrams.fetch_add(1);
@@ -924,6 +937,22 @@ std::size_t RDSKcpUdpSession::pendingReadBytes() const
 RDSKcpUdpSessionMetrics RDSKcpUdpSession::metrics() const
 {
 	return m_data->metrics();
+}
+
+RDSConnectionCounters RDSKcpUdpSession::connectionCounters() const
+{
+	RDSConnectionCounters counters;
+	const auto values = metrics();
+	if (values.state != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+		return counters;
+	counters.transport = RDSConnectionTransport::KcpConnectionTransport;
+	counters.rttMilliseconds = values.kcp.smoothedRttMilliseconds > 0 ? values.kcp.smoothedRttMilliseconds : -1;
+	counters.hasByteCounters = true;
+	counters.uploadBytes = values.sentBytes;
+	counters.downloadBytes = values.receivedBytes;
+	counters.lossNumerator = values.kcp.missingDatagrams;
+	counters.lossDenominator = values.kcp.settledDatagrams;
+	return counters;
 }
 
 } // namespace remote

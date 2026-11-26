@@ -42,6 +42,8 @@ class RDSServerSessionController final : public IRDSRelayApplicationController
 public:
 	RDSServerSessionController();
 	virtual ~RDSServerSessionController() override;
+	bool hasActiveSessions() const;
+	virtual RDSConnectionCounters kcpCounters() const override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
 	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &) override;
@@ -105,9 +107,11 @@ private:
 		Microsoft::WRL::ComPtr<RDSRdpTransportStream> stream;
 		std::shared_ptr<RDSFileTaskController> fileTasks;
 		std::wstring authorizedFileRoot;
+		std::vector<std::wstring> authorizedWriteFolders;
 		bool fileApprovalPending;
 		bool controlPending;
 		bool deviceAccess = false;
+		bool fileOnly = false;
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
@@ -118,6 +122,8 @@ private:
 		std::unique_ptr<RDSKeyExchange> keyExchange;
 		bool loopback = false;
 		bool deviceAccess = false;
+		bool fileOnly = false;
+		std::chrono::steady_clock::time_point expires;
 	};
 	struct RDSPendingTransport
 	{
@@ -149,6 +155,8 @@ private:
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
 		std::wstring *status);
+	HRESULT approveManagedDestination(const RDSRelaySessionId &sessionId, const RDSFileOffer &offer,
+		std::wstring *destination);
 	HRESULT grantControl(
 		RDSRelaySessionId sessionId,
 		std::wstring *status,

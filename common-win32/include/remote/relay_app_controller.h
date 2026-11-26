@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "remote/crypto_hash.h"
+#include "remote/managed_files.h"
 #include "remote/relay_connection.h"
 
 namespace remote
@@ -84,6 +85,11 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) = 0;
+	virtual bool supportsManagedFiles() const;
+	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status);
+	virtual RDSFileProgress fileProgress() const;
+	virtual RDSConnectionCounters kcpCounters() const;
+	virtual HWND viewerSurface() const;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const = 0;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,

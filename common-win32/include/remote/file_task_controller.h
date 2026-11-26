@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -23,6 +24,7 @@
 
 #include "remote/file_transfer.h"
 #include "remote/backup_archive.h"
+#include "remote/managed_files.h"
 #include "remote/relay_connection.h"
 
 namespace remote
@@ -38,7 +40,14 @@ public:
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId);
 	void stop();
-	HRESULT offerFile(const std::wstring &path, std::wstring *status);
+	HRESULT offerFile(const std::wstring &path, std::wstring *status, std::uint64_t pullRequestId = 0);
+	HRESULT offerManagedFile(const std::wstring &path, const RDSFileOffer &placement, std::uint64_t pullRequestId,
+		std::uint64_t *requestId, std::wstring *status);
+	void setManagedDestination(std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> choose);
+	void expectManagedFile(std::uint64_t requestId);
+	HRESULT cancelManagedFile(std::wstring *status);
+	RDSFileProgress fileProgress() const;
+	bool isCancelled(std::uint64_t requestId) const;
 	HRESULT offerBackup(const std::wstring &source, const std::wstring &archive, std::wstring *status);
 	HRESULT pollPreparation(std::wstring *status);
 	HRESULT cancel(std::wstring *status);
@@ -64,10 +73,14 @@ private:
 	void sendFileWorker(std::uint64_t requestId, std::uint64_t offset);
 	HRESULT sendCancel(std::uint64_t requestId, const std::wstring &reason);
 	HRESULT startPreparation(bool scan);
+	HRESULT prepareOffer(const std::wstring &path, const RDSFileOffer &placement,
+		std::uint64_t pullRequestId, std::uint64_t *requestId, std::wstring *status);
 	void prepareFileWorker(bool scan, std::uint64_t requestId);
 	void receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer);
 	void stopReceiver();
 	HRESULT pollReceiver(std::wstring *status);
+	void finishManagedFile(std::uint64_t requestId, bool success, const std::wstring &error);
+	void closeSource();
 
 	std::wstring m_auditRole;
 	HWND m_owner;
@@ -79,6 +92,11 @@ private:
 	std::thread m_senderWorker;
 	std::atomic<bool> m_stopRequested;
 	std::uint64_t m_senderRequestId;
+	bool m_correlatedOffer;
+	RDSFileOffer m_senderPlacement;
+	std::wstring m_senderArchive;
+	RDSFileProgress m_fileProgress;
+	std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> m_managedDestination;
 	std::atomic<std::uint64_t> m_senderConfirmedOffset;
 	std::atomic<std::uint64_t> m_senderSubmittedOffset;
 	std::atomic<int> m_senderError;

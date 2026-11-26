@@ -17,6 +17,8 @@
 #include <utility>
 
 #include "../resources/resource.h"
+#include "desktop_activity.h"
+#include "linux_access.h"
 #include "app/client_session_controller.h"
 #include "app/server_session_controller.h"
 #include "remote/com_apartment.h"
@@ -36,6 +38,14 @@ constexpr ULONGLONG TEMPORARY_LIFETIME_MS = 5 * 60 * 1000;
 constexpr UINT MAX_ADDRESS_LENGTH = 253;
 constexpr UINT MAX_DEVICE_ENTRY_LENGTH = 64;
 constexpr UINT MAX_RELAY_PIN_LENGTH = 128;
+constexpr COLORREF DESKTOP_BACKGROUND = RGB(241, 246, 247);
+constexpr COLORREF DESKTOP_TEXT = RGB(26, 39, 51);
+constexpr COLORREF DESKTOP_SECONDARY_TEXT = RGB(74, 90, 105);
+constexpr COLORREF DESKTOP_BORDER = RGB(207, 222, 224);
+constexpr COLORREF DESKTOP_ACTION = RGB(15, 100, 105);
+constexpr COLORREF DESKTOP_ACTION_PRESSED = RGB(9, 76, 81);
+constexpr COLORREF DESKTOP_ONLINE = RGB(13, 102, 76);
+constexpr ULONGLONG CLIPBOARD_FEEDBACK_MS = 2000;
 
 struct RDSRelaySettings
 {
@@ -62,6 +72,13 @@ struct RDSSettingsDialog
 	HINSTANCE instance;
 	RDSRelaySettings settings;
 };
+
+HFONT CreateDesktopFont(int points, int dpi, int weight)
+{
+	return CreateFontW(-MulDiv(points, dpi, 72), 0, 0, 0, weight,
+		FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
 
 template <typename Controller>
 struct RDSRoleWindow
@@ -261,10 +278,11 @@ bool CopyText(HWND owner, const std::wstring &value)
 std::wstring FormatDeviceCode(const std::wstring &code)
 {
 	std::wstring formatted;
+	const std::size_t groupSize = code.size() == 9 ? 3 : 4;
 	for (std::size_t index = 0; index < code.size(); ++index)
 	{
-		if (index != 0 && index % 4 == 0)
-			formatted += L'-';
+		if (index != 0 && index % groupSize == 0)
+			formatted += groupSize == 3 ? L' ' : L'-';
 		formatted += code[index];
 	}
 	return formatted;
@@ -299,8 +317,13 @@ private:
 	RDSDesktopWindow &operator=(const RDSDesktopWindow &) = delete;
 
 	static INT_PTR CALLBACK dialogProcedure(HWND dialog, UINT message, WPARAM word, LPARAM parameter);
-	INT_PTR handleMessage(UINT message, WPARAM word);
+	INT_PTR handleMessage(UINT message, WPARAM word, LPARAM parameter);
 	void initializeControls();
+	void initializeAppearance();
+	void updateSystemAppearance();
+	void paintBackground(HDC context) const;
+	INT_PTR colorLabel(HDC context, HWND control) const;
+	void drawButton(const DRAWITEMSTRUCT &item) const;
 	void handleCommand(WORD control, WORD notification);
 	void updateControls();
 	void setText(int control, UINT resource) const;
@@ -309,10 +332,13 @@ private:
 	void editSettings();
 	void changeMode();
 	void changePassword();
+	void copyAccessDetails();
 	void togglePasswordVisibility();
 	void stopHost();
 	void startHost();
 	void connectToDevice();
+	void editDeviceActivity();
+	void updateDeviceActivity();
 	bool ensureRelay();
 	bool hostOpen() const;
 	bool clientOpen() const;
@@ -324,11 +350,22 @@ private:
 	RDSRelaySettings m_settings;
 	std::unique_ptr<RDSHostWindow> m_host;
 	std::unique_ptr<RDSClientWindow> m_client;
+	remote::RDSDesktopActivity m_activity;
 	std::wstring m_localCode;
 	std::wstring m_localPassword;
 	ULONGLONG m_temporaryIssueTime;
 	bool m_persistent;
 	bool m_passwordVisible;
+	bool m_receiveEnabled;
+	bool m_relayPinApplied;
+	bool m_hostStartFailed;
+	HBRUSH m_canvasBrush;
+	HFONT m_headingFont;
+	HFONT m_sectionFont;
+	HFONT m_codeFont;
+	bool m_highContrast;
+	bool m_localOnline;
+	ULONGLONG m_accessCopiedUntil;
 };
 
 RDSDesktopWindow::RDSDesktopWindow(HINSTANCE instance)
@@ -337,17 +374,35 @@ RDSDesktopWindow::RDSDesktopWindow(HINSTANCE instance)
 	, m_settings()
 	, m_host()
 	, m_client()
+	, m_activity()
 	, m_localCode()
 	, m_localPassword()
 	, m_temporaryIssueTime(0)
 	, m_persistent(false)
 	, m_passwordVisible(false)
+	, m_receiveEnabled(true)
+	, m_relayPinApplied(false)
+	, m_hostStartFailed(false)
+	, m_canvasBrush(nullptr)
+	, m_headingFont(nullptr)
+	, m_sectionFont(nullptr)
+	, m_codeFont(nullptr)
+	, m_highContrast(false)
+	, m_localOnline(false)
+	, m_accessCopiedUntil(0)
 {
 }
 
 RDSDesktopWindow::~RDSDesktopWindow()
 {
 	ClearSecret(&m_localPassword);
+	for (HFONT font : {m_headingFont, m_sectionFont, m_codeFont})
+	{
+		if (font != nullptr)
+			DeleteObject(font);
+	}
+	if (m_canvasBrush != nullptr)
+		DeleteObject(m_canvasBrush);
 }
 
 int RDSDesktopWindow::run()
@@ -365,14 +420,47 @@ INT_PTR CALLBACK RDSDesktopWindow::dialogProcedure(HWND dialog, UINT message, WP
 		SetWindowLongPtrW(dialog, DWLP_USER, parameter);
 		window->m_dialog = dialog;
 		window->initializeControls();
-		return TRUE;
+		SendMessageW(dialog, DM_SETDEFID, IDC_CONNECT_REMOTE, 0);
+		SetFocus(GetDlgItem(dialog, IDC_TARGET_CODE));
+		return FALSE;
 	}
 	auto *window = reinterpret_cast<RDSDesktopWindow *>(GetWindowLongPtrW(dialog, DWLP_USER));
-	return window == nullptr ? FALSE : window->handleMessage(message, word);
+	return window == nullptr ? FALSE : window->handleMessage(message, word, parameter);
 }
 
-INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word)
+INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word, LPARAM parameter)
 {
+	if (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE)
+		updateSystemAppearance();
+	if (!m_highContrast && m_canvasBrush != nullptr)
+	{
+		if (message == WM_CTLCOLORDLG)
+			return reinterpret_cast<INT_PTR>(m_canvasBrush);
+		if (message == WM_CTLCOLORSTATIC)
+			return colorLabel(reinterpret_cast<HDC>(word), reinterpret_cast<HWND>(parameter));
+		if (message == WM_PAINT)
+		{
+			PAINTSTRUCT paint{};
+			const HDC context = BeginPaint(m_dialog, &paint);
+			paintBackground(context);
+			EndPaint(m_dialog, &paint);
+			return TRUE;
+		}
+		if (message == WM_PRINTCLIENT)
+		{
+			paintBackground(reinterpret_cast<HDC>(word));
+			return TRUE;
+		}
+	}
+	if (message == WM_DRAWITEM)
+	{
+		const auto *item = reinterpret_cast<const DRAWITEMSTRUCT *>(parameter);
+		if (item->CtlType == ODT_BUTTON)
+		{
+			drawButton(*item);
+			return TRUE;
+		}
+	}
 	if (message == WM_COMMAND && LOWORD(word) != IDCANCEL)
 	{
 		handleCommand(LOWORD(word), HIWORD(word));
@@ -388,6 +476,7 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word)
 		KillTimer(m_dialog, UI_TIMER);
 		if (clientOpen())
 			m_client->window.close();
+		updateDeviceActivity();
 		stopHost();
 		EndDialog(m_dialog, IDCANCEL);
 		return TRUE;
@@ -397,9 +486,10 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word)
 
 void RDSDesktopWindow::initializeControls()
 {
+	initializeAppearance();
+	m_activity.init(SETTINGS_PATH);
 	LoadRelaySettings(&m_settings);
-	if (!ApplyRelayPin(m_settings.pin))
-		showError(IDS_RELAY_PIN_FAILED);
+	m_relayPinApplied = ApplyRelayPin(m_settings.pin);
 	const std::wstring temporary = LoadText(m_instance, IDS_TEMPORARY);
 	const std::wstring persistent = LoadText(m_instance, IDS_PERSISTENT);
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(temporary.c_str()));
@@ -407,6 +497,7 @@ void RDSDesktopWindow::initializeControls()
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETCURSEL, 0, 0);
 	SendDlgItemMessageW(m_dialog, IDC_TARGET_CODE, EM_SETLIMITTEXT, MAX_DEVICE_ENTRY_LENGTH, 0);
 	SendDlgItemMessageW(m_dialog, IDC_TARGET_PASSWORD, EM_SETLIMITTEXT, MAX_DEVICE_ENTRY_LENGTH, 0);
+	CheckRadioButton(m_dialog, IDC_MODE_DESKTOP, IDC_MODE_FILES, IDC_MODE_DESKTOP);
 	if (remote::LoadLocalDeviceCode(&m_localCode) != ERROR_SUCCESS)
 		m_localCode.clear();
 	else
@@ -416,8 +507,136 @@ void RDSDesktopWindow::initializeControls()
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_CODE, FormatDeviceCode(m_localCode).c_str());
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, m_localPassword.c_str());
 	setText(IDC_TARGET_STATUS, IDS_TARGET_IDLE);
+	startHost();
 	updateControls();
 	SetTimer(m_dialog, UI_TIMER, UI_TIMER_INTERVAL_MS, nullptr);
+}
+
+void RDSDesktopWindow::initializeAppearance()
+{
+	m_canvasBrush = CreateSolidBrush(DESKTOP_BACKGROUND);
+	updateSystemAppearance();
+	const HDC context = GetDC(m_dialog);
+	if (context == nullptr)
+		return;
+	const int dpi = GetDeviceCaps(context, LOGPIXELSY);
+	ReleaseDC(m_dialog, context);
+	m_headingFont = CreateDesktopFont(17, dpi, FW_SEMIBOLD);
+	m_sectionFont = CreateDesktopFont(14, dpi, FW_SEMIBOLD);
+	m_codeFont = CreateDesktopFont(14, dpi, FW_NORMAL);
+	const auto setFont = [this](int control, HFONT font)
+	{
+		if (font != nullptr)
+			SendDlgItemMessageW(m_dialog, control, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+	};
+	setFont(IDC_DESKTOP_HEADING, m_headingFont);
+	setFont(IDC_LOCAL_HEADING, m_sectionFont);
+	setFont(IDC_TARGET_HEADING, m_sectionFont);
+	setFont(IDC_LOCAL_CODE, m_codeFont);
+	setFont(IDC_LOCAL_PASSWORD, m_codeFont);
+	const int fieldInset = MulDiv(9, dpi, 96);
+	for (int control : {IDC_LOCAL_CODE, IDC_LOCAL_PASSWORD, IDC_TARGET_CODE, IDC_TARGET_PASSWORD})
+		SendDlgItemMessageW(m_dialog, control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(fieldInset, fieldInset));
+}
+
+void RDSDesktopWindow::updateSystemAppearance()
+{
+	HIGHCONTRASTW settings{};
+	settings.cbSize = sizeof(settings);
+	m_highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, settings.cbSize, &settings, 0)
+		&& (settings.dwFlags & HCF_HIGHCONTRASTON) != 0;
+	RedrawWindow(m_dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void RDSDesktopWindow::paintBackground(HDC context) const
+{
+	RECT client{};
+	GetClientRect(m_dialog, &client);
+	FillRect(context, &client, m_canvasBrush);
+	const HGDIOBJ previousBrush = SelectObject(context, GetStockObject(WHITE_BRUSH));
+	const HGDIOBJ previousPen = SelectObject(context, GetStockObject(DC_PEN));
+	SetDCPenColor(context, DESKTOP_BORDER);
+	// Card bounds are in the same dialog units as the controls in the resource.
+	std::array<RECT, 2> cards{{{16, 43, 247, 236}, {260, 43, 492, 236}}};
+	RECT corners{0, 0, 8, 8};
+	MapDialogRect(m_dialog, &corners);
+	for (RECT &card : cards)
+	{
+		MapDialogRect(m_dialog, &card);
+		RoundRect(context, card.left, card.top, card.right, card.bottom, corners.right, corners.bottom);
+	}
+	SelectObject(context, previousPen);
+	SelectObject(context, previousBrush);
+}
+
+INT_PTR RDSDesktopWindow::colorLabel(HDC context, HWND control) const
+{
+	const int id = GetDlgCtrlID(control);
+	const bool onCanvas = id == IDC_DESKTOP_HEADING || id == IDC_RELAY_STATUS || id == IDC_LOCAL_STATUS;
+	const bool heading = id == IDC_DESKTOP_HEADING || id == IDC_LOCAL_HEADING || id == IDC_TARGET_HEADING;
+	const bool credential = id == IDC_LOCAL_CODE || id == IDC_LOCAL_PASSWORD;
+	COLORREF textColor = heading || credential ? DESKTOP_TEXT : DESKTOP_SECONDARY_TEXT;
+	if (id == IDC_LOCAL_STATUS && m_localOnline)
+		textColor = DESKTOP_ONLINE;
+	SetTextColor(context, textColor);
+	SetBkColor(context, onCanvas ? DESKTOP_BACKGROUND : RGB(255, 255, 255));
+	return reinterpret_cast<INT_PTR>(onCanvas ? m_canvasBrush : GetStockObject(WHITE_BRUSH));
+}
+
+void RDSDesktopWindow::drawButton(const DRAWITEMSTRUCT &item) const
+{
+	const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+	const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+	const bool primary = item.CtlID == IDC_CONNECT_REMOTE || item.CtlID == IDC_COPY_ACCESS;
+	const bool onCanvas = item.CtlID == IDC_RELAY_SETTINGS || item.CtlID == IDC_RECEIVE_REMOTE || item.CtlID == IDC_OPEN_HOST;
+	COLORREF background = disabled || pressed ? DESKTOP_BACKGROUND : RGB(255, 255, 255);
+	COLORREF ink = disabled ? RGB(97, 112, 122) : DESKTOP_TEXT;
+	COLORREF border = DESKTOP_BORDER;
+	if (primary)
+	{
+		background = disabled ? RGB(224, 234, 235) : (pressed ? DESKTOP_ACTION_PRESSED : DESKTOP_ACTION);
+		ink = disabled ? DESKTOP_SECONDARY_TEXT : RGB(255, 255, 255);
+		border = background;
+	}
+	if (m_highContrast)
+	{
+		background = GetSysColor(pressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
+		ink = GetSysColor(disabled ? COLOR_GRAYTEXT : (pressed ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT));
+		border = GetSysColor(COLOR_BTNTEXT);
+	}
+
+	const HDC context = item.hDC;
+	const int saved = SaveDC(context);
+	const RECT &bounds = item.rcItem;
+	HBRUSH backgroundBrush = GetSysColorBrush(COLOR_BTNFACE);
+	if (!m_highContrast)
+		backgroundBrush = onCanvas ? m_canvasBrush : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+	if (backgroundBrush != nullptr)
+		FillRect(context, &bounds, backgroundBrush);
+	SelectObject(context, GetStockObject(DC_BRUSH));
+	SelectObject(context, GetStockObject(DC_PEN));
+	SetDCBrushColor(context, background);
+	SetDCPenColor(context, border);
+	RECT corners{0, 0, 5, 5};
+	MapDialogRect(m_dialog, &corners);
+	RoundRect(context, bounds.left, bounds.top, bounds.right, bounds.bottom, corners.right, corners.bottom);
+
+	std::array<wchar_t, 128> label{};
+	GetWindowTextW(item.hwndItem, label.data(), static_cast<int>(label.size()));
+	const auto font = reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+	if (font != nullptr)
+		SelectObject(context, font);
+	SetBkMode(context, TRANSPARENT);
+	SetTextColor(context, ink);
+	RECT textBounds = bounds;
+	DrawTextW(context, label.data(), -1, &textBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+	if ((item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0)
+	{
+		InflateRect(&textBounds, -4, -4);
+		DrawFocusRect(context, &textBounds);
+	}
+	if (saved != 0)
+		RestoreDC(context, saved);
 }
 
 void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
@@ -426,6 +645,12 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 	{
 	case IDC_RELAY_SETTINGS:
 		editSettings();
+		break;
+	case IDC_DESKTOP_ACTIVITY:
+		editDeviceActivity();
+		break;
+	case IDC_LINUX_ACCESS:
+		remote::ShowLinuxAccessDialog(m_dialog, m_instance);
 		break;
 	case IDC_PASSWORD_MODE:
 		if (notification == CBN_SELCHANGE)
@@ -446,13 +671,14 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 		if (localPasswordAvailable() && !CopyText(m_dialog, m_localPassword))
 			showError(IDS_REVEAL_CREDENTIAL_FAILED);
 		break;
+	case IDC_COPY_ACCESS:
+		copyAccessDetails();
+		break;
 	case IDC_RECEIVE_REMOTE:
 	{
-		const bool stopReceiving = hostOpen() && m_host->window.isConnectionActive();
-		if (hostOpen())
-			stopHost();
-		if (!stopReceiving)
-			startHost();
+		m_receiveEnabled = !hostOpen() || !m_host->window.isConnectionActive();
+		stopHost();
+		startHost();
 		break;
 	}
 	case IDC_OPEN_HOST:
@@ -475,6 +701,7 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 
 void RDSDesktopWindow::updateControls()
 {
+	updateDeviceActivity();
 	const bool hostIsOpen = hostOpen();
 	const bool hostActive = hostIsOpen && m_host->window.isConnectionActive();
 	const bool registered = hostIsOpen && m_host->window.isRegistered();
@@ -484,10 +711,17 @@ void RDSDesktopWindow::updateControls()
 	const bool clientActive = clientIsOpen && m_client->window.isConnectionActive();
 	const bool credentialsAvailable = !m_localCode.empty() && !m_localPassword.empty();
 	const bool passwordAvailable = localPasswordAvailable();
+	if (m_localOnline != passwordAvailable)
+	{
+		m_localOnline = passwordAvailable;
+		InvalidateRect(GetDlgItem(m_dialog, IDC_LOCAL_STATUS), nullptr, TRUE);
+	}
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_HOST), hostIsOpen);
-	EnableWindow(GetDlgItem(m_dialog, IDC_RECEIVE_REMOTE), hostIsOpen || credentialsAvailable);
+	EnableWindow(GetDlgItem(m_dialog, IDC_RECEIVE_REMOTE),
+		hostIsOpen || (credentialsAvailable && !m_settings.address.empty() && m_relayPinApplied));
 	EnableWindow(GetDlgItem(m_dialog, IDC_SHOW_PASSWORD), passwordAvailable);
 	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_PASSWORD), passwordAvailable);
+	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_ACCESS), passwordAvailable);
 	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_CODE), !m_localCode.empty());
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_CLIENT), clientIsOpen);
 
@@ -497,11 +731,18 @@ void RDSDesktopWindow::updateControls()
 	setText(IDC_RECEIVE_REMOTE, hostActive ? IDS_RECEIVE_STOP
 		: (hostIsOpen ? IDS_RECEIVE_RESTART : IDS_RECEIVE_START));
 	setText(IDC_SHOW_PASSWORD, m_passwordVisible ? IDS_HIDE_PASSWORD : IDS_SHOW_PASSWORD);
+	setText(IDC_COPY_ACCESS, GetTickCount64() < m_accessCopiedUntil ? IDS_ACCESS_COPIED : IDS_COPY_ACCESS);
 	setText(IDC_CONNECT_REMOTE, clientIsOpen ? IDS_RECONNECT_REMOTE : IDS_CONNECT_REMOTE);
 	if (m_localCode.empty())
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_CODE_FAILED);
 	else if (m_localPassword.empty())
 		setText(IDC_LOCAL_STATUS, IDS_LOAD_PASSWORD_FAILED);
+	else if (!m_relayPinApplied)
+		setText(IDC_LOCAL_STATUS, IDS_RELAY_PIN_FAILED);
+	else if (m_settings.address.empty())
+		setText(IDC_LOCAL_STATUS, IDS_LOCAL_NEEDS_RELAY);
+	else if (m_receiveEnabled && m_hostStartFailed)
+		setText(IDC_LOCAL_STATUS, IDS_LOCAL_WINDOW_FAILED);
 	else if (!hostIsOpen)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
 	else if (consumed)
@@ -521,7 +762,8 @@ void RDSDesktopWindow::updateControls()
 void RDSDesktopWindow::setText(int control, UINT resource) const
 {
 	const std::wstring text = LoadText(m_instance, resource);
-	SetDlgItemTextW(m_dialog, control, text.c_str());
+	if (ReadControl(m_dialog, control) != text)
+		SetDlgItemTextW(m_dialog, control, text.c_str());
 }
 
 void RDSDesktopWindow::showError(UINT resource) const
@@ -551,7 +793,8 @@ void RDSDesktopWindow::editSettings()
 	{
 		return;
 	}
-	if ((hostOpen() || clientOpen()) && !confirm(IDS_SETTINGS_CLOSE_SESSIONS))
+	if (((hostOpen() && m_host->controller.hasActiveSessions())
+		|| (clientOpen() && m_client->window.isConnectionActive())) && !confirm(IDS_SETTINGS_CLOSE_SESSIONS))
 		return;
 	if (!SaveRelaySettings(dialog.settings))
 	{
@@ -562,8 +805,8 @@ void RDSDesktopWindow::editSettings()
 		m_client->window.close();
 	stopHost();
 	m_settings = std::move(dialog.settings);
-	if (!ApplyRelayPin(m_settings.pin))
-		showError(IDS_RELAY_PIN_FAILED);
+	m_relayPinApplied = ApplyRelayPin(m_settings.pin);
+	startHost();
 }
 
 void RDSDesktopWindow::changeMode()
@@ -571,7 +814,7 @@ void RDSDesktopWindow::changeMode()
 	const bool persistent = SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_GETCURSEL, 0, 0) == 1;
 	if (persistent == m_persistent)
 		return;
-	if (hostOpen() && !confirm(IDS_REPLACE_CREDENTIAL))
+	if (hostOpen() && m_host->controller.hasActiveSessions() && !confirm(IDS_REPLACE_CREDENTIAL))
 	{
 		SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETCURSEL, m_persistent ? 1 : 0, 0);
 		return;
@@ -600,12 +843,12 @@ void RDSDesktopWindow::changeMode()
 	ClearSecret(&m_localPassword);
 	m_localPassword = std::move(password);
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, m_localPassword.c_str());
+	startHost();
 }
 
 void RDSDesktopWindow::changePassword()
 {
-	const bool reopen = hostOpen();
-	if (reopen && !confirm(IDS_REPLACE_CREDENTIAL))
+	if (hostOpen() && m_host->controller.hasActiveSessions() && !confirm(IDS_REPLACE_CREDENTIAL))
 		return;
 	std::wstring password;
 	int result = remote::GenerateDeviceAccessPassword(m_persistent, &password);
@@ -624,8 +867,7 @@ void RDSDesktopWindow::changePassword()
 	ClearSecret(&m_localPassword);
 	m_localPassword = std::move(password);
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, m_localPassword.c_str());
-	if (reopen)
-		startHost();
+	startHost();
 }
 
 void RDSDesktopWindow::togglePasswordVisibility()
@@ -636,6 +878,21 @@ void RDSDesktopWindow::togglePasswordVisibility()
 	InvalidateRect(password, nullptr, TRUE);
 }
 
+void RDSDesktopWindow::copyAccessDetails()
+{
+	if (!localPasswordAvailable())
+		return;
+	std::wstring access = LoadText(m_instance, IDS_COPY_DEVICE_LABEL) + L" "
+		+ FormatDeviceCode(m_localCode) + L"\r\n" + LoadText(m_instance, IDS_COPY_PASSWORD_LABEL) + L" ";
+	access += m_localPassword;
+	const bool copied = CopyText(m_dialog, access);
+	ClearSecret(&access);
+	if (copied)
+		m_accessCopiedUntil = GetTickCount64() + CLIPBOARD_FEEDBACK_MS;
+	else
+		showError(IDS_REVEAL_CREDENTIAL_FAILED);
+}
+
 void RDSDesktopWindow::stopHost()
 {
 	if (hostOpen())
@@ -644,11 +901,11 @@ void RDSDesktopWindow::stopHost()
 
 void RDSDesktopWindow::startHost()
 {
-	if (!ensureRelay())
-		return;
-	if (m_localCode.empty() || m_localPassword.empty())
+	m_hostStartFailed = false;
+	m_accessCopiedUntil = 0;
+	if (!m_receiveEnabled || m_settings.address.empty() || !m_relayPinApplied
+		|| m_localCode.empty() || m_localPassword.empty())
 	{
-		showError(m_localCode.empty() ? IDS_LOCAL_CODE_FAILED : IDS_LOAD_PASSWORD_FAILED);
 		return;
 	}
 	// Keep a previously live temporary code from being reactivated after closing its window.
@@ -659,7 +916,6 @@ void RDSDesktopWindow::startHost()
 		{
 			ClearSecret(&m_localPassword);
 			SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, L"");
-			showError(IDS_LOAD_PASSWORD_FAILED);
 			return;
 		}
 		SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, m_localPassword.c_str());
@@ -681,7 +937,7 @@ void RDSDesktopWindow::startHost()
 	if (result != ERROR_SUCCESS)
 	{
 		stopHost();
-		showError(IDS_LOCAL_WINDOW_FAILED);
+		m_hostStartFailed = true;
 		return;
 	}
 	m_temporaryIssueTime = m_persistent ? 0 : GetTickCount64();
@@ -712,10 +968,13 @@ void RDSDesktopWindow::connectToDevice()
 	}
 	if (clientOpen())
 		m_client->window.close();
+	updateDeviceActivity();
+	const bool fileOnly = IsDlgButtonChecked(m_dialog, IDC_MODE_FILES) == BST_CHECKED;
+	m_activity.beginConnection({targetCode, fileOnly});
 	m_client = std::make_unique<RDSClientWindow>(remote::RDSRelayRole::ClientRelayRole);
 	m_client->window.setOwnerWindow(m_dialog);
 	int result = m_client->window.configureDeviceAccess(m_settings.address, m_settings.port,
-		relayToken, bindingKey, targetCode, false);
+		relayToken, bindingKey, targetCode, false, fileOnly);
 	ClearSecret(&relayToken);
 	ClearSecret(&bindingKey);
 	SetDlgItemTextW(m_dialog, IDC_TARGET_PASSWORD, L"");
@@ -730,11 +989,33 @@ void RDSDesktopWindow::connectToDevice()
 	}
 }
 
+void RDSDesktopWindow::editDeviceActivity()
+{
+	const remote::RDSRecentTarget candidate{NormalizeDeviceCode(ReadControl(m_dialog, IDC_TARGET_CODE)),
+		IsDlgButtonChecked(m_dialog, IDC_MODE_FILES) == BST_CHECKED};
+	remote::RDSRecentTarget selected{};
+	if (m_activity.pickTarget(m_dialog, m_instance, candidate, &selected))
+	{
+		SetDlgItemTextW(m_dialog, IDC_TARGET_CODE, FormatDeviceCode(selected.code).c_str());
+		SetDlgItemTextW(m_dialog, IDC_TARGET_PASSWORD, L"");
+		CheckRadioButton(m_dialog, IDC_MODE_DESKTOP, IDC_MODE_FILES, selected.files ? IDC_MODE_FILES : IDC_MODE_DESKTOP);
+		SetFocus(GetDlgItem(m_dialog, IDC_TARGET_PASSWORD));
+	}
+}
+
+void RDSDesktopWindow::updateDeviceActivity()
+{
+	m_activity.updateConnection(clientOpen() && m_client->window.isConnectionActive(),
+		m_client && m_client->window.hasAuthenticatedSession(), m_client && m_client->window.didAuthenticateSession());
+}
+
 bool RDSDesktopWindow::ensureRelay()
 {
 	if (m_settings.address.empty())
 		editSettings();
-	return !m_settings.address.empty();
+	if (!m_relayPinApplied)
+		showError(IDS_RELAY_PIN_FAILED);
+	return m_relayPinApplied && !m_settings.address.empty();
 }
 
 bool RDSDesktopWindow::hostOpen() const

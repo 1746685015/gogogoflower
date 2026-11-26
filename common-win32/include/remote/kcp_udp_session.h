@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "remote/aead_codec.h"
+#include "remote/connection_counters.h"
 #include "remote/data_offer.h"
 #include "remote/kcp_adapter.h"
 
@@ -46,6 +47,7 @@ struct RDSKcpUdpSessionConfiguration
 struct RDSKcpUdpSessionMetrics
 {
 	RDSKcpUdpSessionMetrics();
+	std::uint64_t estimatedSendQueueMilliseconds() const;
 
 	RDSKcpUdpSessionState state;
 	int lastError;
@@ -85,6 +87,7 @@ public:
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
 	RDSKcpUdpSessionMetrics metrics() const;
+	RDSConnectionCounters connectionCounters() const;
 
 private:
 	class RDSKcpUdpSessionData;

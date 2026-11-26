@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <set>
 #include <string>
@@ -27,6 +28,8 @@
 namespace
 {
 constexpr std::array<std::uint8_t, 8> BACKUP_MAGIC = {'R', 'D', 'S', 'B', 'A', 'K', '1', 0};
+constexpr std::array<std::uint8_t, 8> FOLDER_MAGIC = {'R', 'D', 'S', 'B', 'A', 'K', '2', 0};
+constexpr std::uint16_t DIRECTORY_ENTRY = 0x8000U;
 constexpr std::uint32_t MAXIMUM_BACKUP_FILES = 100000;
 constexpr std::size_t MAXIMUM_RELATIVE_PATH_BYTES = 4096;
 constexpr std::size_t ARCHIVE_HEADER_SIZE = 8 + 4 + 8;
@@ -95,6 +98,7 @@ struct RDSBackupEntry
 	std::wstring relativePath;
 	std::uint64_t size;
 	remote::RDSSha256Digest sha256;
+	bool directory;
 };
 
 void WriteUint16(std::uint16_t value, std::uint8_t *destination)
@@ -210,7 +214,7 @@ bool WideToUtf8(const std::wstring &value, std::vector<std::uint8_t> *encoded)
 		nullptr) == required;
 }
 
-bool IsSafeRelativePath(const std::vector<std::uint8_t> &encoded)
+bool DecodeRelativePath(const std::vector<std::uint8_t> &encoded, std::wstring *path)
 {
 	if (encoded.empty() || encoded.size() > MAXIMUM_RELATIVE_PATH_BYTES || encoded.back() == '/' || encoded.back() == '\\')
 		return false;
@@ -218,15 +222,16 @@ bool IsSafeRelativePath(const std::vector<std::uint8_t> &encoded)
 		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), nullptr, 0);
 	if (length <= 0)
 		return false;
-	std::wstring path(static_cast<std::size_t>(length), L'\0');
+	path->resize(static_cast<std::size_t>(length));
 	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), path.data(), length) == length
-		&& remote::IsSafeRemoteRelativePath(path, false);
+		reinterpret_cast<const char *>(encoded.data()), static_cast<int>(encoded.size()), path->data(), length) == length
+		&& remote::IsSafeRemoteRelativePath(*path, false);
 }
 
 HRESULT CollectEntries(
 	const std::wstring &root,
 	const std::wstring &relative,
+	bool includeDirectories,
 	const std::atomic<bool> *cancelRequested,
 	std::vector<RDSBackupEntry> *entries,
 	std::uint64_t *totalBytes)
@@ -236,6 +241,8 @@ HRESULT CollectEntries(
 	if (cancelRequested != nullptr && cancelRequested->load())
 		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	const std::wstring directory = relative.empty() ? root : root + L"\\" + relative;
+	if (!remote::HasSafePathComponents(directory, false))
+		return E_ACCESSDENIED;
 	WIN32_FIND_DATAW data = {};
 	HANDLE searchValue = FindFirstFileW((directory + L"\\*").c_str(), &data);
 	if (searchValue == INVALID_HANDLE_VALUE)
@@ -246,29 +253,33 @@ HRESULT CollectEntries(
 		if (cancelRequested != nullptr && cancelRequested->load())
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		const std::wstring name = data.cFileName;
-		if (name == L"." || name == L"..")
+		if (name == L"." || name == L".." || _wcsicmp(name.c_str(), L".rds-transfer") == 0)
 			continue;
 		if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 			continue;
 		const std::wstring childRelative = relative.empty() ? name : relative + L"\\" + name;
-		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		const bool directoryEntry = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		if (!directoryEntry || includeDirectories)
 		{
-			const HRESULT result = CollectEntries(root, childRelative, cancelRequested, entries, totalBytes);
+			if (entries->size() >= MAXIMUM_BACKUP_FILES)
+				return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
+			RDSBackupEntry entry{};
+			entry.fullPath = root + L"\\" + childRelative;
+			entry.relativePath = childRelative;
+			entry.directory = directoryEntry;
+			if (!entry.directory)
+				entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32U) | data.nFileSizeLow;
+			if ((std::numeric_limits<std::uint64_t>::max)() - *totalBytes < entry.size)
+				return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
+			*totalBytes += entry.size;
+			entries->push_back(std::move(entry));
+		}
+		if (directoryEntry)
+		{
+			const HRESULT result = CollectEntries(root, childRelative, includeDirectories, cancelRequested, entries, totalBytes);
 			if (FAILED(result))
 				return result;
-			continue;
 		}
-		if (entries->size() >= MAXIMUM_BACKUP_FILES)
-			return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
-		RDSBackupEntry entry;
-		entry.fullPath = root + L"\\" + childRelative;
-		entry.relativePath = childRelative;
-		entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32U)
-			| data.nFileSizeLow;
-		if ((std::numeric_limits<std::uint64_t>::max)() - *totalBytes < entry.size)
-			return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
-		*totalBytes += entry.size;
-		entries->push_back(entry);
 	} while (FindNextFileW(search.get(), &data));
 	const DWORD error = GetLastError();
 	return error == ERROR_NO_MORE_FILES ? S_OK : HRESULT_FROM_WIN32(error);
@@ -324,7 +335,7 @@ HRESULT InspectBackupScope(
 		return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
 	std::vector<RDSBackupEntry> entries;
 	std::uint64_t totalBytes = 0;
-	const HRESULT result = CollectEntries(sourceDirectory, L"", cancelRequested, &entries, &totalBytes);
+	const HRESULT result = CollectEntries(sourceDirectory, L"", false, cancelRequested, &entries, &totalBytes);
 	if (FAILED(result))
 		return result;
 	summary->fileCount = static_cast<std::uint32_t>(entries.size());
@@ -332,9 +343,10 @@ HRESULT InspectBackupScope(
 	return S_OK;
 }
 
-HRESULT CreateBackupArchive(
+static HRESULT WriteArchive(
 	const std::wstring &sourceDirectory,
 	const std::wstring &archivePath,
+	bool includeDirectories,
 	const std::atomic<bool> *cancelRequested,
 	RDSBackupSummary *summary)
 {
@@ -348,7 +360,7 @@ HRESULT CreateBackupArchive(
 	}
 	std::vector<RDSBackupEntry> entries;
 	std::uint64_t totalBytes = 0;
-	HRESULT result = CollectEntries(sourceDirectory, L"", cancelRequested, &entries, &totalBytes);
+	HRESULT result = CollectEntries(sourceDirectory, L"", includeDirectories, cancelRequested, &entries, &totalBytes);
 	if (FAILED(result))
 		return result;
 	std::wstring canonicalArchive;
@@ -364,6 +376,13 @@ HRESULT CreateBackupArchive(
 		totalBytes -= entry.size;
 		return true;
 	}), entries.end());
+	if (includeDirectories)
+	{
+		std::sort(entries.begin(), entries.end(), [](const RDSBackupEntry &lhs, const RDSBackupEntry &rhs)
+		{
+			return lhs.relativePath < rhs.relativePath;
+		});
+	}
 	GUID stagingId = {};
 	wchar_t suffix[40] = {};
 	if (FAILED(CoCreateGuid(&stagingId)) || StringFromGUID2(stagingId, suffix, 40) == 0)
@@ -380,7 +399,8 @@ HRESULT CreateBackupArchive(
 	if (archive.get() == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
 	std::array<std::uint8_t, ARCHIVE_HEADER_SIZE> header = {};
-	std::copy(BACKUP_MAGIC.begin(), BACKUP_MAGIC.end(), header.begin());
+	const auto &magic = includeDirectories ? FOLDER_MAGIC : BACKUP_MAGIC;
+	std::copy(magic.begin(), magic.end(), header.begin());
 	WriteUint32(static_cast<std::uint32_t>(entries.size()), header.data() + 8);
 	WriteUint64(totalBytes, header.data() + 12);
 	result = WriteAll(archive.get(), header.data(), header.size());
@@ -388,27 +408,41 @@ HRESULT CreateBackupArchive(
 	{
 		if (FAILED(result))
 			break;
-		std::uint64_t measuredSize = 0;
-		result = ComputeFileSha256(entry.fullPath, cancelRequested, &entry.sha256, &measuredSize);
-		if (FAILED(result) || measuredSize != entry.size)
+		if (cancelRequested != nullptr && cancelRequested->load())
 		{
-			result = FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+			result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 			break;
 		}
+		if (!entry.directory)
+		{
+			if (!HasSafePathComponents(entry.fullPath, false))
+			{
+				result = E_ACCESSDENIED;
+				break;
+			}
+			std::uint64_t measuredSize = 0;
+			result = ComputeFileSha256(entry.fullPath, cancelRequested, &entry.sha256, &measuredSize);
+			if (FAILED(result) || measuredSize != entry.size)
+			{
+				result = FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+				break;
+			}
+		}
 		std::vector<std::uint8_t> name;
-		if (!WideToUtf8(entry.relativePath, &name) || !IsSafeRelativePath(name))
+		if (!IsSafeRemoteRelativePath(entry.relativePath, false)
+			|| !WideToUtf8(entry.relativePath, &name) || name.size() > MAXIMUM_RELATIVE_PATH_BYTES)
 		{
 			result = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
 			break;
 		}
 		std::array<std::uint8_t, ENTRY_HEADER_SIZE> entryHeader = {};
-		WriteUint16(static_cast<std::uint16_t>(name.size()), entryHeader.data());
+		WriteUint16(static_cast<std::uint16_t>(name.size()) | (entry.directory ? DIRECTORY_ENTRY : 0U), entryHeader.data());
 		WriteUint64(entry.size, entryHeader.data() + 2);
 		std::copy(entry.sha256.begin(), entry.sha256.end(), entryHeader.begin() + 10);
 		result = WriteAll(archive.get(), entryHeader.data(), entryHeader.size());
 		if (SUCCEEDED(result))
 			result = WriteAll(archive.get(), name.data(), name.size());
-		if (SUCCEEDED(result))
+		if (SUCCEEDED(result) && !entry.directory)
 			result = CopyFileToArchive(entry, archive.get(), cancelRequested);
 	}
 	if (SUCCEEDED(result) && !FlushFileBuffers(archive.get()))
@@ -434,8 +468,23 @@ HRESULT CreateBackupArchive(
 	return S_OK;
 }
 
-HRESULT InspectBackupArchive(
+HRESULT CreateBackupArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
+	const std::atomic<bool> *cancelRequested, RDSBackupSummary *summary)
+{
+	return WriteArchive(sourceDirectory, archivePath, false, cancelRequested, summary);
+}
+
+HRESULT CreateFolderArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
+	const std::atomic<bool> *cancelRequested)
+{
+	RDSBackupSummary summary;
+	return WriteArchive(sourceDirectory, archivePath, true, cancelRequested, &summary);
+}
+
+static HRESULT ReadArchive(
 	const std::wstring &archivePath,
+	const std::wstring &stagingRoot,
+	const std::atomic<bool> *cancelRequested,
 	RDSBackupSummary *summary)
 {
 	if (archivePath.empty() || summary == nullptr)
@@ -452,7 +501,8 @@ HRESULT InspectBackupArchive(
 		return HRESULT_FROM_WIN32(GetLastError());
 	std::array<std::uint8_t, ARCHIVE_HEADER_SIZE> header = {};
 	HRESULT result = ReadAll(archive.get(), header.data(), header.size());
-	if (FAILED(result) || !std::equal(BACKUP_MAGIC.begin(), BACKUP_MAGIC.end(), header.begin()))
+	const auto &magic = stagingRoot.empty() ? BACKUP_MAGIC : FOLDER_MAGIC;
+	if (FAILED(result) || !std::equal(magic.begin(), magic.end(), header.begin()))
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	const std::uint32_t fileCount = ReadUint32(header.data() + 8);
 	const std::uint64_t contentBytes = ReadUint64(header.data() + 12);
@@ -462,19 +512,42 @@ HRESULT InspectBackupArchive(
 	std::set<std::vector<std::uint8_t>> names;
 	for (std::uint32_t index = 0; index < fileCount; ++index)
 	{
+		if (cancelRequested != nullptr && cancelRequested->load())
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		std::array<std::uint8_t, ENTRY_HEADER_SIZE> entryHeader = {};
 		result = ReadAll(archive.get(), entryHeader.data(), entryHeader.size());
 		if (FAILED(result))
 			return result;
-		const std::size_t nameSize = ReadUint16(entryHeader.data());
+		const std::uint16_t entryFlags = ReadUint16(entryHeader.data());
+		const bool directory = (entryFlags & DIRECTORY_ENTRY) != 0;
+		const std::size_t nameSize = entryFlags & ~DIRECTORY_ENTRY;
 		const std::uint64_t fileSize = ReadUint64(entryHeader.data() + 2);
-		std::vector<std::uint8_t> name(nameSize);
-		if (nameSize == 0 || nameSize > MAXIMUM_RELATIVE_PATH_BYTES
-			|| FAILED(ReadAll(archive.get(), name.data(), name.size()))
-			|| !IsSafeRelativePath(name) || !names.insert(name).second)
+		if (nameSize == 0 || nameSize > MAXIMUM_RELATIVE_PATH_BYTES || (directory && (fileSize || stagingRoot.empty())))
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		std::vector<std::uint8_t> name(nameSize);
+		std::wstring relativePath;
+		if (FAILED(ReadAll(archive.get(), name.data(), name.size()))
+			|| !DecodeRelativePath(name, &relativePath) || !names.insert(name).second)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		RDSScopedHandle output;
+		if (!stagingRoot.empty())
+		{
+			std::wstring outputPath;
+			if (!ResolveRemotePath(stagingRoot, relativePath, false, &outputPath))
+				return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+			// Parent directories are explicit archive entries and precede their contents.
+			if (directory)
+			{
+				if (!CreateDirectoryW(outputPath.c_str(), nullptr))
+					return HRESULT_FROM_WIN32(GetLastError());
+				continue;
+			}
+			output.reset(CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+			if (output.get() == INVALID_HANDLE_VALUE)
+				return HRESULT_FROM_WIN32(GetLastError());
+		}
 		remote::RDSSha256Digest measuredDigest{};
-		result = CopyAndHashFileRange(archive.get(), INVALID_HANDLE_VALUE, fileSize, nullptr, &measuredDigest);
+		result = CopyAndHashFileRange(archive.get(), output.get(), fileSize, cancelRequested, &measuredDigest);
 		if (FAILED(result))
 			return result;
 		if (!std::equal(measuredDigest.begin(), measuredDigest.end(), entryHeader.begin() + 10))
@@ -491,5 +564,55 @@ HRESULT InspectBackupArchive(
 	summary->fileCount = fileCount;
 	summary->contentBytes = contentBytes;
 	return S_OK;
+}
+
+HRESULT InspectBackupArchive(const std::wstring &archivePath, RDSBackupSummary *summary)
+{
+	return ReadArchive(archivePath, L"", nullptr, summary);
+}
+
+static HRESULT CommitRestoredFolder(const std::filesystem::path &staging, const std::wstring &destination,
+	const std::atomic<bool> *cancelRequested)
+{
+	DWORD error = ERROR_GEN_FAILURE;
+	for (DWORD attempt = 0; attempt < 7; ++attempt)
+	{
+		if (cancelRequested != nullptr && cancelRequested->load())
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		if (MoveFileExW(staging.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+			return S_OK;
+		error = GetLastError();
+		if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)
+			|| GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES)
+		{
+			break;
+		}
+		// Another local reader may hold a just-created child across the atomic directory rename.
+		Sleep(40U * (attempt + 1U));
+	}
+	return HRESULT_FROM_WIN32(error);
+}
+
+HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring &destination,
+	const std::atomic<bool> *cancelRequested)
+{
+	GUID identifier{};
+	wchar_t suffix[40]{};
+	if (FAILED(CoCreateGuid(&identifier)) || StringFromGUID2(identifier, suffix, 40) == 0)
+		return E_FAIL;
+	const auto parent = std::filesystem::path(destination).parent_path();
+	const auto staging = parent / (std::wstring(L".rds-folder-") + suffix);
+	if (!CreateDirectoryW(staging.c_str(), nullptr))
+		return HRESULT_FROM_WIN32(GetLastError());
+	RDSBackupSummary summary;
+	HRESULT result = ReadArchive(archivePath, staging.wstring(), cancelRequested, &summary);
+	if (SUCCEEDED(result))
+		result = CommitRestoredFolder(staging, destination, cancelRequested);
+	if (FAILED(result))
+	{
+		std::error_code error;
+		std::filesystem::remove_all(staging, error);
+	}
+	return result;
 }
 }

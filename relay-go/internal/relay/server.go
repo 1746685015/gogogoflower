@@ -104,7 +104,7 @@ type endpoint struct {
 	helloComplete   bool
 	helloRole       string
 	capabilities    uint64
-	rdpBackend      byte // Set under the Client endpoint routeMutex and retained during transport restart.
+	sessionBackend  atomic.Uint32
 	maximumPayload  uint32
 	forwardMutex    sync.Mutex
 	forwardQueue    *forwardQueue
@@ -492,7 +492,8 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 		server.sendError(currentEndpoint, message.RequestID, "ROLE_MISMATCH", "only a server HELLO role can register")
 		return errCloseRequested
 	}
-	if currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
+	if currentEndpoint.capabilities&capabilityBackendFiles == 0 &&
+		currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
 		server.sendError(
 			currentEndpoint,
 			message.RequestID,
@@ -560,7 +561,8 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		server.sendPairFailed(currentEndpoint, message.RequestID, "ROLE_MISMATCH", "only a client HELLO role can connect")
 		return errCloseRequested
 	}
-	if currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
+	filesOnly := requestsFilesOnly(currentEndpoint.capabilities)
+	if !filesOnly && currentEndpoint.capabilities&server.requiredTransportCapability() == 0 {
 		server.sendPairFailed(
 			currentEndpoint,
 			message.RequestID,
@@ -600,13 +602,25 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 	var useKCP bool
 	var rdpBackend byte
 	errIncompatible := errors.New("paired endpoints do not share a data transport")
-	errBackend := errors.New("endpoints do not share an allowed RDP backend")
+	errBackend := errors.New("endpoints do not share an allowed desktop backend")
+	errFiles := errors.New("the requested host does not support remote file sessions")
 	sessionID, _, err := server.sessions.PairWithValidator(credential.value, currentEndpoint.id, func(serverID uint64) error {
 		serverValue, exists := server.endpoints.Load(serverID)
 		if !exists {
 			return session.ErrNotFound
 		}
 		serverEndpoint = serverValue.(*endpoint)
+		if filesOnly {
+			if serverEndpoint.capabilities&capabilityBackendFiles == 0 {
+				return errFiles
+			}
+			rdpBackend = rdpBackendFiles
+			currentEndpoint.sessionBackend.Store(uint32(rdpBackend))
+			return nil
+		}
+		if requestsFilesOnly(serverEndpoint.capabilities) {
+			return errBackend
+		}
 		common := currentEndpoint.capabilities & serverEndpoint.capabilities & server.requiredTransportCapability()
 		if common == 0 {
 			return errIncompatible
@@ -623,10 +637,12 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 				return errBackend
 			}
 		}
+		// Publish the selected mode before the manager exposes the session to the Host.
+		currentEndpoint.sessionBackend.Store(uint32(rdpBackend))
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, errBackend) {
+		if errors.Is(err, errBackend) || errors.Is(err, errFiles) {
 			server.sendPairFailed(currentEndpoint, message.RequestID, "INCOMPATIBLE_BACKEND", err.Error())
 			return nil
 		}
@@ -650,7 +666,6 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 
 	currentEndpoint.known = true
 	currentEndpoint.sessionAdmitted = true
-	currentEndpoint.rdpBackend = rdpBackend
 	currentEndpoint.paired.Store(true)
 	serverEndpoint.paired.Store(true)
 	if err := serverEndpoint.connection.SetReadDeadline(time.Now().Add(server.config.IdleTimeout)); err != nil {
@@ -680,6 +695,20 @@ func (server *Server) requiredTransportCapability() uint64 {
 	return capabilityTLSTCPFallback
 }
 
+func isFileSessionMessage(messageType protocol.MessageType) bool {
+	switch messageType {
+	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
+		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify,
+		protocol.TypeFileCancel, protocol.TypeFileListRequest, protocol.TypeFileListResult,
+		protocol.TypeFilePullRequest, protocol.TypeTaskError, protocol.TypeKeyCommit,
+		protocol.TypeKeyReveal, protocol.TypeKeyConfirmation, protocol.TypeKeyReject,
+		protocol.TypeStreaming:
+		return true
+	default:
+		return false
+	}
+}
+
 func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protocol.Message) error {
 	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
 	if !exists {
@@ -702,6 +731,10 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 	}
 	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session was replaced or closed")
+		return nil
+	}
+	if clientEndpoint.sessionBackend.Load() == uint32(rdpBackendFiles) && !isFileSessionMessage(message.Type) {
+		server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "message is unavailable in a remote file session")
 		return nil
 	}
 	if err := server.enqueueForward(peerEndpoint, currentEndpoint, clientEndpoint, message); err != nil {
@@ -744,6 +777,10 @@ func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message 
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "restart session was already replaced")
 		return nil
 	}
+	if clientEndpoint.sessionBackend.Load() == uint32(rdpBackendFiles) {
+		server.sendError(currentEndpoint, message.RequestID, "NOT_AUTHORIZED", "a remote file session has no desktop transport to restart")
+		return nil
+	}
 	needed := capabilityTLSTCPFallback | capabilityTransportRestart
 	if currentEndpoint.capabilities&peerEndpoint.capabilities&needed != needed {
 		server.sendError(currentEndpoint, message.RequestID, "INCOMPATIBLE_CAPABILITY", "both endpoints must permit TLS restart")
@@ -777,7 +814,7 @@ func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message 
 			return err
 		}
 	}
-	pair := pairResponse(message.RequestID, newSessionID, clientEndpoint.rdpBackend)
+	pair := pairResponse(message.RequestID, newSessionID, byte(clientEndpoint.sessionBackend.Load()))
 	for _, receiver := range []*endpoint{currentEndpoint, peerEndpoint} {
 		if err := receiver.send(server.config, pair); err != nil {
 			clientEndpoint.close()

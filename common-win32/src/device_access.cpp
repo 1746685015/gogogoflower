@@ -13,6 +13,7 @@
 #include <wincred.h>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -20,13 +21,24 @@
 
 namespace
 {
-constexpr std::size_t DEVICE_CODE_LENGTH = 20;
-constexpr std::size_t TEMPORARY_PASSWORD_LENGTH = 16;
-constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 24;
+constexpr std::size_t NUMERIC_DEVICE_CODE_LENGTH = 9;
+constexpr std::size_t LEGACY_DEVICE_CODE_LENGTH = 20;
+constexpr std::uint64_t FIRST_DEVICE_NUMBER = 100000000;
+constexpr std::uint64_t DEVICE_NUMBER_COUNT = 900000000;
+constexpr std::size_t TEMPORARY_PASSWORD_LENGTH = 13;
+constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 16;
+constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH = 24;
 constexpr wchar_t PASSWORD_ALPHABET[] = L"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 static_assert(std::size(PASSWORD_ALPHABET) == 33);
 constexpr wchar_t HEX_ALPHABET[] = L"0123456789abcdef";
 constexpr wchar_t PASSWORD_TARGET[] = L"RemoteDesktopCourseProject/DeviceAccess";
+
+enum class RDSDeviceCodeFormat
+{
+	InvalidDeviceCodeFormat,
+	LegacyDeviceCodeFormat,
+	NumericDeviceCodeFormat
+};
 
 int HexDigit(wchar_t character)
 {
@@ -44,24 +56,51 @@ bool IsSeparator(wchar_t character)
 	return character == L' ' || character == L'-';
 }
 
-bool NormalizeDeviceCode(const std::wstring &code, std::string *normalized)
+RDSDeviceCodeFormat NormalizeDeviceCode(const std::wstring &code, std::string *normalized)
 {
 	if (code.size() > 64)
-		return false;
+		return RDSDeviceCodeFormat::InvalidDeviceCodeFormat;
+	bool decimal = true;
 	for (wchar_t character : code)
 	{
 		if (IsSeparator(character))
 			continue;
 		const int digit = HexDigit(character);
 		if (digit < 0)
-			return false;
+			return RDSDeviceCodeFormat::InvalidDeviceCodeFormat;
+		decimal = decimal && digit < 10;
 		normalized->push_back(static_cast<char>(HEX_ALPHABET[digit]));
 	}
-	return normalized->size() == DEVICE_CODE_LENGTH;
+	if (normalized->size() == LEGACY_DEVICE_CODE_LENGTH)
+		return RDSDeviceCodeFormat::LegacyDeviceCodeFormat;
+	if (normalized->size() == NUMERIC_DEVICE_CODE_LENGTH && decimal)
+		return RDSDeviceCodeFormat::NumericDeviceCodeFormat;
+	return RDSDeviceCodeFormat::InvalidDeviceCodeFormat;
+}
+
+bool FormatNumericDeviceCode(const std::wstring &fingerprint, std::string *code)
+{
+	if (fingerprint.size() != remote::SHA256_DIGEST_SIZE * 2U)
+		return false;
+	std::uint64_t number = 0;
+	for (wchar_t character : fingerprint)
+	{
+		const int digit = HexDigit(character);
+		if (digit < 0)
+			return false;
+		number = (number * 16U + static_cast<std::uint64_t>(digit)) % DEVICE_NUMBER_COUNT;
+	}
+	*code = std::to_string(FIRST_DEVICE_NUMBER + number);
+	return true;
+}
+
+bool IsPersistentPasswordLength(std::size_t length)
+{
+	return length == PERSISTENT_PASSWORD_LENGTH || length == LEGACY_PERSISTENT_PASSWORD_LENGTH;
 }
 
 bool NormalizePassword(
-	const std::wstring &password, std::array<std::uint8_t, PERSISTENT_PASSWORD_LENGTH> *key,
+	const std::wstring &password, std::array<std::uint8_t, LEGACY_PERSISTENT_PASSWORD_LENGTH> *key,
 	std::size_t *length)
 {
 	*length = 0;
@@ -77,7 +116,8 @@ bool NormalizePassword(
 			return false;
 		(*key)[(*length)++] = static_cast<std::uint8_t>(character);
 	}
-	return *length == TEMPORARY_PASSWORD_LENGTH || *length == PERSISTENT_PASSWORD_LENGTH;
+	// A v1 temporary password has the same length as a newly generated persistent password.
+	return *length == TEMPORARY_PASSWORD_LENGTH || IsPersistentPasswordLength(*length);
 }
 
 void FormatDigest(const remote::RDSSha256Digest &digest, std::wstring *output)
@@ -99,10 +139,12 @@ int LoadLocalDeviceCode(std::wstring *code)
 		return ERROR_INVALID_PARAMETER;
 	RDSDeviceIdentityPublicKey key{};
 	std::wstring fingerprint;
+	std::string numericCode;
 	if (LoadDeviceIdentityPublicKey(&key) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
-		|| FormatDeviceIdentityFingerprint(key, &fingerprint) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+		|| FormatDeviceIdentityFingerprint(key, &fingerprint) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+		|| !FormatNumericDeviceCode(fingerprint, &numericCode))
 		return ERROR_GEN_FAILURE;
-	*code = fingerprint.substr(0, DEVICE_CODE_LENGTH);
+	code->assign(numericCode.begin(), numericCode.end());
 	return ERROR_SUCCESS;
 }
 
@@ -110,8 +152,14 @@ bool DeviceCodeMatchesFingerprint(const std::wstring &code, const std::wstring &
 {
 	std::string normalized;
 	std::string actual;
-	return fingerprint.size() == SHA256_DIGEST_SIZE * 2U && NormalizeDeviceCode(code, &normalized)
-		&& NormalizeDeviceCode(fingerprint.substr(0, DEVICE_CODE_LENGTH), &actual) && actual == normalized;
+	const auto format = NormalizeDeviceCode(code, &normalized);
+	if (format == RDSDeviceCodeFormat::NumericDeviceCodeFormat)
+		return FormatNumericDeviceCode(fingerprint, &actual) && actual == normalized;
+	return format == RDSDeviceCodeFormat::LegacyDeviceCodeFormat
+		&& fingerprint.size() == SHA256_DIGEST_SIZE * 2U
+		&& NormalizeDeviceCode(fingerprint.substr(0, LEGACY_DEVICE_CODE_LENGTH), &actual)
+			== RDSDeviceCodeFormat::LegacyDeviceCodeFormat
+		&& actual == normalized;
 }
 
 int GenerateDeviceAccessPassword(bool persistent, std::wstring *password)
@@ -140,14 +188,16 @@ int LoadPersistentDevicePassword(std::wstring *password)
 	if (!CredReadW(PASSWORD_TARGET, CRED_TYPE_GENERIC, 0, &credential))
 		return static_cast<int>(GetLastError());
 	int result = ERROR_INVALID_DATA;
+	const std::size_t storedLength = credential->CredentialBlobSize / sizeof(wchar_t);
 	if (credential->CredentialBlob != nullptr
-		&& credential->CredentialBlobSize == PERSISTENT_PASSWORD_LENGTH * sizeof(wchar_t))
+		&& credential->CredentialBlobSize == storedLength * sizeof(wchar_t)
+		&& IsPersistentPasswordLength(storedLength))
 	{
 		std::wstring stored(
-			reinterpret_cast<const wchar_t *>(credential->CredentialBlob), PERSISTENT_PASSWORD_LENGTH);
-		std::array<std::uint8_t, PERSISTENT_PASSWORD_LENGTH> key{};
+			reinterpret_cast<const wchar_t *>(credential->CredentialBlob), storedLength);
+		std::array<std::uint8_t, LEGACY_PERSISTENT_PASSWORD_LENGTH> key{};
 		std::size_t length = 0;
-		if (NormalizePassword(stored, &key, &length) && length == PERSISTENT_PASSWORD_LENGTH)
+		if (NormalizePassword(stored, &key, &length) && length == storedLength)
 		{
 			if (!password->empty())
 				SecureZeroMemory(password->data(), password->size() * sizeof(wchar_t));
@@ -164,11 +214,11 @@ int LoadPersistentDevicePassword(std::wstring *password)
 
 int SavePersistentDevicePassword(const std::wstring &password)
 {
-	if (password.size() != PERSISTENT_PASSWORD_LENGTH)
+	if (!IsPersistentPasswordLength(password.size()))
 		return ERROR_INVALID_PARAMETER;
-	std::array<std::uint8_t, PERSISTENT_PASSWORD_LENGTH> key{};
+	std::array<std::uint8_t, LEGACY_PERSISTENT_PASSWORD_LENGTH> key{};
 	std::size_t length = 0;
-	const bool valid = NormalizePassword(password, &key, &length) && length == PERSISTENT_PASSWORD_LENGTH;
+	const bool valid = NormalizePassword(password, &key, &length) && length == password.size();
 	SecureZeroMemory(key.data(), key.size());
 	if (!valid)
 		return ERROR_INVALID_PARAMETER;
@@ -188,17 +238,19 @@ int DeriveDeviceAccessCredentials(
 	if (relayToken == nullptr || bindingKey == nullptr || relayToken == bindingKey)
 		return ERROR_INVALID_PARAMETER;
 	std::string normalized;
-	if (!NormalizeDeviceCode(code, &normalized))
+	const auto format = NormalizeDeviceCode(code, &normalized);
+	if (format == RDSDeviceCodeFormat::InvalidDeviceCodeFormat)
 		return ERROR_INVALID_PARAMETER;
-	std::array<std::uint8_t, PERSISTENT_PASSWORD_LENGTH> key{};
+	std::array<std::uint8_t, LEGACY_PERSISTENT_PASSWORD_LENGTH> key{};
 	std::size_t length = 0;
 	if (!NormalizePassword(password, &key, &length))
 	{
 		SecureZeroMemory(key.data(), key.size());
 		return ERROR_INVALID_PARAMETER;
 	}
-	const std::string routeContext = "rds/device-access/relay/v1/" + normalized;
-	const std::string bindingContext = "rds/device-access/peer/v1/" + normalized;
+	const bool legacy = format == RDSDeviceCodeFormat::LegacyDeviceCodeFormat;
+	const std::string routeContext = (legacy ? "rds/device-access/relay/v1/" : "rds/device-access/relay/v2/") + normalized;
+	const std::string bindingContext = (legacy ? "rds/device-access/peer/v1/" : "rds/device-access/peer/v2/") + normalized;
 	RDSSha256Digest route{};
 	RDSSha256Digest binding{};
 	const bool derived = ComputeHmacSha256(key.data(), length,

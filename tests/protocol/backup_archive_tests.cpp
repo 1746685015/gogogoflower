@@ -55,6 +55,35 @@ void Cleanup(
 	DeleteFileW(archive.c_str());
 	DeleteFileW((archive + L".part").c_str());
 }
+
+bool TestFolderRoundTrip(const std::wstring &source, const std::wstring &archive, const std::wstring &destination)
+{
+	const auto sourceTree = std::filesystem::path(source);
+	const auto targetTree = std::filesystem::path(destination);
+	const std::wstring second = archive + L".again";
+	std::error_code error;
+	std::filesystem::create_directory(sourceTree / L"empty", error);
+	if (error)
+		return false;
+	std::atomic<bool> cancelRequested(false);
+	const bool verified = SUCCEEDED(remote::CreateFolderArchive(source, archive, &cancelRequested))
+		&& SUCCEEDED(remote::CreateFolderArchive(source, second, &cancelRequested))
+		&& std::filesystem::file_size(archive, error) == std::filesystem::file_size(second, error)
+		&& !error && SUCCEEDED(remote::RestoreFolderArchive(archive, destination, &cancelRequested))
+		&& std::filesystem::is_directory(targetTree / L"empty", error) && !error
+		&& FAILED(remote::RestoreFolderArchive(archive, destination, &cancelRequested));
+	std::ifstream file(targetTree / L"nested" / L"second.txt", std::ios::binary);
+	const std::string contents{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	file.close();
+	DeleteFileW((targetTree / L"nested" / L"second.txt").c_str());
+	DeleteFileW((targetTree / L"first.txt").c_str());
+	RemoveDirectoryW((targetTree / L"nested").c_str());
+	RemoveDirectoryW((targetTree / L"empty").c_str());
+	RemoveDirectoryW(targetTree.c_str());
+	RemoveDirectoryW((sourceTree / L"empty").c_str());
+	DeleteFileW(second.c_str());
+	return verified && contents == "second-value";
+}
 }
 
 int main()
@@ -127,8 +156,9 @@ int main()
 	rejected = rejected && remote::CreateBackupArchive(root, archive + L".cancelled", &cancelRequested, &created)
 		== HRESULT_FROM_WIN32(ERROR_CANCELLED)
 		&& GetFileAttributesW((archive + L".cancelled.part").c_str()) == INVALID_FILE_ATTRIBUTES;
+	const bool restoredFolder = TestFolderRoundTrip(root, archive, root + L"-restored");
 	Cleanup(root, nested, archive);
-	if (!valid || !rejected || !excludesOutput)
+	if (!valid || !rejected || !excludesOutput || !restoredFolder)
 	{
 		std::cerr << "Backup archive round-trip failed.\n";
 		return 4;

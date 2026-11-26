@@ -21,6 +21,7 @@ constexpr std::size_t TASK_SHA256_SIZE = 32;
 constexpr std::size_t TASK_MAXIMUM_COMMAND_BYTES = 4096;
 constexpr std::size_t TASK_MAXIMUM_TEXT_BYTES = 16U * 1024U;
 constexpr std::size_t TASK_MAXIMUM_FILE_NAME_BYTES = 1024;
+constexpr std::size_t TASK_MAXIMUM_FILE_FOLDER_BYTES = 4096;
 constexpr std::size_t TASK_MAXIMUM_FILE_CHUNK_BYTES = 48U * 1024U;
 constexpr std::uint32_t TASK_DEFAULT_COMMAND_TIMEOUT_SECONDS = 30;
 constexpr std::uint32_t TASK_MAXIMUM_COMMAND_TIMEOUT_SECONDS = 300;
@@ -67,6 +68,13 @@ struct RDSCommandResult
 	std::int32_t exitCode;
 };
 
+enum class RDSFileOfferKind : std::uint8_t
+{
+	LegacyFileOfferKind = 0,
+	ManagedFileOfferKind,
+	FolderFileOfferKind
+};
+
 struct RDSFileOffer
 {
 	RDSFileOffer();
@@ -74,6 +82,9 @@ struct RDSFileOffer
 	std::wstring fileName;
 	std::uint64_t fileSize;
 	RDSSha256Digest sha256;
+	RDSFileOfferKind kind;
+	std::wstring scope;
+	std::wstring folder;
 };
 
 struct RDSFileChunk

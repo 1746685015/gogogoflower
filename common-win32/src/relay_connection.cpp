@@ -10,6 +10,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -62,6 +63,8 @@ std::uint64_t BackendCapabilities(remote::RDSRdpBackendPolicy policy)
 	case RDSRdpBackendPolicy::AutomaticRdpBackendPolicy:
 		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_DIRECT
 			| remote::HELLO_CAPABILITY_BACKEND_LOOPBACK;
+	case RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy:
+		return remote::HELLO_CAPABILITY_BACKEND_AGREEMENT | remote::HELLO_CAPABILITY_BACKEND_FILES;
 	default:
 		return 0;
 	}
@@ -69,7 +72,7 @@ std::uint64_t BackendCapabilities(remote::RDSRdpBackendPolicy policy)
 
 bool GetPairedBackend(
 	const std::vector<std::uint8_t> &payload,
-	remote::RDSRdpBackendPolicy policy,
+	remote::RDSRdpBackendPolicy policy, bool allowFileServer,
 	std::uint64_t negotiatedCapabilities,
 	remote::RDSRdpBackend *backend)
 {
@@ -77,6 +80,8 @@ bool GetPairedBackend(
 	using remote::RDSRdpBackendPolicy;
 	if (payload.empty())
 	{
+		if (policy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+			return false;
 		// Older peers keep the explicitly configured backend on a legacy pair.
 		switch (policy)
 		{
@@ -96,8 +101,12 @@ bool GetPairedBackend(
 		return false;
 	const auto selected = static_cast<RDSRdpBackend>(payload[0]);
 	const std::uint64_t needed = selected == RDSRdpBackend::DirectRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_DIRECT
-		: selected == RDSRdpBackend::LoopbackRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_LOOPBACK : 0;
-	if (needed == 0 || (negotiatedCapabilities & BackendCapabilities(policy) & needed) == 0)
+		: selected == RDSRdpBackend::LoopbackRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_LOOPBACK
+		: selected == RDSRdpBackend::FilesOnlyRdpBackend ? remote::HELLO_CAPABILITY_BACKEND_FILES : 0;
+	std::uint64_t supported = BackendCapabilities(policy);
+	if (allowFileServer && supported != 0)
+		supported |= remote::HELLO_CAPABILITY_BACKEND_FILES;
+	if (needed == 0 || (negotiatedCapabilities & supported & needed) == 0)
 		return false;
 	*backend = selected;
 	return true;
@@ -401,6 +410,7 @@ public:
 		bool monitorLiveness);
 	void stop();
 	bool isRunning() const;
+	RDSConnectionCounters tcpCounters() const;
 	void setDataObserver(
 		const RDSRelaySessionId &sessionId,
 		IRDSRelayDataObserver *observer);
@@ -545,6 +555,30 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_controlObserver(nullptr)
 	, m_taskObserver(nullptr)
 {
+}
+
+RDSConnectionCounters RDSRelayConnection::RDSRelayConnectionData::tcpCounters() const
+{
+	RDSConnectionCounters counters;
+	std::lock_guard<std::mutex> lock(m_socketMutex);
+	if (m_socket == INVALID_SOCKET)
+		return counters;
+	counters.transport = RDSConnectionTransport::TlsConnectionTransport;
+	ULONG version = 0;
+	TCP_INFO_v0 stats{};
+	DWORD received = 0;
+	if (WSAIoctl(m_socket, SIO_TCP_INFO, &version, sizeof(version), &stats, sizeof(stats),
+		&received, nullptr, nullptr) != 0 || received != sizeof(stats))
+	{
+		return counters;
+	}
+	counters.rttMilliseconds = stats.RttUs == 0 ? -1 : static_cast<int>((stats.RttUs + 999ULL) / 1000ULL);
+	counters.hasByteCounters = true;
+	counters.uploadBytes = stats.BytesOut;
+	counters.downloadBytes = stats.BytesIn;
+	counters.lossNumerator = stats.BytesRetrans;
+	counters.lossDenominator = stats.BytesOut;
+	return counters;
 }
 
 RDSRelayConnection::RDSRelayConnectionData::~RDSRelayConnectionData()
@@ -890,7 +924,8 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 					RDSRelayEventType::StatusRelayEventType,
 					L"Negotiating Relay application protocol and capabilities...");
 				result = sendHandshake();
-				ClearSensitiveString(&m_token);
+				if (m_backendPolicy != RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+					ClearSensitiveString(&m_token);
 			}
 		}
 	}
@@ -1052,6 +1087,8 @@ int RDSRelayConnection::RDSRelayConnectionData::sendHandshake()
 	const int helloResult = sendHello();
 	if (helloResult != ERROR_SUCCESS)
 		return helloResult;
+	if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+		return ERROR_SUCCESS;
 	const RDSRelayMessageType messageType = m_role == RDSRelayRole::ServerRelayRole
 		? RDSRelayMessageType::RegisterRelayMessageType
 		: RDSRelayMessageType::ConnectRelayMessageType;
@@ -1073,11 +1110,14 @@ int RDSRelayConnection::RDSRelayConnectionData::sendHello()
 	RDSRelayFrame frame;
 	frame.type = RDSRelayMessageType::HelloRelayMessageType;
 	frame.requestId = m_nextRequestId++;
+	std::uint64_t backends = BackendCapabilities(m_backendPolicy);
+	if (m_role == RDSRelayRole::ServerRelayRole && m_monitorLiveness && backends != 0)
+		backends |= HELLO_CAPABILITY_BACKEND_FILES;
 	if (EncodeHelloRequest(
 		m_role == RDSRelayRole::ServerRelayRole,
 		utf8Nonce,
 		RELAY_DEFAULT_MAXIMUM_PAYLOAD,
-		TransportCapabilities(m_transportMode) | BackendCapabilities(m_backendPolicy),
+		TransportCapabilities(m_transportMode) | backends,
 		&frame.payload) != RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
 	{
 		ClearSensitiveUtf8String(&utf8Nonce);
@@ -1244,6 +1284,17 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			m_role == RDSRelayRole::ServerRelayRole
 				? L"Registering the Server pairing token..."
 				: L"Authenticating the Client pairing token...");
+		if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+		{
+			if ((m_negotiatedCapabilities & HELLO_CAPABILITY_BACKEND_FILES) == 0)
+			{
+				notify(RDSRelayEventType::ErrorRelayEventType, L"The Relay needs an update for file-only connections.");
+				return WSAEPROTONOSUPPORT;
+			}
+			const int result = sendPairingCredential(RDSRelayMessageType::ConnectRelayMessageType, m_token);
+			ClearSensitiveString(&m_token);
+			return result;
+		}
 		break;
 	}
 	case RDSRelayMessageType::RegisterOkRelayMessageType:
@@ -1270,7 +1321,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		const bool isTlsRestart = m_pendingTlsSessions.erase(frame.sessionId) != 0;
 		RDSRdpBackend backend = RDSRdpBackend::UnspecifiedRdpBackend;
 		if (frame.sessionId == RDSRelaySessionId()
-			|| !GetPairedBackend(frame.payload, m_backendPolicy, m_negotiatedCapabilities, &backend))
+			|| !GetPairedBackend(frame.payload, m_backendPolicy, m_role == RDSRelayRole::ServerRelayRole && m_monitorLiveness,
+				m_negotiatedCapabilities, &backend))
 			return WSAEPROTONOSUPPORT;
 		if (m_role == RDSRelayRole::ClientRelayRole && m_paired.load() && !isTlsRestart)
 			return WSAEPROTONOSUPPORT;
@@ -1283,6 +1335,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			message += L" RDP backend: Loopback.";
 		else if (backend == RDSRdpBackend::DirectRdpBackend)
 			message += L" RDP backend: Direct COM.";
+		else if (backend == RDSRdpBackend::FilesOnlyRdpBackend)
+			message += L" File-only session.";
 		completeStage(
 			RDSRelayConnectionStage::PairedRelayConnectionStage,
 			RDSRelayEventType::PairedRelayEventType,
@@ -1649,6 +1703,11 @@ void RDSRelayConnection::stop()
 bool RDSRelayConnection::isRunning() const
 {
 	return m_data->isRunning();
+}
+
+RDSConnectionCounters RDSRelayConnection::tcpCounters() const
+{
+	return m_data->tcpCounters();
 }
 
 void RDSRelayConnection::setDataObserver(

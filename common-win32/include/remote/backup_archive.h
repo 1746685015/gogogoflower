@@ -40,6 +40,10 @@ HRESULT CreateBackupArchive(
 HRESULT InspectBackupArchive(
 	const std::wstring &archivePath,
 	RDSBackupSummary *summary);
+HRESULT CreateFolderArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
+	const std::atomic<bool> *cancelRequested);
+HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring &destination,
+	const std::atomic<bool> *cancelRequested);
 }
 
 #endif // REMOTE_BACKUP_ARCHIVE_H_

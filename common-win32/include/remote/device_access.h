@@ -15,10 +15,12 @@
 
 namespace remote
 {
+// Numeric display codes are routing aliases. Device signatures still use the full fingerprint.
 int LoadLocalDeviceCode(std::wstring *code);
 int GenerateDeviceAccessPassword(bool persistent, std::wstring *password);
 int LoadPersistentDevicePassword(std::wstring *password);
 int SavePersistentDevicePassword(const std::wstring &password);
+// Preserve v1 derivation when connecting to devices that advertise the previous hexadecimal code.
 int DeriveDeviceAccessCredentials(
 	const std::wstring &code, const std::wstring &password,
 	std::wstring *relayToken, std::wstring *bindingKey);

@@ -26,10 +26,17 @@ bool ResolveRemotePath(
 	const std::wstring &relativePath,
 	bool allowEmpty,
 	std::wstring *resolved);
+bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf);
+std::wstring FileDirectoryScope(const std::wstring &root);
+bool IsFileDirectoryScope(const std::wstring &value);
+constexpr wchar_t MANAGED_FILE_LIST_PREFIX[] = L"RDS2\n";
+constexpr wchar_t MANAGED_FILE_PULL_PREFIX[] = L"RDS2\n";
 HRESULT BuildRemoteDirectoryListing(
 	const std::wstring &directory,
 	const std::wstring &relativePath,
 	std::wstring *listing);
+HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstring &relativePath,
+	const std::wstring &after, std::wstring *listing);
 }
 
 #endif // REMOTE_REMOTE_FILE_BROWSER_H_

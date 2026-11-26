@@ -7,6 +7,8 @@
  */
 
 #include "remote/relay_app_window.h"
+#include "remote/remote_files_panel.h"
+#include "remote/task_protocol.h"
 
 #include <windows.h>
 #include <VersionHelpers.h>
@@ -27,6 +29,8 @@
 #include <vector>
 
 #include "remote/com_apartment.h"
+#include "remote/connection_details.h"
+#include "remote/connection_details_ids.h"
 #include "remote/device_access.h"
 #include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
@@ -54,6 +58,7 @@ constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int SUBMIT_COMMAND_ID = 1003;
 constexpr int COMMAND_EDIT_ID = 1004;
 constexpr int FULLSCREEN_CONTROL_ID = 1005;
+constexpr int CONNECTION_DETAILS_CONTROL_ID = 1006;
 constexpr int FULLSCREEN_SHORTCUT_ID = 1;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
@@ -326,8 +331,10 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_registeredRelayPort(0)
 	, m_deviceAccessToken()
 	, m_deviceAccessPersistent(false)
+	, m_fileOnly(false)
 	, m_temporaryAccessConsumed(false)
 	, m_deviceAccessEnabledAt()
+	, m_remoteFiles()
 {
 	m_connection.setDataOfferObserver(this);
 	m_connection.setInvitationObserver(this);
@@ -388,6 +395,16 @@ bool RDSRelayAppWindow::isTemporaryAccessConsumed() const
 	return m_temporaryAccessConsumed;
 }
 
+bool RDSRelayAppWindow::hasAuthenticatedSession() const
+{
+	return m_authenticatedSession;
+}
+
+bool RDSRelayAppWindow::didAuthenticateSession() const
+{
+	return m_didAuthenticateSession;
+}
+
 std::wstring RDSRelayAppWindow::status() const
 {
 	return isOpen() ? WindowText(m_statusLabel) : std::wstring{};
@@ -395,13 +412,13 @@ std::wstring RDSRelayAppWindow::status() const
 
 int RDSRelayAppWindow::configureDeviceAccess(
 	const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
-	const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent)
+	const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent, bool fileOnly)
 {
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	RDSSha256Digest binding{};
 	if (isOpen() || m_controller == nullptr || address.empty() || port == 0
 		|| !IsValidPairingToken(relayToken) || (!server && expectedId.empty())
-		|| (persistent && !server)
+		|| (persistent && !server) || (fileOnly && server)
 		|| !DecodeDeviceAccessBinding(bindingKey, &binding) || binding == RDSSha256Digest{})
 	{
 		SecureZeroMemory(binding.data(), binding.size());
@@ -409,9 +426,12 @@ int RDSRelayAppWindow::configureDeviceAccess(
 	}
 	SecureZeroMemory(m_deviceAccessToken.data(), m_deviceAccessToken.size() * sizeof(wchar_t));
 	m_deviceAccessToken = relayToken;
+	m_fileQueueKey = fileOnly ? address + L"\n" + std::to_wstring(port) + L"\n" + expectedId : L"";
 	m_registeredRelayAddress = address;
 	m_registeredRelayPort = port;
 	m_deviceAccessPersistent = persistent;
+	m_fileOnly = fileOnly;
+	m_didAuthenticateSession = false;
 	m_temporaryAccessConsumed = false;
 	m_deviceAccessEnabledAt = std::chrono::steady_clock::now();
 	m_registrationRecoveryEnabled = server;
@@ -439,7 +459,7 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 	if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 		return static_cast<int>(GetLastError());
 
-	const wchar_t *title = m_role == RDSRelayRole::ServerRelayRole
+	const wchar_t *title = m_fileOnly ? L"远程文件" : m_role == RDSRelayRole::ServerRelayRole
 		? L"Remote Desktop Server"
 		: L"Remote Desktop Client";
 	m_window = CreateWindowExW(
@@ -465,7 +485,7 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		m_dpi = GetDeviceCaps(deviceContext, LOGPIXELSX);
 		ReleaseDC(m_window, deviceContext);
 	}
-	if (!createControls() || !createApplicationMenu())
+	if (!createControls() || (!m_fileOnly && !createApplicationMenu()))
 	{
 		const DWORD error = GetLastError();
 		close();
@@ -480,6 +500,11 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 			return static_cast<int>(result);
 		}
 	}
+	if (m_fileOnly && !createRemoteFilesPanel())
+	{
+		close();
+		return ERROR_GEN_FAILURE;
+	}
 	if (!m_deviceAccessToken.empty())
 	{
 		for (HWND control : {m_addressLabel, m_addressEdit, m_portLabel, m_portEdit, m_keyLabel, m_keyEdit})
@@ -490,7 +515,8 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 	}
 	const std::wstring privilegeLabel = !m_privilegeStatusKnown ? L"Privilege status unknown"
 		: m_isElevated ? L"Administrator" : L"Standard privileges";
-	SetWindowTextW(m_window, (std::wstring(title) + L" [" + privilegeLabel + L"]").c_str());
+	if (!m_fileOnly)
+		SetWindowTextW(m_window, (std::wstring(title) + L" [" + privilegeLabel + L"]").c_str());
 	appendLog(L"Current process privilege level: " + privilegeLabel + L".");
 
 	ShowWindow(m_window, showCommand);
@@ -643,6 +669,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			submitCommand();
 		else if (command == FULLSCREEN_CONTROL_ID)
 			toggleFullscreen();
+		else if (command == CONNECTION_DETAILS_CONTROL_ID)
+			showConnectionDetails();
 		else if (command == SEND_FILE_MENU_ID)
 			offerFile();
 		else if (command == REQUEST_DIAGNOSTICS_MENU_ID)
@@ -815,6 +843,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			DestroyWindow(m_window);
 		return 0;
 	case WM_DESTROY:
+		if (m_connectionDetails)
+			m_connectionDetails->close();
 		updateFullscreenShortcut(false);
 		if (m_fullscreen)
 		{
@@ -923,6 +953,17 @@ bool RDSRelayAppWindow::createControls()
 		if (m_fullscreenButton == nullptr)
 			return false;
 		ApplyDefaultFont(m_fullscreenButton);
+	}
+	if (m_ownerWindow != nullptr && !m_fileOnly)
+	{
+		std::array<wchar_t, 128> label{};
+		LoadStringW(m_instance, IDS_METRICS_OPEN, label.data(), static_cast<int>(label.size()));
+		m_detailsButton = CreateWindowExW(0, L"BUTTON", label.data(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONNECTION_DETAILS_CONTROL_ID)),
+			m_instance, nullptr);
+		if (m_detailsButton == nullptr)
+			return false;
+		ApplyDefaultFont(m_detailsButton);
 	}
 
 	const std::array<HWND, 14> controls = {
@@ -1142,8 +1183,69 @@ bool RDSRelayAppWindow::createApplicationMenu()
 	return true;
 }
 
+bool RDSRelayAppWindow::createRemoteFilesPanel()
+{
+	for (HWND control : {m_connectButton, m_statusLabel, m_controlButton, m_commandLabel, m_commandEdit,
+		m_commandButton, m_logEdit})
+	{
+		ShowWindow(control, SW_HIDE);
+	}
+	SetWindowTextW(m_sessionHost, L"");
+	RDSRemoteFileActions actions{};
+	actions.browse = [this](const std::wstring &path, std::wstring *status)
+	{
+		return m_controller->performApplicationAction(RDSApplicationAction::BrowseRemoteFilesApplicationAction, path, status);
+	};
+	actions.download = [this](const std::wstring &path, std::wstring *status)
+	{
+		return m_controller->performApplicationAction(RDSApplicationAction::DownloadRemoteFileApplicationAction, path, status);
+	};
+	actions.send = [this](const std::wstring &path, std::wstring *status)
+	{
+		return m_controller->offerFile(path, status);
+	};
+	actions.cancel = [this](std::wstring *status)
+	{
+		return m_controller->performApplicationAction(RDSApplicationAction::CancelFileTasksApplicationAction, L"", status);
+	};
+	actions.beginJob = [this](const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status)
+	{
+		return m_controller->beginFileJob(job, requestId, status);
+	};
+	actions.progress = [this]() { return m_controller->fileProgress(); };
+	actions.details = [this]() { showConnectionDetails(); };
+	actions.disconnect = [this]()
+	{
+		PostMessageW(m_window, WM_CLOSE, 0, 0);
+	};
+	m_remoteFiles = std::make_unique<RDSRemoteFilesPanel>();
+	return m_remoteFiles->init(m_sessionHost, m_fileQueueKey, std::move(actions));
+}
+
+void RDSRelayAppWindow::showConnectionDetails()
+{
+	if (m_controller == nullptr || m_window == nullptr)
+		return;
+	if (!m_connectionDetails)
+		m_connectionDetails = std::make_unique<RDSConnectionDetails>();
+	std::function<HWND()> surface;
+	if (isManagedViewer())
+		surface = [this]() { return m_controller->viewerSurface(); };
+	m_connectionDetails->show(m_window, m_instance, [this]()
+	{
+		const auto data = m_controller->kcpCounters();
+		return data.transport == RDSConnectionTransport::KcpConnectionTransport ? data : m_connection.tcpCounters();
+	}, std::move(surface));
+}
+
 void RDSRelayAppWindow::layoutControls(int width, int height)
 {
+	if (m_remoteFiles)
+	{
+		MoveWindow(m_sessionHost, 0, 0, width, height, TRUE);
+		m_remoteFiles->resize();
+		return;
+	}
 	if (m_addressLabel == nullptr)
 		return;
 	if (m_fullscreen)
@@ -1177,6 +1279,8 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 		buttonWidth, editHeight, TRUE);
 	if (m_fullscreenButton != nullptr)
 		MoveWindow(m_fullscreenButton, margin + buttonWidth + margin, margin, scaled(100), editHeight, TRUE);
+	if (m_detailsButton != nullptr)
+		MoveWindow(m_detailsButton, (std::max)(margin, width - margin - scaled(106)), margin, scaled(106), editHeight, TRUE);
 
 	const int statusY = (managedAccess ? margin : editY) + editHeight + margin;
 	const bool showControlButton = m_controller != nullptr
@@ -1257,6 +1361,11 @@ void RDSRelayAppWindow::layoutFullscreen(int width, int height)
 	const int exitWidth = scaled(160);
 	MoveWindow(m_fullscreenButton, (std::max)(0, width - exitWidth - scaled(8)), scaled(3),
 		exitWidth, scaled(25), TRUE);
+	if (m_detailsButton != nullptr)
+	{
+		MoveWindow(m_detailsButton, (std::max)(0, width - exitWidth - scaled(122)), scaled(3),
+			scaled(106), scaled(25), TRUE);
+	}
 	const int sessionHeight = (std::max)(0, height - stripHeight);
 	MoveWindow(m_sessionHost, 0, stripHeight, width, sessionHeight, TRUE);
 	if (m_controller != nullptr)
@@ -1265,7 +1374,7 @@ void RDSRelayAppWindow::layoutFullscreen(int width, int height)
 
 bool RDSRelayAppWindow::isManagedViewer() const
 {
-	return m_ownerWindow != nullptr && m_role == RDSRelayRole::ClientRelayRole && !m_deviceAccessToken.empty();
+	return m_ownerWindow != nullptr && m_role == RDSRelayRole::ClientRelayRole && !m_deviceAccessToken.empty() && !m_fileOnly;
 }
 
 void RDSRelayAppWindow::toggleFullscreen()
@@ -1414,6 +1523,8 @@ void RDSRelayAppWindow::connectToRelay()
 		port = static_cast<std::uint16_t>(parsedPort);
 	}
 
+	if (m_fileOnly)
+		backendPolicy = RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy;
 	std::wstring token = managedAccess ? m_deviceAccessToken : WindowText(m_keyEdit);
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	int result = ERROR_SUCCESS;
@@ -1440,6 +1551,13 @@ void RDSRelayAppWindow::connectToRelay()
 		{
 			disconnectFromRelay();
 			setStatus(L"Could not restart Relay registration. Check local settings and register again.");
+			return;
+		}
+		if (managedAccess && server)
+		{
+			const std::wstring status = HresultMessage(L"Device registration could not start", HRESULT_FROM_WIN32(result));
+			appendLog(status);
+			setStatus(status);
 			return;
 		}
 		MessageBoxW(
@@ -1489,7 +1607,10 @@ void RDSRelayAppWindow::stopRelaySession()
 	m_stoppingSession = true;
 	const bool wasActive = m_connectionActive;
 	m_connectionActive = false;
+	m_authenticatedSession = false;
 	m_registered = false;
+	if (m_remoteFiles)
+		m_remoteFiles->setReady(false, false);
 	if (m_window != nullptr)
 		KillTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID);
 	if (m_controller != nullptr)
@@ -1646,7 +1767,11 @@ void RDSRelayAppWindow::restartWithElevation()
 void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 {
 	appendLog(FormatRelayEvent(event));
-	setStatus(event.message);
+	if (m_fileOnly && event.errorCode == WSAEPROTONOSUPPORT)
+		setStatus(L"中继或对方客户端需要更新后才能使用远程文件。");
+	else if (!m_fileOnly || (event.stage != RDSRelayConnectionStage::ClosingRelayConnectionStage
+		&& event.stage != RDSRelayConnectionStage::ClosedRelayConnectionStage))
+		setStatus(event.message);
 	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
 	{
 		m_registered = true;
@@ -1710,6 +1835,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	{
 		if (m_controller == nullptr)
 			return;
+		m_authenticatedSession = false;
+		if (m_remoteFiles)
+			m_remoteFiles->setReady(false, false);
 		const bool controllerDisconnected = m_controller->onParticipantDisconnected(event.sessionId);
 		stopViewerPresentation();
 		if (event.type == RDSRelayEventType::SessionResetRelayEventType && m_controlButton != nullptr)
@@ -1838,13 +1966,46 @@ void RDSRelayAppWindow::handleTaskMessage(
 		&status);
 	if (FAILED(result))
 	{
-		appendLog(HresultMessage(L"Task message", result));
+		const std::wstring error = HresultMessage(L"Task message", result);
+		appendLog(error);
+		if (m_remoteFiles && messageType == RDSRelayMessageType::FileListResultRelayMessageType)
+			m_remoteFiles->requestFailed(error);
 		return;
 	}
 	if (!status.empty())
 	{
 		appendLog(status);
 		setStatus(status);
+	}
+	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
+		&& m_role == RDSRelayRole::ClientRelayRole)
+	{
+		m_authenticatedSession = true;
+		m_didAuthenticateSession = true;
+	}
+	if (result == S_OK && m_remoteFiles)
+	{
+		if (messageType == RDSRelayMessageType::StreamingRelayMessageType)
+		{
+			m_remoteFiles->setReady(true, m_controller->supportsManagedFiles());
+		}
+		else if (messageType == RDSRelayMessageType::FileListResultRelayMessageType)
+		{
+			std::wstring listing;
+			if (DecodeTaskText(payload, &listing) == RDSTaskDecodeResult::SuccessTaskDecodeResult)
+				m_remoteFiles->showListing(listing);
+		}
+		else if (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
+			&& requestId != m_controller->fileProgress().requestId)
+		{
+			m_remoteFiles->requestFailed(status);
+		}
+	}
+	if (m_remoteFiles && (messageType == RDSRelayMessageType::FileVerifyRelayMessageType
+		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType
+		|| messageType == RDSRelayMessageType::TaskErrorRelayMessageType))
+	{
+		m_remoteFiles->tick();
 	}
 	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
 		&& isManagedViewer() && !m_viewerStreaming)
@@ -1870,6 +2031,8 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 	const HRESULT result = m_controller->updateControlLease(
 		&status,
 		&nextButtonLabel);
+	if (m_remoteFiles)
+		m_remoteFiles->tick();
 	if (result == S_FALSE)
 		return;
 	if (status.empty() && FAILED(result))
@@ -2358,6 +2521,8 @@ void RDSRelayAppWindow::setConnectionControlsEnabled(bool enabled)
 void RDSRelayAppWindow::setStatus(const std::wstring &status)
 {
 	SetWindowTextW(m_statusLabel, status.c_str());
+	if (m_remoteFiles)
+		m_remoteFiles->setStatus(status);
 }
 
 int RDSRelayAppWindow::scaled(int value) const

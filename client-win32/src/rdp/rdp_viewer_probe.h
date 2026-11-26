@@ -40,6 +40,7 @@ public:
 	void resize(int width, int height);
 	void disconnect();
 	bool isConnected() const;
+	HWND surfaceWindow() const;
 	RDSViewerConnectionState connectionState() const;
 	HRESULT lastConnectionError() const;
 

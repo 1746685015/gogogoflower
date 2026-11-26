@@ -13,10 +13,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <cwchar>
+#include <filesystem>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "remote/crypto_hash.h"
+#include "remote/device_identity.h"
 #include "remote/file_transfer.h"
 
 namespace
@@ -31,6 +35,75 @@ bool ContainsControlCharacter(const std::wstring &value)
 
 namespace remote
 {
+bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf)
+{
+	std::wstring canonical;
+	if (!CanonicalRemoteRoot(path, &canonical))
+		return false;
+	const std::filesystem::path safePath(canonical);
+	auto prefix = safePath.root_path();
+	const auto relative = safePath.relative_path();
+	for (auto component = relative.begin(); component != relative.end(); ++component)
+	{
+		if (!IsSafeTransferFileName(component->wstring()))
+			return false;
+		prefix /= *component;
+		const DWORD attributes = GetFileAttributesW(prefix.c_str());
+		const bool leaf = std::next(component) == relative.end();
+		if (attributes == INVALID_FILE_ATTRIBUTES)
+			return leaf && allowMissingLeaf && GetLastError() == ERROR_FILE_NOT_FOUND;
+		if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (!leaf && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0))
+			return false;
+	}
+	return true;
+}
+
+bool IsFileDirectoryScope(const std::wstring &value)
+{
+	return value.size() == 64 && value.find_first_not_of(L"0123456789abcdef") == std::wstring::npos;
+}
+
+std::wstring FileDirectoryScope(const std::wstring &root)
+{
+	if (root.empty() || !HasSafePathComponents(root, false))
+		return {};
+	const HANDLE folder = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (folder == INVALID_HANDLE_VALUE)
+		return {};
+	BY_HANDLE_FILE_INFORMATION info{};
+	const bool read = GetFileInformationByHandle(folder, &info) != FALSE;
+	CloseHandle(folder);
+	if (!read || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+		|| (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+	{
+		return {};
+	}
+	RDSDeviceIdentityPublicKey key{};
+	std::wstring identity;
+	if (LoadDeviceIdentityPublicKey(&key) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+		|| FormatDeviceIdentityFingerprint(key, &identity) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+	{
+		return {};
+	}
+	for (const DWORD field : {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow})
+		identity += L"/" + std::to_wstring(field);
+	RDSSha256Digest digest{};
+	if (ComputeSha256(reinterpret_cast<const std::uint8_t *>(identity.data()), identity.size() * sizeof(wchar_t), &digest)
+		!= RDSCryptoHashResult::SuccessCryptoHashResult)
+	{
+		return {};
+	}
+	constexpr wchar_t HEX[] = L"0123456789abcdef";
+	std::wstring scope;
+	for (const auto value : digest)
+	{
+		scope.push_back(HEX[value >> 4U]);
+		scope.push_back(HEX[value & 15U]);
+	}
+	return scope;
+}
+
 bool IsSafeRemoteRelativePath(
 	const std::wstring &relativePath,
 	bool allowEmpty)
@@ -48,7 +121,8 @@ bool IsSafeRemoteRelativePath(
 	{
 		const std::size_t end = normalized.find(L'\\', start);
 		const std::wstring part = normalized.substr(start, end - start);
-		if (!IsSafeTransferFileName(part))
+		if (!IsSafeTransferFileName(part) || _wcsicmp(part.c_str(), L".rds-transfer") == 0
+			|| _wcsnicmp(part.c_str(), L".rds-folder-", 12) == 0)
 			return false;
 		if (end == std::wstring::npos)
 			break;
@@ -95,46 +169,88 @@ bool ResolveRemotePath(
 		|| (*resolved)[root.size()] == L'\\';
 }
 
-HRESULT BuildRemoteDirectoryListing(
+static HRESULT BuildListing(
 	const std::wstring &directory,
 	const std::wstring &relativePath,
+	const std::wstring *after,
 	std::wstring *listing)
 {
 	if (listing == nullptr)
 		return E_POINTER;
+	if (!HasSafePathComponents(directory, false))
+		return E_ACCESSDENIED;
 	WIN32_FIND_DATAW data = {};
 	HANDLE search = FindFirstFileW((directory + L"\\*").c_str(), &data);
 	if (search == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
-	std::vector<std::wstring> entries;
+	constexpr std::size_t PAGE_SIZE = 256;
+	std::map<std::wstring, std::wstring> entries;
+	bool limited = false;
 	do
 	{
 		const std::wstring name = data.cFileName;
 		if (name == L"." || name == L".."
 			|| (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-			|| ContainsControlCharacter(name))
+			|| !IsSafeRemoteRelativePath(name, false) || (after != nullptr && name <= *after))
 			continue;
 		const bool directoryEntry = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		const std::uint64_t size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32U)
 			| data.nFileSizeLow;
 		const std::wstring prefix = directoryEntry
 			? L"D\t" : L"F\t" + std::to_wstring(size) + L"\t";
-		entries.push_back(prefix + name);
-		if (entries.size() >= 256)
-			break;
+		entries.emplace(after == nullptr ? prefix + name : name, prefix + name);
+		if (entries.size() > PAGE_SIZE)
+		{
+			limited = true;
+			entries.erase(std::prev(entries.end()));
+			if (after == nullptr)
+				break;
+		}
 	} while (FindNextFileW(search, &data));
 	const DWORD error = GetLastError();
 	FindClose(search);
-	if (error != ERROR_NO_MORE_FILES && entries.size() < 256)
+	if (error != ERROR_NO_MORE_FILES && !(limited && after == nullptr))
 		return HRESULT_FROM_WIN32(error);
-	std::sort(entries.begin(), entries.end());
 	std::wostringstream output;
 	output << L"Approved remote folder: /" << relativePath << L"\r\n";
-	for (const std::wstring &entry : entries)
-		output << entry << L"\r\n";
-	if (entries.size() >= 256)
+	std::size_t characters = relativePath.size() + 32;
+	std::wstring last;
+	for (const auto &entry : entries)
+	{
+		if (characters + entry.second.size() > 3900)
+		{
+			limited = true;
+			break;
+		}
+		output << entry.second << L"\r\n";
+		characters += entry.second.size() + 2;
+		last = entry.first;
+	}
+	if (limited && after != nullptr)
+	{
+		if (last.empty())
+			return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+		output << L"C\t" << last << L"\r\n";
+	}
+	else if (limited)
+	{
 		output << L"... listing limited to 256 entries\r\n";
+	}
 	*listing = output.str();
 	return S_OK;
+}
+
+HRESULT BuildRemoteDirectoryListing(const std::wstring &directory, const std::wstring &relativePath,
+	std::wstring *listing)
+{
+	return BuildListing(directory, relativePath, nullptr, listing);
+}
+
+HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstring &relativePath,
+	const std::wstring &after, std::wstring *listing)
+{
+	if (!after.empty() && !IsSafeTransferFileName(after))
+		return E_INVALIDARG;
+	return BuildListing(directory, relativePath, &after, listing);
 }
 }
