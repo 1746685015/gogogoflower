@@ -18,8 +18,10 @@
 #include <string_view>
 #include <utility>
 
+#include "remote/dialog_owner.h"
 #include "remote/file_transfer.h"
 #include "remote/file_transfer_history.h"
+#include "remote/process_privilege.h"
 #include "remote/remote_file_browser.h"
 #include "remote/remote_files_panel_ids.h"
 
@@ -46,6 +48,7 @@ constexpr int QUEUE_LIST_ID = 4112;
 constexpr int DETAILS_ID = 4113;
 constexpr int NEXT_PAGE_ID = 4114;
 constexpr int HISTORY_ID = 4115;
+constexpr UINT SHELL_COPY_GLOBAL_DATA_MESSAGE = 0x0049;
 
 std::wstring KnownFolder(const KNOWNFOLDERID &id)
 {
@@ -69,6 +72,21 @@ bool IsInDirectory(const std::wstring &directory, const std::wstring &candidate)
 		&& _wcsnicmp(candidate.c_str(), directory.c_str(), length) == 0
 		&& (candidate.size() == length || candidate[length] == std::filesystem::path::preferred_separator
 			|| candidate[length] == L'/'));
+}
+
+INT_PTR CALLBACK ReviewDroppedPaths(HWND dialog, UINT message, WPARAM word, LPARAM parameter)
+{
+	if (message == WM_INITDIALOG)
+	{
+		SetDlgItemTextW(dialog, IDC_FILES_DROP_REVIEW_PATHS, reinterpret_cast<const wchar_t *>(parameter));
+		return TRUE;
+	}
+	if (message == WM_COMMAND && (LOWORD(word) == IDOK || LOWORD(word) == IDCANCEL))
+	{
+		EndDialog(dialog, LOWORD(word));
+		return TRUE;
+	}
+	return FALSE;
 }
 }
 
@@ -112,6 +130,13 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
 		return false;
 	}
 	DragAcceptFiles(m_window, TRUE);
+	bool elevated = false;
+	m_elevatedDropReview = QueryProcessElevation(&elevated) != ERROR_SUCCESS || elevated;
+	if (m_elevatedDropReview)
+	{
+		for (const UINT message : std::array<UINT, 3>{WM_DROPFILES, WM_COPYDATA, SHELL_COPY_GLOBAL_DATA_MESSAGE})
+			ChangeWindowMessageFilterEx(m_window, message, MSGFLT_ALLOW, nullptr);
+	}
 	m_peerCode = peerCode;
 	std::vector<RDSStoredFileJob> jobs;
 	m_canSaveQueue = m_store.open(queueKey) && m_store.load(&jobs);
@@ -894,6 +919,8 @@ void RDSRemoteFilesPanel::acceptDrop(POINT point)
 
 void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 {
+	if (m_dropReviewPending)
+		return;
 	POINT point{};
 	std::wstring directory;
 	if (!canDrop() || !DragQueryPoint(drop, &point) || !dropDirectory(m_remote, point, &directory, nullptr))
@@ -907,7 +934,8 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 		setStatus(text(IDS_FILES_QUEUE_LIMIT));
 		return;
 	}
-	std::vector<RDSFileJob> jobs;
+	const auto scope = m_remoteScope;
+	std::vector<std::wstring> paths;
 	for (UINT index = 0; index < count; ++index)
 	{
 		const UINT units = DragQueryFileW(drop, index, nullptr, 0);
@@ -921,8 +949,21 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 		path.resize(copied);
 		std::wstring canonical;
 		if (!std::filesystem::path(path).is_absolute() || !CanonicalRemoteRoot(path, &canonical)
-			|| !HasSafePathComponents(canonical, false)
 			|| !IsSafeRemoteRelativePath(std::filesystem::path(canonical).filename().wstring(), false))
+		{
+			setStatus(text(IDS_FILES_DROP_PATH));
+			return;
+		}
+		paths.push_back(std::move(canonical));
+	}
+	if (m_elevatedDropReview && !reviewShellDrop(paths, directory))
+		return;
+	if (!canDrop() || m_remoteScope != scope)
+		return;
+	std::vector<RDSFileJob> jobs;
+	for (auto &canonical : paths)
+	{
+		if (!HasSafePathComponents(canonical, false))
 		{
 			setStatus(text(IDS_FILES_DROP_PATH));
 			return;
@@ -937,10 +978,28 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 		job.upload = true;
 		job.directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		job.source = std::move(canonical);
-		job.scope = m_remoteScope;
+		job.scope = scope;
 		jobs.push_back(std::move(job));
 	}
 	enqueueJobs(std::move(jobs), directory);
+}
+
+bool RDSRemoteFilesPanel::reviewShellDrop(const std::vector<std::wstring> &paths, const std::wstring &directory)
+{
+	auto preview = text(IDS_FILES_DROP_REVIEW_TARGET) + L" " + m_peerCode + L"  /" + directory + L"\r\n\r\n";
+	for (const auto &path : paths)
+		preview += path + L"\r\n";
+	const HWND panel = m_window;
+	const LONG_PTR identity = reinterpret_cast<LONG_PTR>(this);
+	m_dropReviewPending = true;
+	const INT_PTR result = DialogBoxParamW(m_instance, MAKEINTRESOURCEW(IDD_FILES_DROP_REVIEW), DialogOwner(panel),
+		ReviewDroppedPaths, reinterpret_cast<LPARAM>(preview.c_str()));
+	if (GetWindowLongPtrW(panel, GWLP_USERDATA) != identity)
+		return false;
+	m_dropReviewPending = false;
+	if (result != IDOK)
+		setStatus(text(IDS_FILES_DROP_CANCELLED));
+	return result == IDOK;
 }
 
 bool RDSRemoteFilesPanel::saveQueue() const

@@ -60,6 +60,7 @@ add_library(remote_ui STATIC
 	src/file_transfer_history.cpp
 	src/file_task_controller.cpp
 	src/persistent_config.cpp
+	src/process_privilege.cpp
 	src/relay_app_controller.cpp
 	src/relay_app_window.cpp
 	src/remote_files_panel.cpp

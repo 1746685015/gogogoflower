@@ -35,6 +35,7 @@
 #include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
+#include "remote/process_privilege.h"
 #include "remote/session_ui_text.h"
 #include "remote/trusted_device_store.h"
 
@@ -161,24 +162,6 @@ void MarkFullscreenWindow(HWND window, bool fullscreen)
 			taskbar->MarkFullscreenWindow(window, fullscreen ? TRUE : FALSE);
 		taskbar->Release();
 	}
-}
-
-DWORD QueryProcessElevation(bool *elevated)
-{
-	if (elevated == nullptr)
-		return ERROR_INVALID_PARAMETER;
-	*elevated = false;
-	HANDLE token = nullptr;
-	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-		return GetLastError();
-	TOKEN_ELEVATION information = {};
-	DWORD returned = 0;
-	const BOOL queried = GetTokenInformation(token, TokenElevation, &information, sizeof(information), &returned);
-	const DWORD error = queried ? ERROR_SUCCESS : GetLastError();
-	CloseHandle(token);
-	if (queried)
-		*elevated = information.TokenIsElevated != 0;
-	return error;
 }
 
 std::wstring HresultMessage(const wchar_t *operation, HRESULT result)

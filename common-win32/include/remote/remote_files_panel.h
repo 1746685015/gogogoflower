@@ -98,6 +98,7 @@ private:
 	void endDrag();
 	void acceptDrop(POINT point);
 	void acceptShellDrop(HDROP drop);
+	bool reviewShellDrop(const std::vector<std::wstring> &paths, const std::wstring &directory);
 	bool saveQueue() const;
 	void updateQueueList();
 	void updateQueueRow(std::size_t row);
@@ -147,6 +148,8 @@ private:
 	bool m_queueRunning = false;
 	bool m_hasListing = false;
 	bool m_browsePending = false;
+	bool m_elevatedDropReview = false;
+	bool m_dropReviewPending = false;
 	bool m_historyWriteFailed = false;
 };
 }
