@@ -113,7 +113,8 @@ HRESULT RDSSharingProbe::open()
 	if (m_isOpen)
 		return S_OK;
 
-	HRESULT result = m_session->Open();
+	const RDSScopedDisplayDpi displayDpi;
+	const HRESULT result = m_session->Open();
 	if (SUCCEEDED(result))
 		m_isOpen = true;
 	return result;
@@ -321,18 +322,7 @@ HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
 	if (displays.empty())
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 
-	RECT bounds = {};
-	if (m_sharedDisplayDevice.empty())
-	{
-		bounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-		bounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-		bounds.right = bounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-		bounds.bottom = bounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-		*description = L"All displays "
-			+ std::to_wstring(bounds.right - bounds.left) + L"x"
-			+ std::to_wstring(bounds.bottom - bounds.top);
-	}
-	else
+	if (!m_sharedDisplayDevice.empty())
 	{
 		const auto selected = std::find_if(
 			displays.begin(),
@@ -340,14 +330,19 @@ HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
 			[this](const RDSDisplayInformation &display) {
 				return display.device == m_sharedDisplayDevice;
 			});
-		if (selected == displays.end())
+		if (selected != displays.end())
 		{
-			m_sharedDisplayDevice.clear();
-			return refreshSharedDisplay(description);
+			*description = DisplayDescription(*selected);
+			return setSharedDesktopRect(selected->bounds);
 		}
-		bounds = selected->bounds;
-		*description = DisplayDescription(*selected);
+		m_sharedDisplayDevice.clear();
 	}
+	RECT bounds{};
+	for (const auto &display : displays)
+		UnionRect(&bounds, &bounds, &display.bounds);
+	*description = L"All displays "
+		+ std::to_wstring(bounds.right - bounds.left) + L"x"
+		+ std::to_wstring(bounds.bottom - bounds.top);
 	return setSharedDesktopRect(bounds);
 }
 

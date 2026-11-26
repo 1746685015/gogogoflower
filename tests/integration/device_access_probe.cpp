@@ -19,6 +19,7 @@
 #include "remote/com_apartment.h"
 #include "remote/device_access.h"
 #include "remote/relay_app_window.h"
+#include "remote/scoped_display_dpi.h"
 
 namespace
 {
@@ -209,6 +210,22 @@ bool HasInk(HWND window, int normalizedY)
 	return drawn;
 }
 
+BOOL CALLBACK AddMonitorBounds(HMONITOR, HDC, LPRECT display, LPARAM parameter)
+{
+	auto *desktop = reinterpret_cast<RECT *>(parameter);
+	UnionRect(desktop, desktop, display);
+	return TRUE;
+}
+
+bool MatchesSharedDesktop(HWND overlay)
+{
+	const remote::RDSScopedDisplayDpi displayDpi;
+	RECT desktop{};
+	RECT bounds{};
+	return EnumDisplayMonitors(nullptr, nullptr, &AddMonitorBounds, reinterpret_cast<LPARAM>(&desktop))
+		&& !IsRectEmpty(&desktop) && GetWindowRect(overlay, &bounds) && EqualRect(&desktop, &bounds);
+}
+
 bool PresentWhiteboard(RDSAccessClient &client)
 {
 	const auto clear = remote::RDSApplicationAction::ClearWhiteboardApplicationAction;
@@ -243,9 +260,9 @@ bool PresentWhiteboard(RDSAccessClient &client)
 	const HWND hostMarks = FindPresentationWindow(L"Shared desktop presentation marks");
 	RECT area{};
 	if (!GetPresentationArea(pen, &area) || !MatchesPresentationSurface(pen, client.controller.viewerSurface())
-		|| !MatchesPresentationSurface(clientMarks, client.controller.viewerSurface()) || hostMarks == nullptr)
+		|| !MatchesPresentationSurface(clientMarks, client.controller.viewerSurface()) || !MatchesSharedDesktop(hostMarks))
 	{
-		std::cerr << "The two presentation overlays did not initialize.\n";
+		std::cerr << "The presentation overlays did not match their physical display bounds.\n";
 		return false;
 	}
 	SendMessageW(pen, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(area.right / 4, area.bottom / 4));
@@ -320,8 +337,19 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, b
 	RDSAccessClient primary;
 	if (!primary.start(instance, port, access, whiteboard) || !WaitForAccess(primary, server, granted))
 		return false;
-	if (whiteboard && !PresentWhiteboard(primary))
-		return false;
+	if (whiteboard)
+	{
+		std::wstring displayStatus;
+		const HRESULT refreshed = serverController.performApplicationAction(
+			remote::RDSApplicationAction::RefreshSharedDisplayApplicationAction, L"", &displayStatus);
+		if (FAILED(refreshed) || displayStatus.find(L"All displays") == std::wstring::npos)
+		{
+			std::wcerr << L"Could not refresh the full shared desktop: " << refreshed << L' ' << displayStatus << L'\n';
+			return false;
+		}
+		if (!PresentWhiteboard(primary))
+			return false;
+	}
 
 	const auto holdUntil = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 	const std::wstring revoked = L"Server revoked control; this Client remains view-only.";
