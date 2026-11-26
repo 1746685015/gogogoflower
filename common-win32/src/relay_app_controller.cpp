@@ -36,4 +36,9 @@ HWND IRDSRelayApplicationController::viewerSurface() const
 {
 	return nullptr;
 }
+
+bool IRDSRelayApplicationController::isWhiteboardOpening() const
+{
+	return false;
+}
 }

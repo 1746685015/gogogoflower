@@ -199,15 +199,27 @@ bool PresentWhiteboard(RDSAccessClient &client)
 	const HWND viewer = GetAncestor(client.controller.viewerSurface(), GA_ROOT);
 	const HWND whiteboard = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
 	if (viewer == nullptr || GetMenu(viewer) != nullptr || whiteboard == nullptr
-		|| !WaitFor([&]() { return IsWindowEnabled(whiteboard) != FALSE; }, REGISTRATION_TIMEOUT))
+		|| !IsWindowEnabled(whiteboard) || !KillTimer(viewer, 1))
 	{
 		std::cerr << "The full-screen whiteboard button did not become available.\n";
 		return false;
 	}
-	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(whiteboard), BN_CLICKED), reinterpret_cast<LPARAM>(whiteboard));
-	if (!WaitFor([&]() { return client.controller.supportsApplicationAction(clear); }, REGISTRATION_TIMEOUT))
+	const WPARAM click = MAKEWPARAM(GetDlgCtrlID(whiteboard), BN_CLICKED);
+	SendMessageW(viewer, WM_COMMAND, click, reinterpret_cast<LPARAM>(whiteboard));
+	if (!client.controller.isWhiteboardOpening() || IsWindowEnabled(whiteboard)
+		|| FindWindowExW(viewer, nullptr, L"BUTTON", L"开启中…") != whiteboard)
 	{
-		std::cerr << "Whiteboard handshake failed.\n";
+		std::cerr << "The whiteboard did not show its pending handshake state.\n";
+		return false;
+	}
+	SendMessageW(viewer, WM_COMMAND, click, reinterpret_cast<LPARAM>(whiteboard));
+	if (!WaitFor([&]()
+	{
+		return client.controller.supportsApplicationAction(clear) && IsWindowEnabled(whiteboard)
+			&& FindWindowExW(viewer, nullptr, L"BUTTON", L"结束白板") == whiteboard;
+	}, REGISTRATION_TIMEOUT))
+	{
+		std::cerr << "The whiteboard did not open after a repeat click with the refresh timer disabled.\n";
 		return false;
 	}
 	const HWND pen = FindPresentationWindow(L"Whiteboard pen input");
@@ -316,7 +328,10 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, b
 	}
 	if (whiteboard && !WaitFor([&]()
 	{
-		return FindPresentationWindow(L"Shared desktop presentation marks") == nullptr
+		const HWND viewer = GetAncestor(primary.controller.viewerSurface(), GA_ROOT);
+		const HWND button = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
+		return viewer != nullptr && button != nullptr && !IsWindowEnabled(button)
+			&& FindPresentationWindow(L"Shared desktop presentation marks") == nullptr
 			&& FindPresentationWindow(L"Whiteboard pen input") == nullptr;
 	}, REGISTRATION_TIMEOUT))
 	{

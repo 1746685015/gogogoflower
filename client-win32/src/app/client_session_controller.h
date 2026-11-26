@@ -86,6 +86,7 @@ public:
 	virtual RDSFileProgress fileProgress() const override;
 	virtual RDSConnectionCounters kcpCounters() const override;
 	virtual HWND viewerSurface() const override;
+	virtual bool isWhiteboardOpening() const override;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
@@ -109,6 +110,7 @@ private:
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	HRESULT performWhiteboardAction(RDSApplicationAction action, std::wstring *status);
 	void closeWhiteboard();
+	void notifyWhiteboardState();
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;

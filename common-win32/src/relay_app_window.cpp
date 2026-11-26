@@ -35,6 +35,7 @@
 #include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
+#include "remote/session_ui_text.h"
 #include "remote/trusted_device_store.h"
 
 namespace
@@ -844,6 +845,9 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		}
 		return 0;
 	}
+	case WHITEBOARD_STATE_CHANGED_MESSAGE:
+		updateWhiteboardControls();
+		return 0;
 	case WM_CLOSE:
 		if (m_ownerWindow != nullptr && m_role == RDSRelayRole::ServerRelayRole
 			&& !m_deviceAccessToken.empty())
@@ -1404,10 +1408,13 @@ void RDSRelayAppWindow::updateWhiteboardControls()
 		&& m_controller->supportsApplicationAction(RDSApplicationAction::ToggleWhiteboardApplicationAction);
 	const bool drawing = available
 		&& m_controller->supportsApplicationAction(RDSApplicationAction::ClearWhiteboardApplicationAction);
+	const bool opening = available && m_controller->isWhiteboardOpening();
 	ShowWindow(m_whiteboardButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
 	ShowWindow(m_clearWhiteboardButton, drawing ? SW_SHOWNA : SW_HIDE);
-	EnableWindow(m_whiteboardButton, available ? TRUE : FALSE);
-	SetWindowTextW(m_whiteboardButton, drawing ? L"结束白板" : L"白板");
+	EnableWindow(m_whiteboardButton, available && !opening);
+	const auto label = opening ? SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_OPENING, L"Opening...")
+		: std::wstring(drawing ? L"结束白板" : L"白板");
+	SetWindowTextW(m_whiteboardButton, label.c_str());
 }
 
 bool RDSRelayAppWindow::isManagedViewer() const
@@ -1977,6 +1984,7 @@ void RDSRelayAppWindow::handleControlMessage(
 		sessionId,
 		&status,
 		&nextButtonLabel);
+	updateWhiteboardControls();
 	if (FAILED(result))
 	{
 		appendLog(HresultMessage(L"Control message", result));
@@ -2057,6 +2065,7 @@ void RDSRelayAppWindow::handleTaskMessage(
 		if (!m_enterFullscreenOnRestore)
 			setFullscreen(true);
 		updateFullscreenShortcut(GetActiveWindow() == m_window && !IsIconic(m_window));
+		updateWhiteboardControls();
 	}
 }
 

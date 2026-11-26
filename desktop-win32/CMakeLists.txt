@@ -1,5 +1,6 @@
 add_executable(remote_desktop WIN32
 	../common-win32/resources/desktop_compatibility.manifest
+	../common-win32/resources/session_ui.rc
 	resources/remote_desktop.rc
 	resources/remote_files_panel.rc
 	src/desktop_activity.cpp

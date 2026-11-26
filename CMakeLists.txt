@@ -270,6 +270,7 @@ target_link_libraries(relay_connection_probe PRIVATE remote_relay)
 
 add_executable(device_access_probe
 	common-win32/resources/desktop_compatibility.manifest
+	common-win32/resources/session_ui.rc
 	tests/integration/device_access_probe.cpp
 )
 target_compile_definitions(device_access_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)

@@ -1,0 +1,9 @@
+#pragma code_page(65001)
+
+#include <windows.h>
+#include "../include/remote/session_ui_ids.h"
+
+STRINGTABLE
+BEGIN
+	IDS_SESSION_WHITEBOARD_OPENING "开启中…"
+END

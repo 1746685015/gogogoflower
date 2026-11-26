@@ -1265,6 +1265,11 @@ HWND RDSClientSessionController::viewerSurface() const
 	return m_transportReadiness.isStreaming() ? m_viewer.surfaceWindow() : nullptr;
 }
 
+bool RDSClientSessionController::isWhiteboardOpening() const
+{
+	return m_whiteboardDeadline != std::chrono::steady_clock::time_point();
+}
+
 HRESULT RDSClientSessionController::beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status)
 {
 	if (requestId == nullptr || status == nullptr)
@@ -1325,14 +1330,14 @@ void RDSClientSessionController::receiveWhiteboard(long sender, const RDSWhitebo
 {
 	if (sender != CONST_ATTENDEE_ID_HOST || !m_controlGranted || !m_transportReadiness.isStreaming())
 		return;
-	if (message.operation == RDSWhiteboardOperation::OpenWhiteboardOperation
-		&& m_whiteboardDeadline != std::chrono::steady_clock::time_point())
+	if (message.operation == RDSWhiteboardOperation::OpenWhiteboardOperation && isWhiteboardOpening())
 	{
 		const HWND surface = m_viewer.surfaceWindow();
 		if (surface != nullptr && m_whiteboard.open(GetAncestor(surface, GA_ROOT), surface,
 			[this](const RDSWhiteboardMessage &update) { return m_viewer.sendWhiteboard(update); }))
 		{
 			m_whiteboardDeadline = {};
+			notifyWhiteboardState();
 		}
 	}
 	else if (message.operation == RDSWhiteboardOperation::CloseWhiteboardOperation)
@@ -1355,7 +1360,9 @@ HRESULT RDSClientSessionController::performWhiteboardAction(RDSApplicationAction
 		}
 		return result;
 	}
-	if (m_whiteboard.isOpen() || m_whiteboardDeadline != std::chrono::steady_clock::time_point())
+	if (isWhiteboardOpening())
+		return S_FALSE;
+	if (m_whiteboard.isOpen())
 	{
 		const HRESULT result = m_viewer.sendWhiteboard({RDSWhiteboardOperation::CloseWhiteboardOperation, {}});
 		closeWhiteboard();
@@ -1373,8 +1380,17 @@ HRESULT RDSClientSessionController::performWhiteboardAction(RDSApplicationAction
 
 void RDSClientSessionController::closeWhiteboard()
 {
+	const bool stateChanged = isWhiteboardOpening() || m_whiteboard.isOpen();
 	m_whiteboardDeadline = {};
 	m_whiteboard.close();
+	if (stateChanged)
+		notifyWhiteboardState();
+}
+
+void RDSClientSessionController::notifyWhiteboardState()
+{
+	if (const HWND window = GetAncestor(m_sessionHost, GA_ROOT))
+		PostMessageW(window, WHITEBOARD_STATE_CHANGED_MESSAGE, 0, 0);
 }
 
 HRESULT RDSClientSessionController::performApplicationAction(

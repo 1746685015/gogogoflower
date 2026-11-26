@@ -20,6 +20,8 @@
 
 namespace remote
 {
+constexpr UINT WHITEBOARD_STATE_CHANGED_MESSAGE = WM_APP + 0x53U;
+
 enum class RDSApplicationAction
 {
 	RequestDiagnosticsApplicationAction = 0,
@@ -92,6 +94,7 @@ public:
 	virtual RDSFileProgress fileProgress() const;
 	virtual RDSConnectionCounters kcpCounters() const;
 	virtual HWND viewerSurface() const;
+	virtual bool isWhiteboardOpening() const;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const = 0;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
