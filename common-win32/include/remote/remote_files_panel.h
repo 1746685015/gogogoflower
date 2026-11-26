@@ -86,7 +86,7 @@ private:
 	void chooseLocalFolder();
 	void refreshLocal(const std::wstring &path);
 	void browse(const std::wstring &path);
-	void browsePage(const std::wstring &path, const std::wstring &after);
+	void browsePage(const std::wstring &path, const std::wstring &after, bool automatic);
 	void browseUp(RDSFilePane &pane);
 	void openSelectedFolder(RDSFilePane &pane);
 	void enqueueSelected(bool upload);
@@ -133,7 +133,9 @@ private:
 	RDSRemoteFileActions m_actions{};
 	std::wstring m_peerCode;
 	std::wstring m_requestedPath;
+	std::wstring m_requestedCursor;
 	std::wstring m_remoteScope;
+	std::wstring m_pageCursor;
 	std::wstring m_nextCursor;
 	RDSFileQueueStore m_store;
 	std::vector<RDSQueuedFile> m_queue;
@@ -149,6 +151,8 @@ private:
 	bool m_queueRunning = false;
 	bool m_hasListing = false;
 	bool m_browsePending = false;
+	bool m_automaticBrowse = false;
+	bool m_refreshRemoteListing = false;
 	bool m_elevatedDropReview = false;
 	bool m_dropReviewPending = false;
 	bool m_historyWriteFailed = false;

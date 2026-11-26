@@ -2038,10 +2038,18 @@ void RDSRelayAppWindow::handleTaskMessage(
 			m_remoteFiles->requestFailed(error);
 		return;
 	}
+	const bool fileListResult = m_remoteFiles && messageType == RDSRelayMessageType::FileListResultRelayMessageType;
+	const bool fileListError = m_remoteFiles && (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
+		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType)
+		&& requestId != m_controller->fileProgress().requestId;
 	if (!status.empty())
 	{
 		appendLog(status);
-		setStatus(status);
+		// The file pane owns its status while a listing refresh is pending.
+		if (fileListResult || fileListError)
+			SetWindowTextW(m_statusLabel, status.c_str());
+		else
+			setStatus(status);
 	}
 	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
 		&& m_role == RDSRelayRole::ClientRelayRole)
@@ -2055,14 +2063,13 @@ void RDSRelayAppWindow::handleTaskMessage(
 		{
 			m_remoteFiles->setReady(true, m_controller->supportsManagedFiles());
 		}
-		else if (messageType == RDSRelayMessageType::FileListResultRelayMessageType)
+		else if (fileListResult)
 		{
 			std::wstring listing;
 			if (DecodeTaskText(payload, &listing) == RDSTaskDecodeResult::SuccessTaskDecodeResult)
 				m_remoteFiles->showListing(listing);
 		}
-		else if (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
-			&& requestId != m_controller->fileProgress().requestId)
+		else if (fileListError)
 		{
 			m_remoteFiles->requestFailed(status);
 		}

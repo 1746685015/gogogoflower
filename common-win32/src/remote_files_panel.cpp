@@ -66,15 +66,6 @@ std::wstring ChildPath(const std::wstring &directory, const std::wstring &name)
 	return (std::filesystem::path(directory) / name).wstring();
 }
 
-bool IsInDirectory(const std::wstring &directory, const std::wstring &candidate)
-{
-	const auto length = directory.size();
-	return directory.empty() || (candidate.size() >= length
-		&& _wcsnicmp(candidate.c_str(), directory.c_str(), length) == 0
-		&& (candidate.size() == length || candidate[length] == std::filesystem::path::preferred_separator
-			|| candidate[length] == L'/'));
-}
-
 INT_PTR CALLBACK ReviewDroppedPaths(HWND dialog, UINT message, WPARAM word, LPARAM parameter)
 {
 	if (message == WM_INITDIALOG)
@@ -245,7 +236,7 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		case REMOTE_UP_ID: browseUp(m_remote); break;
 		case NEXT_PAGE_ID:
 			if (!m_nextCursor.empty())
-				browsePage(m_remote.directory, m_nextCursor);
+				browsePage(m_remote.directory, m_nextCursor, false);
 			break;
 		case LOCAL_FOLDER_ID: chooseLocalFolder(); break;
 		case LOCAL_UP_ID: browseUp(m_local); break;
@@ -441,6 +432,7 @@ void RDSRemoteFilesPanel::setReady(bool ready, bool managed)
 	if (m_ready && !ready)
 	{
 		m_queueRunning = false;
+		m_hasListing = false;
 		tick();
 	}
 	m_ready = ready;
@@ -460,11 +452,14 @@ void RDSRemoteFilesPanel::setReady(bool ready, bool managed)
 		m_activeId = 0;
 		m_queueRunning = false;
 		m_browsePending = false;
-		m_hasListing = false;
+		m_automaticBrowse = false;
+		m_refreshRemoteListing = false;
 		m_remoteScope.clear();
+		m_pageCursor.clear();
 		m_nextCursor.clear();
 		m_remote.directory.clear();
 		m_requestedPath.clear();
+		m_requestedCursor.clear();
 		m_remote.entries.clear();
 		ListView_DeleteAllItems(m_remote.list);
 		SetWindowTextW(m_remote.path, text(IDS_FILES_NO_FOLDER).c_str());
@@ -483,8 +478,10 @@ void RDSRemoteFilesPanel::setStatus(const std::wstring &status)
 void RDSRemoteFilesPanel::requestFailed(const std::wstring &status)
 {
 	m_browsePending = false;
+	if (!m_automaticBrowse)
+		setStatus(status);
+	m_automaticBrowse = false;
 	updateControls();
-	setStatus(status);
 }
 
 void RDSRemoteFilesPanel::chooseLocalFolder()
@@ -557,7 +554,6 @@ void RDSRemoteFilesPanel::showListing(const std::wstring &rawListing)
 {
 	if (!m_ready || !m_browsePending)
 		return;
-	m_browsePending = false;
 	std::wstring path;
 	std::wstring scope;
 	std::wstring next;
@@ -568,15 +564,21 @@ void RDSRemoteFilesPanel::showListing(const std::wstring &rawListing)
 		requestFailed(text(IDS_FILES_INVALID_LIST));
 		return;
 	}
+	m_browsePending = false;
+	const bool automatic = std::exchange(m_automaticBrowse, false);
+	if (m_remoteScope != scope || m_remote.directory != path)
+		m_refreshRemoteListing = false;
 	m_remote.directory = std::move(path);
 	m_remote.entries = std::move(entries);
 	m_remoteScope = std::move(scope);
+	m_pageCursor = std::move(m_requestedCursor);
 	m_nextCursor = std::move(next);
 	m_hasListing = true;
 	SetWindowTextW(m_remote.path, (L"/" + m_remote.directory).c_str());
 	SetWindowTextW(m_remote.choose, text(IDS_FILES_REFRESH).c_str());
 	showEntries(m_remote);
-	setStatus(text(limited ? IDS_FILES_LIMITED : IDS_FILES_DIRECTORY_READY));
+	if (!automatic)
+		setStatus(text(limited ? IDS_FILES_LIMITED : IDS_FILES_DIRECTORY_READY));
 }
 
 void RDSRemoteFilesPanel::showEntries(RDSFilePane &pane)
@@ -705,10 +707,10 @@ void RDSRemoteFilesPanel::updateControls()
 
 void RDSRemoteFilesPanel::browse(const std::wstring &path)
 {
-	browsePage(path, L"");
+	browsePage(path, L"", false);
 }
 
-void RDSRemoteFilesPanel::browsePage(const std::wstring &path, const std::wstring &after)
+void RDSRemoteFilesPanel::browsePage(const std::wstring &path, const std::wstring &after, bool automatic)
 {
 	if (!m_ready || m_browsePending || !m_actions.browse)
 		return;
@@ -717,14 +719,15 @@ void RDSRemoteFilesPanel::browsePage(const std::wstring &path, const std::wstrin
 	if (SUCCEEDED(result))
 	{
 		m_browsePending = true;
+		m_automaticBrowse = automatic;
 		m_requestedPath = path;
+		m_requestedCursor = after;
 		updateControls();
-		setStatus(text(IDS_FILES_LOADING));
+		if (!automatic)
+			setStatus(text(IDS_FILES_LOADING));
 	}
-	else
-	{
+	else if (!automatic)
 		handleActionResult(result, status);
-	}
 }
 
 void RDSRemoteFilesPanel::browseUp(RDSFilePane &pane)
@@ -1231,6 +1234,11 @@ void RDSRemoteFilesPanel::tick()
 			}
 		}
 	}
+	if (m_refreshRemoteListing && m_hasListing && !m_queueRunning && m_activeId == 0 && !m_browsePending)
+	{
+		m_refreshRemoteListing = false;
+		browsePage(m_remote.directory, m_pageCursor, true);
+	}
 	updateControls();
 }
 
@@ -1253,10 +1261,10 @@ void RDSRemoteFilesPanel::finishQueueJob(std::size_t row, const RDSFileProgress 
 	const auto &job = entry.job;
 	if (!job.upload && job.destination == m_local.directory)
 		refreshLocal(m_local.directory);
-	else if (job.upload && m_hasListing && !m_browsePending && job.scope == m_remoteScope
-		&& IsInDirectory(m_remote.directory, job.destination))
+	else if (job.upload && m_hasListing && job.scope == m_remoteScope
+		&& _wcsicmp(m_remote.directory.c_str(), job.destination.c_str()) == 0)
 	{
-		browse(m_remote.directory);
+		m_refreshRemoteListing = true;
 	}
 }
 
