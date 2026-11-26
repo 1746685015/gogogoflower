@@ -831,6 +831,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	case WHITEBOARD_STATE_CHANGED_MESSAGE:
 		updateWhiteboardControls();
 		return 0;
+	case WM_DROPFILES:
+		if (!m_remoteFiles)
+			return DefWindowProcW(m_window, message, wordParameter, longParameter);
+		m_remoteFiles->handleShellDrop(m_window, reinterpret_cast<HDROP>(wordParameter));
+		return 0;
 	case WM_CLOSE:
 		if (m_ownerWindow != nullptr && m_role == RDSRelayRole::ServerRelayRole
 			&& !m_deviceAccessToken.empty())

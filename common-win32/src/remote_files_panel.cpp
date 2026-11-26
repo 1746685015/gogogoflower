@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <filesystem>
 #include <string_view>
 #include <utility>
@@ -78,7 +79,13 @@ INT_PTR CALLBACK ReviewDroppedPaths(HWND dialog, UINT message, WPARAM word, LPAR
 {
 	if (message == WM_INITDIALOG)
 	{
-		SetDlgItemTextW(dialog, IDC_FILES_DROP_REVIEW_PATHS, reinterpret_cast<const wchar_t *>(parameter));
+		const auto *preview = reinterpret_cast<const wchar_t *>(parameter);
+		const HWND paths = GetDlgItem(dialog, IDC_FILES_DROP_REVIEW_PATHS);
+		if (!SetWindowTextW(paths, preview)
+			|| static_cast<std::size_t>(GetWindowTextLengthW(paths)) != std::wcslen(preview))
+		{
+			EndDialog(dialog, IDCANCEL);
+		}
 		return TRUE;
 	}
 	if (message == WM_COMMAND && (LOWORD(word) == IDOK || LOWORD(word) == IDCANCEL))
@@ -134,8 +141,13 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
 	m_elevatedDropReview = QueryProcessElevation(&elevated) != ERROR_SUCCESS || elevated;
 	if (m_elevatedDropReview)
 	{
-		for (const UINT message : std::array<UINT, 3>{WM_DROPFILES, WM_COPYDATA, SHELL_COPY_GLOBAL_DATA_MESSAGE})
-			ChangeWindowMessageFilterEx(m_window, message, MSGFLT_ALLOW, nullptr);
+		const HWND root = GetAncestor(m_window, GA_ROOT);
+		DragAcceptFiles(root, TRUE);
+		for (const HWND receiver : {m_window, root})
+		{
+			for (const UINT message : std::array<UINT, 3>{WM_DROPFILES, WM_COPYDATA, SHELL_COPY_GLOBAL_DATA_MESSAGE})
+				ChangeWindowMessageFilterEx(receiver, message, MSGFLT_ALLOW, nullptr);
+		}
 	}
 	m_peerCode = peerCode;
 	std::vector<RDSStoredFileJob> jobs;
@@ -217,12 +229,8 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		endDrag();
 		break;
 	case WM_DROPFILES:
-	{
-		const auto drop = reinterpret_cast<HDROP>(word);
-		acceptShellDrop(drop);
-		DragFinish(drop);
+		handleShellDrop(m_window, reinterpret_cast<HDROP>(word));
 		return 0;
-	}
 	case WM_CTLCOLORSTATIC:
 	{
 		const auto context = reinterpret_cast<HDC>(word);
@@ -917,13 +925,25 @@ void RDSRemoteFilesPanel::acceptDrop(POINT point)
 		enqueueJobs(std::move(jobs), directory);
 }
 
-void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
+void RDSRemoteFilesPanel::handleShellDrop(HWND receiver, HDROP drop)
+{
+	if (drop == nullptr)
+		return;
+	POINT point{};
+	if (DragQueryPoint(drop, &point))
+	{
+		MapWindowPoints(receiver, m_window, &point, 1);
+		acceptShellDrop(drop, point);
+	}
+	DragFinish(drop);
+}
+
+void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop, POINT point)
 {
 	if (m_dropReviewPending)
 		return;
-	POINT point{};
 	std::wstring directory;
-	if (!canDrop() || !DragQueryPoint(drop, &point) || !dropDirectory(m_remote, point, &directory, nullptr))
+	if (!canDrop() || !dropDirectory(m_remote, point, &directory, nullptr))
 	{
 		setStatus(text(IDS_FILES_DROP_TARGET));
 		return;

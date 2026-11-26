@@ -40,6 +40,7 @@ public:
 
 	bool init(HWND parent, const std::wstring &queueKey, const std::wstring &peerCode, RDSRemoteFileActions actions);
 	void resize();
+	void handleShellDrop(HWND receiver, HDROP drop);
 	void setReady(bool ready, bool managed);
 	void setStatus(const std::wstring &status);
 	void showListing(const std::wstring &rawListing);
@@ -97,7 +98,7 @@ private:
 	void beginDrag(bool upload);
 	void endDrag();
 	void acceptDrop(POINT point);
-	void acceptShellDrop(HDROP drop);
+	void acceptShellDrop(HDROP drop, POINT point);
 	bool reviewShellDrop(const std::vector<std::wstring> &paths, const std::wstring &directory);
 	bool saveQueue() const;
 	void updateQueueList();
