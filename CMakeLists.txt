@@ -80,6 +80,11 @@ target_compile_options(trusted_device_store_tests PRIVATE /W4 /permissive- /utf-
 target_link_libraries(trusted_device_store_tests PRIVATE remote_ui)
 add_test(NAME trusted_device_store_tests COMMAND trusted_device_store_tests)
 
+add_executable(file_transfer_history_tests tests/protocol/file_transfer_history_tests.cpp)
+target_compile_options(file_transfer_history_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(file_transfer_history_tests PRIVATE remote_ui)
+add_test(NAME file_transfer_history_tests COMMAND file_transfer_history_tests)
+
 add_executable(hello_negotiation_tests
 	tests/protocol/hello_negotiation_tests.cpp
 )

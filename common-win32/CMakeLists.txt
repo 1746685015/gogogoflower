@@ -56,6 +56,7 @@ add_library(remote_ui STATIC
 	src/connection_details.cpp
 	src/device_access.cpp
 	src/file_queue_store.cpp
+	src/file_transfer_history.cpp
 	src/file_task_controller.cpp
 	src/persistent_config.cpp
 	src/relay_app_controller.cpp

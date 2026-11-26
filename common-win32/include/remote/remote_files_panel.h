@@ -38,7 +38,7 @@ public:
 	RDSRemoteFilesPanel() = default;
 	~RDSRemoteFilesPanel();
 
-	bool init(HWND parent, const std::wstring &queueKey, RDSRemoteFileActions actions);
+	bool init(HWND parent, const std::wstring &queueKey, const std::wstring &peerCode, RDSRemoteFileActions actions);
 	void resize();
 	void setReady(bool ready, bool managed);
 	void setStatus(const std::wstring &status);
@@ -122,9 +122,11 @@ private:
 	HWND m_cancelButton = nullptr;
 	HWND m_removeButton = nullptr;
 	HWND m_detailsButton = nullptr;
+	HWND m_historyButton = nullptr;
 	HWND m_disconnectButton = nullptr;
 	HWND m_statusLabel = nullptr;
 	RDSRemoteFileActions m_actions{};
+	std::wstring m_peerCode;
 	std::wstring m_requestedPath;
 	std::wstring m_remoteScope;
 	std::wstring m_nextCursor;
@@ -140,6 +142,7 @@ private:
 	bool m_queueRunning = false;
 	bool m_hasListing = false;
 	bool m_browsePending = false;
+	bool m_historyWriteFailed = false;
 };
 }
 

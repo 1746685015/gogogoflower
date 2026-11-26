@@ -191,6 +191,7 @@ private:
 	std::uint16_t m_registeredRelayPort;
 	std::wstring m_deviceAccessToken;
 	std::wstring m_fileQueueKey;
+	std::wstring m_filePeerCode;
 	bool m_deviceAccessPersistent;
 	bool m_fileOnly;
 	bool m_temporaryAccessConsumed;

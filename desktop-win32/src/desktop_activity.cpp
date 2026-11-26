@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "../resources/resource.h"
+#include "remote/file_transfer_history.h"
 
 namespace
 {
@@ -182,6 +183,11 @@ INT_PTR CALLBACK RDSDesktopActivity::dialogProcedure(HWND dialog, UINT message, 
 	if (command == IDCANCEL)
 	{
 		EndDialog(dialog, IDCANCEL);
+		return TRUE;
+	}
+	if (command == IDC_OPEN_TRANSFER_HISTORY)
+	{
+		ShowFileTransferHistory(dialog, reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE)));
 		return TRUE;
 	}
 	auto &activity = *data->activity;

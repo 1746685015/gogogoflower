@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "remote/file_transfer.h"
+#include "remote/file_transfer_history.h"
 #include "remote/remote_file_browser.h"
 #include "remote/remote_files_panel_ids.h"
 
@@ -44,6 +45,7 @@ constexpr int REMOVE_ID = 4111;
 constexpr int QUEUE_LIST_ID = 4112;
 constexpr int DETAILS_ID = 4113;
 constexpr int NEXT_PAGE_ID = 4114;
+constexpr int HISTORY_ID = 4115;
 
 std::wstring KnownFolder(const KNOWNFOLDERID &id)
 {
@@ -69,7 +71,8 @@ RDSRemoteFilesPanel::~RDSRemoteFilesPanel()
 		DestroyWindow(m_window);
 }
 
-bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey, RDSRemoteFileActions actions)
+bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
+	const std::wstring &peerCode, RDSRemoteFileActions actions)
 {
 	if (parent == nullptr || m_window != nullptr)
 		return false;
@@ -100,6 +103,7 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey, RDSRem
 		return false;
 	}
 	DragAcceptFiles(m_window, TRUE);
+	m_peerCode = peerCode;
 	std::vector<RDSFileJob> jobs;
 	m_canSaveQueue = m_store.open(queueKey) && m_store.load(&jobs);
 	for (auto &job : jobs)
@@ -204,6 +208,7 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 			if (m_actions.details)
 				m_actions.details();
 			break;
+		case HISTORY_ID: ShowFileTransferHistory(GetAncestor(m_window, GA_ROOT), m_instance); break;
 		case DISCONNECT_ID:
 			if (m_actions.disconnect)
 				m_actions.disconnect();
@@ -294,12 +299,14 @@ bool RDSRemoteFilesPanel::createControls()
 	m_cancelButton = createControl(L"Button", IDS_FILES_CANCEL, BUTTON_STYLE, PAUSE_ID);
 	m_removeButton = createControl(L"Button", IDS_FILES_REMOVE, BUTTON_STYLE, REMOVE_ID);
 	m_detailsButton = createControl(L"Button", IDS_FILES_DETAILS, BUTTON_STYLE, DETAILS_ID);
+	m_historyButton = createControl(L"Button", IDS_FILES_HISTORY, BUTTON_STYLE, HISTORY_ID);
 	m_disconnectButton = createControl(L"Button", IDS_FILES_DISCONNECT, BUTTON_STYLE, DISCONNECT_ID);
 	m_statusLabel = createControl(L"Edit", IDS_FILES_CONNECTING,
 		WS_TABSTOP | WS_VSCROLL | ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL, 0);
 	for (HWND control : {m_local.title, m_local.choose, m_local.up, m_local.path, m_local.list, m_remote.title,
 		m_remote.choose, m_remote.up, m_remote.path, m_remote.list, m_sendButton, m_downloadButton, m_queueTitle,
-		m_queueList, m_resumeButton, m_cancelButton, m_removeButton, m_detailsButton, m_disconnectButton, m_statusLabel, m_nextPage})
+		m_queueList, m_resumeButton, m_cancelButton, m_removeButton, m_detailsButton, m_historyButton,
+		m_disconnectButton, m_statusLabel, m_nextPage})
 	{
 		if (control == nullptr)
 			return false;
@@ -366,9 +373,9 @@ void RDSRemoteFilesPanel::layout(int width, int height)
 	ListView_SetColumnWidth(m_queueList, 1, pathWidth);
 	ListView_SetColumnWidth(m_queueList, 2, pathWidth);
 	ListView_SetColumnWidth(m_queueList, 3, progressWidth);
-	const int buttonWidth = (std::min)(scale(102), (std::max)(0, contentWidth - 4 * gap) / 5);
+	const int buttonWidth = (std::min)(scale(102), (std::max)(0, contentWidth - 5 * gap) / 6);
 	int position = margin;
-	for (HWND control : {m_resumeButton, m_cancelButton, m_removeButton, m_detailsButton})
+	for (HWND control : {m_resumeButton, m_cancelButton, m_removeButton, m_detailsButton, m_historyButton})
 	{
 		MoveWindow(control, position, buttonsTop, buttonWidth, buttonHeight, TRUE);
 		position += buttonWidth + gap;
@@ -1006,13 +1013,17 @@ void RDSRemoteFilesPanel::tick()
 			return;
 		m_queue[m_activeRow].progress = progress;
 		updateQueueRow(m_activeRow);
-		if (progress.state == RDSFileProgressState::FailedFileProgressState)
+		const bool complete = progress.state == RDSFileProgressState::CompletedFileProgressState;
+		const bool failed = progress.state == RDSFileProgressState::FailedFileProgressState;
+		if ((complete || failed) && !AppendFileTransferRecord(m_peerCode, m_queue[m_activeRow].job, progress))
+			m_historyWriteFailed = true;
+		if (failed)
 		{
 			m_queueRunning = false;
 			m_activeId = 0;
-			setStatus(progress.error);
+			setStatus(m_historyWriteFailed ? progress.error + L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : progress.error);
 		}
-		if (progress.state == RDSFileProgressState::CompletedFileProgressState)
+		if (complete)
 		{
 			const bool downloaded = !m_queue[m_activeRow].job.upload;
 			const bool displayed = m_queue[m_activeRow].job.destination == m_local.directory;
@@ -1035,7 +1046,8 @@ void RDSRemoteFilesPanel::tick()
 		if (next == m_queue.end())
 		{
 			m_queueRunning = false;
-			setStatus(text(IDS_FILES_QUEUE_COMPLETED));
+			setStatus(text(IDS_FILES_QUEUE_COMPLETED)
+				+ (m_historyWriteFailed ? L"\r\n" + text(IDS_FILE_HISTORY_WRITE_FAILED) : L""));
 		}
 		else if (next->job.scope != m_remoteScope)
 		{

@@ -427,6 +427,7 @@ int RDSRelayAppWindow::configureDeviceAccess(
 	SecureZeroMemory(m_deviceAccessToken.data(), m_deviceAccessToken.size() * sizeof(wchar_t));
 	m_deviceAccessToken = relayToken;
 	m_fileQueueKey = fileOnly ? address + L"\n" + std::to_wstring(port) + L"\n" + expectedId : L"";
+	m_filePeerCode = fileOnly ? expectedId : L"";
 	m_registeredRelayAddress = address;
 	m_registeredRelayPort = port;
 	m_deviceAccessPersistent = persistent;
@@ -1219,7 +1220,7 @@ bool RDSRelayAppWindow::createRemoteFilesPanel()
 		PostMessageW(m_window, WM_CLOSE, 0, 0);
 	};
 	m_remoteFiles = std::make_unique<RDSRemoteFilesPanel>();
-	return m_remoteFiles->init(m_sessionHost, m_fileQueueKey, std::move(actions));
+	return m_remoteFiles->init(m_sessionHost, m_fileQueueKey, m_filePeerCode, std::move(actions));
 }
 
 void RDSRelayAppWindow::showConnectionDetails()
