@@ -249,6 +249,12 @@ void RDSFileTaskController::finishManagedFile(std::uint64_t requestId, bool succ
 		m_fileProgress.confirmedBytes = m_fileProgress.totalBytes;
 }
 
+void RDSFileTaskController::rememberPreparedFileSize()
+{
+	if (m_senderRequestId != 0 && m_fileProgress.requestId == m_senderRequestId && m_sourceReady.load())
+		m_fileProgress.totalBytes = m_source.offer().fileSize;
+}
+
 RDSFileProgress RDSFileTaskController::fileProgress() const
 {
 	RDSFileProgress progress = m_fileProgress;
@@ -413,6 +419,7 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 		m_preparationWorker.join();
 	const auto stage = m_preparationStage;
 	m_preparationStage = RDSPreparationStage::IdlePreparationStage;
+	rememberPreparedFileSize();
 	if (FAILED(m_preparationResult))
 	{
 		if (m_correlatedOffer)
@@ -557,6 +564,8 @@ HRESULT RDSFileTaskController::handleMessage(
 		std::wstring targetPath;
 		HRESULT approval = S_OK;
 		const bool managed = offer.kind != RDSFileOfferKind::LegacyFileOfferKind;
+		if (managed && m_fileProgress.requestId == requestId)
+			m_fileProgress.totalBytes = offer.fileSize;
 		if (managed)
 		{
 			const auto choose = m_managedDestination;
@@ -762,6 +771,7 @@ HRESULT RDSFileTaskController::handleMessage(
 				m_preparationWorker.join();
 			if (m_senderWorker.joinable())
 				m_senderWorker.join();
+			rememberPreparedFileSize();
 			m_preparationStage = RDSPreparationStage::IdlePreparationStage;
 			m_sourceReady.store(false);
 			m_senderRequestId = 0;

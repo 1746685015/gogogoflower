@@ -80,6 +80,7 @@ private:
 	void stopReceiver();
 	HRESULT pollReceiver(std::wstring *status);
 	void finishManagedFile(std::uint64_t requestId, bool success, const std::wstring &error);
+	void rememberPreparedFileSize();
 	void closeSource();
 
 	std::wstring m_auditRole;
