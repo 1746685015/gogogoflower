@@ -175,7 +175,9 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 			const auto &target = m_dragJobs.front().upload ? m_remote : m_local;
 			const POINT point{GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)};
 			std::wstring directory;
-			const bool allowed = canDrop() && dropDirectory(target, point, &directory);
+			int folderRow = -1;
+			const bool allowed = canDrop() && dropDirectory(target, point, &directory, &folderRow);
+			highlightDropTarget(target.list, folderRow);
 			SetCursor(LoadCursorW(nullptr, allowed ? IDC_HAND : IDC_NO));
 		}
 		return 0;
@@ -184,6 +186,7 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		return 0;
 	case WM_CAPTURECHANGED:
 		m_dragJobs.clear();
+		highlightDropTarget(nullptr, -1);
 		return 0;
 	case WM_CANCELMODE:
 		endDrag();
@@ -545,6 +548,8 @@ void RDSRemoteFilesPanel::showListing(const std::wstring &rawListing)
 
 void RDSRemoteFilesPanel::showEntries(RDSFilePane &pane)
 {
+	if (m_dropHighlightList == pane.list)
+		highlightDropTarget(nullptr, -1);
 	SendMessageW(pane.list, WM_SETREDRAW, FALSE, 0);
 	ListView_DeleteAllItems(pane.list);
 	std::wstring folder = text(IDS_FILES_DIRECTORY);
@@ -812,7 +817,8 @@ bool RDSRemoteFilesPanel::canDrop() const
 	return m_ready && m_managed && m_canSaveQueue && !m_remoteScope.empty() && !m_browsePending;
 }
 
-bool RDSRemoteFilesPanel::dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory) const
+bool RDSRemoteFilesPanel::dropDirectory(const RDSFilePane &pane, POINT point,
+	std::wstring *directory, int *folderRow) const
 {
 	if (&pane == &m_local && pane.directory.empty())
 		return false;
@@ -825,8 +831,28 @@ bool RDSRemoteFilesPanel::dropDirectory(const RDSFilePane &pane, POINT point, st
 	const int row = ListView_SubItemHitTest(pane.list, &hit);
 	*directory = pane.directory;
 	if (row >= 0 && static_cast<std::size_t>(row) < pane.entries.size() && pane.entries[row].directory)
+	{
 		*directory = ChildPath(pane.directory, pane.entries[row].name);
+		if (folderRow != nullptr)
+			*folderRow = row;
+	}
 	return true;
+}
+
+void RDSRemoteFilesPanel::highlightDropTarget(HWND list, int row)
+{
+	if (row < 0)
+		list = nullptr;
+	if (m_dropHighlightList == list && m_dropHighlightRow == row)
+		return;
+	const HWND previousList = m_dropHighlightList;
+	const int previousRow = m_dropHighlightRow;
+	m_dropHighlightList = list;
+	m_dropHighlightRow = row;
+	if (previousList != nullptr)
+		ListView_SetItemState(previousList, previousRow, 0, LVIS_DROPHILITED);
+	if (list != nullptr)
+		ListView_SetItemState(list, row, LVIS_DROPHILITED, LVIS_DROPHILITED);
 }
 
 void RDSRemoteFilesPanel::beginDrag(bool upload)
@@ -850,6 +876,7 @@ void RDSRemoteFilesPanel::beginDrag(bool upload)
 void RDSRemoteFilesPanel::endDrag()
 {
 	m_dragJobs.clear();
+	highlightDropTarget(nullptr, -1);
 	if (GetCapture() == m_window)
 		ReleaseCapture();
 }
@@ -861,7 +888,7 @@ void RDSRemoteFilesPanel::acceptDrop(POINT point)
 	auto jobs = std::move(m_dragJobs);
 	endDrag();
 	std::wstring directory;
-	if (canDrop() && dropDirectory(jobs.front().upload ? m_remote : m_local, point, &directory))
+	if (canDrop() && dropDirectory(jobs.front().upload ? m_remote : m_local, point, &directory, nullptr))
 		enqueueJobs(std::move(jobs), directory);
 }
 
@@ -869,7 +896,7 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop)
 {
 	POINT point{};
 	std::wstring directory;
-	if (!canDrop() || !DragQueryPoint(drop, &point) || !dropDirectory(m_remote, point, &directory))
+	if (!canDrop() || !DragQueryPoint(drop, &point) || !dropDirectory(m_remote, point, &directory, nullptr))
 	{
 		setStatus(text(IDS_FILES_DROP_TARGET));
 		return;

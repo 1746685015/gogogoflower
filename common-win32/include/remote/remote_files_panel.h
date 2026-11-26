@@ -92,7 +92,8 @@ private:
 	std::vector<RDSFileJob> selectedJobs(bool upload) const;
 	void enqueueJobs(std::vector<RDSFileJob> jobs, const std::wstring &directory);
 	bool canDrop() const;
-	bool dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory) const;
+	bool dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory, int *folderRow) const;
+	void highlightDropTarget(HWND list, int row);
 	void beginDrag(bool upload);
 	void endDrag();
 	void acceptDrop(POINT point);
@@ -135,6 +136,8 @@ private:
 	RDSFileQueueStore m_store;
 	std::vector<RDSQueuedFile> m_queue;
 	std::vector<RDSFileJob> m_dragJobs;
+	HWND m_dropHighlightList = nullptr;
+	int m_dropHighlightRow = -1;
 	std::size_t m_activeRow = 0;
 	std::uint64_t m_activeId = 0;
 	int m_dpi = 96;
