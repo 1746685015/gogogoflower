@@ -12,10 +12,14 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "remote/task_protocol.h"
@@ -41,8 +45,16 @@ private:
 	RDSTerminalTaskRunner(const RDSTerminalTaskRunner &) = delete;
 	RDSTerminalTaskRunner &operator=(const RDSTerminalTaskRunner &) = delete;
 
+	void inputWriterLoop(HANDLE pipe);
+	void stopInputWriter();
+
 	std::mutex m_inputMutex;
+	std::condition_variable m_inputAvailable;
 	HANDLE m_inputPipe;
+	std::deque<std::vector<char>> m_pendingInput;
+	std::size_t m_pendingInputBytes;
+	bool m_inputStopping;
+	std::thread m_inputWriter;
 };
 }
 

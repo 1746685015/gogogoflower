@@ -22,7 +22,23 @@
 namespace
 {
 constexpr std::size_t MAXIMUM_CAPTURED_OUTPUT_BYTES = 1024U * 1024U;
+constexpr std::size_t MAXIMUM_DRAIN_CHUNKS_PER_TICK = 16U;
 constexpr DWORD PROCESS_POLL_MILLISECONDS = 20;
+
+std::wstring SystemCmdExecutablePath()
+{
+	std::array<wchar_t, MAX_PATH> systemDirectory = {};
+	const UINT length = GetSystemDirectoryW(
+		systemDirectory.data(),
+		static_cast<UINT>(systemDirectory.size()));
+	if (length == 0 || length >= systemDirectory.size())
+		return std::wstring();
+	std::wstring path(systemDirectory.data(), length);
+	if (!path.empty() && path.back() != L'\\')
+		path.push_back(L'\\');
+	path += L"cmd.exe";
+	return path;
+}
 
 class RDSScopedHandle
 {
@@ -63,9 +79,10 @@ private:
 	HANDLE m_handle;
 };
 
-HRESULT DrainPipe(HANDLE pipe, std::vector<std::uint8_t> *output)
+HRESULT DrainPipe(HANDLE pipe, std::vector<std::uint8_t> *output, bool boundedTick)
 {
-	while (output->size() < MAXIMUM_CAPTURED_OUTPUT_BYTES)
+	std::size_t chunks = 0;
+	while (!boundedTick || chunks < MAXIMUM_DRAIN_CHUNKS_PER_TICK)
 	{
 		DWORD available = 0;
 		if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr))
@@ -78,14 +95,22 @@ HRESULT DrainPipe(HANDLE pipe, std::vector<std::uint8_t> *output)
 		std::array<std::uint8_t, 4096> buffer = {};
 		const DWORD requested = static_cast<DWORD>((std::min<std::size_t>)(
 			buffer.size(),
-			(std::min<std::size_t>)(available, MAXIMUM_CAPTURED_OUTPUT_BYTES - output->size())));
+			available));
 		DWORD bytesRead = 0;
 		if (!ReadFile(pipe, buffer.data(), requested, &bytesRead, nullptr))
 		{
 			const DWORD error = GetLastError();
 			return error == ERROR_BROKEN_PIPE ? S_FALSE : HRESULT_FROM_WIN32(error);
 		}
-		output->insert(output->end(), buffer.begin(), buffer.begin() + bytesRead);
+		// Keep draining past the capture cap so chatty child processes cannot deadlock on a full pipe.
+		if (output->size() < MAXIMUM_CAPTURED_OUTPUT_BYTES)
+		{
+			const std::size_t keep = (std::min<std::size_t>)(
+				bytesRead,
+				MAXIMUM_CAPTURED_OUTPUT_BYTES - output->size());
+			output->insert(output->end(), buffer.begin(), buffer.begin() + keep);
+		}
+		++chunks;
 	}
 	return S_OK;
 }
@@ -123,7 +148,10 @@ HRESULT RDSCommandTaskRunner::run(
 	if (!SetHandleInformation(readPipe.get(), HANDLE_FLAG_INHERIT, 0))
 		return HRESULT_FROM_WIN32(GetLastError());
 
-	std::wstring commandLine = L"cmd.exe /D /S /C " + command;
+	const std::wstring cmdPath = SystemCmdExecutablePath();
+	if (cmdPath.empty())
+		return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+	std::wstring commandLine = L"\"" + cmdPath + L"\" /D /S /C " + command;
 	std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
 	mutableCommand.push_back(L'\0');
 	STARTUPINFOW startup = {};
@@ -145,7 +173,7 @@ HRESULT RDSCommandTaskRunner::run(
 		sizeof(jobLimits)))
 		return HRESULT_FROM_WIN32(GetLastError());
 	if (!CreateProcessW(
-		nullptr,
+		cmdPath.c_str(),
 		mutableCommand.data(),
 		nullptr,
 		nullptr,
@@ -178,7 +206,7 @@ HRESULT RDSCommandTaskRunner::run(
 	bool cancelled = false;
 	while (WaitForSingleObject(processHandle.get(), 0) == WAIT_TIMEOUT)
 	{
-		DrainPipe(readPipe.get(), output);
+		DrainPipe(readPipe.get(), output, true);
 		if (cancelRequested->load())
 		{
 			cancelled = true;
@@ -194,7 +222,7 @@ HRESULT RDSCommandTaskRunner::run(
 		Sleep(PROCESS_POLL_MILLISECONDS);
 	}
 	WaitForSingleObject(processHandle.get(), 5000);
-	DrainPipe(readPipe.get(), output);
+	DrainPipe(readPipe.get(), output, false);
 
 	DWORD exitCode = static_cast<DWORD>(-1);
 	if (!GetExitCodeProcess(processHandle.get(), &exitCode))

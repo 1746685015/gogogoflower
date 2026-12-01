@@ -339,6 +339,8 @@ HRESULT RDSClientSessionController::handleKeyExchangeMessage(
 		{
 			connection->closeSession(m_sessionId);
 			stop();
+			*status = L"验证码错误或对方已暂时锁定，请核对后重试。";
+			return S_OK;
 		}
 		*status = L"The Server rejected end-to-end key verification.";
 		return S_OK;
@@ -347,9 +349,23 @@ HRESULT RDSClientSessionController::handleKeyExchangeMessage(
 	std::vector<std::uint8_t> response;
 	if (messageType == RDSRelayMessageType::KeyCommitRelayMessageType)
 	{
-		if (m_keyExchange->receiveCommit(payload, &response)
-			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		const RDSKeyExchangeResult commitResult = m_keyExchange->receiveCommit(payload, &response);
+		if (commitResult != RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			if (commitResult == RDSKeyExchangeResult::IncompatibleVersionKeyExchangeResult)
+			{
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					requestId,
+					m_sessionId,
+					{});
+				connection->closeSession(m_sessionId);
+				stop();
+				*status = L"对方版本过旧或不兼容，请将双方升级到最新版本。";
+				return S_OK;
+			}
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
 		const int sendResult = connection->sendTaskMessage(
 			RDSRelayMessageType::KeyRevealRelayMessageType,
 			requestId,
@@ -462,9 +478,26 @@ HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
 		return E_INVALIDARG;
 	if (m_fileOnlySession)
 	{
+		RDSAeadKeyMaterial fileKeyMaterial;
+		if (m_keyExchange->takeKeyMaterial(&fileKeyMaterial)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		}
+		const int cipherResult = m_connection != nullptr
+			? m_connection->setSessionTaskCipher(m_sessionId, fileKeyMaterial)
+			: ERROR_INVALID_STATE;
+		fileKeyMaterial.clear();
+		if (cipherResult != ERROR_SUCCESS)
+		{
+			if (m_connection != nullptr)
+				m_connection->closeSession(m_sessionId);
+			stop();
+			return HRESULT_FROM_WIN32(cipherResult);
+		}
 		m_keyExchange.reset();
 		m_fileExchangeAuthenticated = true;
-		*status = L"Device identity verified; waiting for file session readiness.";
+		*status = L"Device identity verified; end-to-end file encryption ready.";
 		return S_OK;
 	}
 	std::wstring peerFingerprint;
@@ -540,6 +573,11 @@ HRESULT RDSClientSessionController::onInvitation(
 		{
 			receiveWhiteboard(sender, message);
 		}));
+		m_displayOptionsChannelReady = SUCCEEDED(m_viewer.enableDisplayOptions([this](long sender, RDSDisplayOptionOperation operation)
+		{
+			receiveDisplayOption(sender, operation);
+		}));
+		resetDisplayOptionState();
 		if (m_loopback)
 		{
 			m_bridge = std::make_unique<RDSLoopbackBridge>();
@@ -568,7 +606,13 @@ HRESULT RDSClientSessionController::onInvitation(
 		}
 	}
 	ClearSensitiveString(&connectionString);
-	return SUCCEEDED(result) ? S_FALSE : result;
+	if (FAILED(result))
+	{
+		connection->closeSession(sessionId);
+		stop();
+		return result;
+	}
+	return S_FALSE;
 }
 
 HRESULT RDSClientSessionController::onControlMessage(
@@ -591,6 +635,10 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = true;
+		m_viewer.refreshCursorHooks();
+		syncHostCursorVisibility(true);
+		m_viewer.focusViewer();
+		notifyViewerOptionsState();
 		*status = m_deviceAccessSession
 			? L"Keyboard and mouse control granted."
 			: L"Control request approved; this Client is interactive.";
@@ -601,7 +649,9 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		resetDisplayOptionState();
 		closeWhiteboard();
+		notifyViewerOptionsState();
 		*status = L"Control request denied; another controller may be active.";
 		*nextButtonLabel = L"Request control";
 		return S_OK;
@@ -610,7 +660,9 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		resetDisplayOptionState();
 		closeWhiteboard();
+		notifyViewerOptionsState();
 		*status = L"Server revoked control; this Client remains view-only.";
 		*nextButtonLabel = L"Request control";
 		return S_OK;
@@ -911,8 +963,12 @@ HRESULT RDSClientSessionController::onTaskMessage(
 
 void RDSClientSessionController::stop()
 {
+	if (m_connection != nullptr && m_sessionId != RDSRelaySessionId())
+		m_connection->clearSessionTaskCipher(m_sessionId);
 	closeWhiteboard();
 	m_whiteboardChannelReady = false;
+	m_displayOptionsChannelReady = false;
+	resetDisplayOptionState();
 	m_fileTasks.stop();
 	if (m_bridge)
 		m_bridge->stop();
@@ -1000,7 +1056,9 @@ HRESULT RDSClientSessionController::toggleControl(
 	{
 		m_controlGranted = false;
 		m_controlPending = false;
+		resetDisplayOptionState();
 		closeWhiteboard();
+		notifyViewerOptionsState();
 		*status = L"Control released; this Client remains view-only.";
 		*nextButtonLabel = L"Request control";
 	}
@@ -1049,8 +1107,20 @@ HRESULT RDSClientSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
+	if (m_transportReadiness.isStreaming())
+		m_viewer.refreshCursorHooks();
 	*nextButtonLabel = L"Request control";
 	const auto now = std::chrono::steady_clock::now();
+	if (m_controlGranted && m_displayOptionsChannelReady && m_transportReadiness.isStreaming())
+	{
+		const bool wantHostHidden = m_viewer.cursorMode() != RDSViewerCursorMode::StandardCursorMode;
+		if (wantHostHidden != m_viewer.isHostCursorHidden()
+			&& m_hostCursorSyncAttempts < 6U
+			&& now >= m_hostCursorSyncRetryAt)
+		{
+			syncHostCursorVisibility(false);
+		}
+	}
 	const bool whiteboardTimedOut = m_whiteboardDeadline != std::chrono::steady_clock::time_point()
 		&& now >= m_whiteboardDeadline;
 	if (whiteboardTimedOut || m_whiteboard.sendFailed())
@@ -1059,6 +1129,28 @@ HRESULT RDSClientSessionController::updateControlLease(
 		closeWhiteboard();
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
 		*status = whiteboardTimedOut ? L"对方没有开启白板。请确认双方使用支持白板的版本。" : L"白板同步中断。";
+		return S_OK;
+	}
+	if (m_remoteWallpaperPending
+		&& m_remoteWallpaperDeadline != std::chrono::steady_clock::time_point()
+		&& now >= m_remoteWallpaperDeadline)
+	{
+		m_remoteWallpaperPending = false;
+		m_remoteWallpaperDeadline = {};
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = L"对方未响应壁纸切换，请确认被控端已更新到最新版本。";
+		return S_OK;
+	}
+	if (m_displayQualityPending
+		&& m_displayQualityDeadline != std::chrono::steady_clock::time_point()
+		&& now >= m_displayQualityDeadline)
+	{
+		m_displayQualityPending = false;
+		m_displayQualityDeadline = {};
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = L"对方未响应模式切换，请确认被控端已更新到最新版本。";
 		return S_OK;
 	}
 	if (m_fileOnlySession)
@@ -1270,6 +1362,26 @@ bool RDSClientSessionController::isWhiteboardOpening() const
 	return m_whiteboardDeadline != std::chrono::steady_clock::time_point();
 }
 
+long RDSClientSessionController::viewerColorDepth() const
+{
+	return m_displayQualityLevel;
+}
+
+bool RDSClientSessionController::isRemoteWallpaperHidden() const
+{
+	return m_remoteWallpaperHidden;
+}
+
+RDSViewerCursorMode RDSClientSessionController::cursorMode() const
+{
+	return m_viewer.cursorMode();
+}
+
+bool RDSClientSessionController::isDotCursorEnabled() const
+{
+	return m_viewer.isDotCursorEnabled();
+}
+
 HRESULT RDSClientSessionController::beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status)
 {
 	if (requestId == nullptr || status == nullptr)
@@ -1318,12 +1430,131 @@ bool RDSClientSessionController::supportsApplicationAction(
 		return m_whiteboardChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::ClearWhiteboardApplicationAction)
 		return m_controlGranted && m_whiteboard.isOpen();
+	if (action == RDSApplicationAction::ToggleDotCursorApplicationAction)
+		return m_transportReadiness.isStreaming();
+	if (action == RDSApplicationAction::CycleColorDepthApplicationAction
+		|| action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction)
+		return m_displayOptionsChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
 	return action == RDSApplicationAction::RequestDiagnosticsApplicationAction
 		|| action == RDSApplicationAction::ToggleTerminalApplicationAction
 		|| action == RDSApplicationAction::OfferBackupApplicationAction
 		|| action == RDSApplicationAction::CancelFileTasksApplicationAction
 		|| action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction;
+}
+
+void RDSClientSessionController::resetDisplayOptionState()
+{
+	m_remoteWallpaperHidden = false;
+	m_remoteWallpaperPending = false;
+	m_remoteWallpaperDeadline = {};
+	m_displayQualityLevel = 32;
+	m_displayQualityPending = false;
+	m_displayQualityDeadline = {};
+	m_hostCursorSyncRetryAt = {};
+	m_hostCursorSyncAttempts = 0;
+	m_viewer.setHostCursorHidden(false);
+	m_viewer.setHostCursorKind(RDSHostCursorKind::UnknownHostCursorKind);
+}
+
+void RDSClientSessionController::syncHostCursorVisibility(bool resetAttempts)
+{
+	if (resetAttempts)
+	{
+		m_hostCursorSyncAttempts = 0;
+		m_hostCursorSyncRetryAt = {};
+	}
+	if (!m_controlGranted || !m_displayOptionsChannelReady || !m_transportReadiness.isStreaming())
+		return;
+	const bool wantHostHidden = m_viewer.cursorMode() != RDSViewerCursorMode::StandardCursorMode;
+	if (!wantHostHidden)
+		m_viewer.setHostCursorHidden(false);
+	const HRESULT result = m_viewer.sendDisplayOption(wantHostHidden
+		? RDSDisplayOptionOperation::HideHostCursorDisplayOption
+		: RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
+	++m_hostCursorSyncAttempts;
+	m_hostCursorSyncRetryAt = std::chrono::steady_clock::now()
+		+ std::chrono::milliseconds(SUCCEEDED(result) ? 450 : 250);
+}
+
+void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
+{
+	if (sender != CONST_ATTENDEE_ID_HOST || !m_transportReadiness.isStreaming())
+		return;
+	switch (operation)
+	{
+	case RDSDisplayOptionOperation::HideHostCursorDisplayOption:
+		m_viewer.setHostCursorHidden(true);
+		m_hostCursorSyncAttempts = 0;
+		return;
+	case RDSDisplayOptionOperation::ShowHostCursorDisplayOption:
+		m_viewer.setHostCursorHidden(false);
+		m_hostCursorSyncAttempts = 0;
+		return;
+	case RDSDisplayOptionOperation::HostCursorArrowDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::ArrowHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorIBeamDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::IBeamHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorHandDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::HandHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorSizeWEDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::SizeWEHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorSizeNSDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::SizeNSHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorSizeNWSEDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::SizeNWSEHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorSizeNESWDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::SizeNESWHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorWaitDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::WaitHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorSizeAllDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::SizeAllHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorCrossDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::CrossHostCursorKind);
+		return;
+	case RDSDisplayOptionOperation::HostCursorOtherDisplayOption:
+		m_viewer.setHostCursorKind(RDSHostCursorKind::OtherHostCursorKind);
+		return;
+	default:
+		break;
+	}
+	if (operation == RDSDisplayOptionOperation::HideWallpaperDisplayOption
+		|| operation == RDSDisplayOptionOperation::RestoreWallpaperDisplayOption
+		|| operation == RDSDisplayOptionOperation::WallpaperFailedDisplayOption)
+	{
+		m_remoteWallpaperPending = false;
+		m_remoteWallpaperDeadline = {};
+		if (operation == RDSDisplayOptionOperation::HideWallpaperDisplayOption)
+			m_remoteWallpaperHidden = true;
+		else if (operation == RDSDisplayOptionOperation::RestoreWallpaperDisplayOption)
+			m_remoteWallpaperHidden = false;
+	}
+	else if (operation == RDSDisplayOptionOperation::QualityFastDisplayOption
+		|| operation == RDSDisplayOptionOperation::QualityBalancedDisplayOption
+		|| operation == RDSDisplayOptionOperation::QualityCrispDisplayOption)
+	{
+		m_displayQualityPending = false;
+		m_displayQualityDeadline = {};
+		m_displayQualityLevel = operation == RDSDisplayOptionOperation::QualityFastDisplayOption
+			? 16
+			: (operation == RDSDisplayOptionOperation::QualityCrispDisplayOption ? 32 : 24);
+	}
+	notifyViewerOptionsState();
+}
+
+void RDSClientSessionController::notifyViewerOptionsState()
+{
+	if (const HWND window = GetAncestor(m_sessionHost, GA_ROOT))
+		PostMessageW(window, VIEWER_OPTIONS_CHANGED_MESSAGE, 0, 0);
 }
 
 void RDSClientSessionController::receiveWhiteboard(long sender, const RDSWhiteboardMessage &message)
@@ -1404,6 +1635,85 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		|| action == RDSApplicationAction::ClearWhiteboardApplicationAction)
 	{
 		return performWhiteboardAction(action, status);
+	}
+	if (action == RDSApplicationAction::CycleColorDepthApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_ACCESSDENIED;
+		if (m_displayQualityPending)
+		{
+			*status = L"正在等待被控端切换显示模式…";
+			return S_FALSE;
+		}
+		const long next = m_displayQualityLevel == 32 ? 24 : (m_displayQualityLevel == 24 ? 16 : 32);
+		const RDSDisplayOptionOperation op = next == 16
+			? RDSDisplayOptionOperation::QualityFastDisplayOption
+			: (next == 32
+				? RDSDisplayOptionOperation::QualityCrispDisplayOption
+				: RDSDisplayOptionOperation::QualityBalancedDisplayOption);
+		m_displayQualityPending = true;
+		m_displayQualityDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		const HRESULT result = m_viewer.sendDisplayOption(op);
+		if (FAILED(result))
+		{
+			m_displayQualityPending = false;
+			m_displayQualityDeadline = {};
+		}
+		else
+		{
+			*status = next == 16
+				? L"已请求切换为流畅模式（20 fps 弱网省流，关闭窗口动画以降低带宽占用）。"
+				: (next == 24
+					? L"已请求切换为均衡模式（30 fps 省流均衡，保留窗口缩放动画）。"
+					: L"已请求切换为高刷模式（60 fps 原画动效 + 32 位 AVC/硬件加速 + 完整窗口缩放动画）。");
+		}
+		notifyViewerOptionsState();
+		return result;
+	}
+	if (action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_ACCESSDENIED;
+		if (m_remoteWallpaperPending)
+		{
+			*status = L"正在等待被控端响应壁纸切换…";
+			return S_FALSE;
+		}
+		const bool requestHide = !m_remoteWallpaperHidden;
+		m_remoteWallpaperPending = true;
+		m_remoteWallpaperDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		const HRESULT result = m_viewer.sendDisplayOption(requestHide
+			? RDSDisplayOptionOperation::HideWallpaperDisplayOption
+			: RDSDisplayOptionOperation::RestoreWallpaperDisplayOption);
+		if (FAILED(result))
+		{
+			m_remoteWallpaperPending = false;
+			m_remoteWallpaperDeadline = {};
+		}
+		else
+		{
+			*status = requestHide ? L"已请求被控端临时隐藏壁纸以提升刷新速度（断开自动恢复）。"
+				: L"已请求被控端恢复原桌面壁纸。";
+		}
+		notifyViewerOptionsState();
+		return result;
+	}
+	if (action == RDSApplicationAction::ToggleDotCursorApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_PENDING;
+		const RDSViewerCursorMode current = m_viewer.cursorMode();
+		const RDSViewerCursorMode next = current == RDSViewerCursorMode::HiddenLocalCursorMode
+			? RDSViewerCursorMode::DotCursorMode
+			: RDSViewerCursorMode::HiddenLocalCursorMode;
+		m_viewer.setCursorMode(next);
+		syncHostCursorVisibility(true);
+		m_viewer.focusViewer();
+		notifyViewerOptionsState();
+		*status = next == RDSViewerCursorMode::HiddenLocalCursorMode
+			? L"已切换为极速丝滑单光标（默认：隐藏被控端重复箭头，主控端原生高刷 0 延迟跟随）。"
+			: L"已切换为极简小圆点单光标（隐藏被控端箭头，仅保留 0 延迟小圆点）。";
+		return S_OK;
 	}
 	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
 	{

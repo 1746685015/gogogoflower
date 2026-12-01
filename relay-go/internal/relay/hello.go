@@ -30,6 +30,8 @@ const (
 	capabilityBackendDirect    uint64 = 1 << 14
 	capabilityBackendLoopback  uint64 = 1 << 15
 	capabilityBackendFiles     uint64 = 1 << 16
+	capabilityDeviceCodeRoute  uint64 = 1 << 17
+	capabilityServerTime       uint64 = 1 << 18
 	desktopModeCapabilities           = capabilityBackendDirect | capabilityBackendLoopback
 	backendModeCapabilities           = desktopModeCapabilities | capabilityBackendFiles
 
@@ -39,7 +41,7 @@ const (
 		capabilityDirectStream | capabilityE2EAEAD | capabilityDeviceIdentityV2 |
 		capabilityMultiViewer | capabilityTaskChannels | capabilityTransportReady | capabilityStreamStartup |
 		capabilityTransportRestart | capabilityDataLease | capabilityLoopbackBridge | capabilityKeyRotation |
-		capabilityBackendAgreement | backendModeCapabilities
+		capabilityBackendAgreement | backendModeCapabilities | capabilityDeviceCodeRoute | capabilityServerTime
 )
 
 type helloRequest struct {
@@ -52,11 +54,17 @@ type helloRequest struct {
 }
 
 type helloResponse struct {
-	ProtocolVersion uint16
-	BuildVersion    string
-	Capabilities    uint64
-	Nonce           string
-	MaximumPayload  uint32
+	ProtocolVersion   uint16
+	BuildVersion      string
+	Capabilities      uint64
+	Nonce             string
+	MaximumPayload    uint32
+	RegisterChallenge string `json:",omitempty"`
+	ServerTimeUnix    int64  `json:",omitempty"`
+}
+
+type registerOkResponse struct {
+	NextChallenge string
 }
 
 func decodeHelloRequest(payload []byte, serverMaximumPayload uint32) (helloRequest, error) {

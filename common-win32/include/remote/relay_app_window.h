@@ -48,6 +48,9 @@ public:
 	bool hasAuthenticatedSession() const;
 	bool didAuthenticateSession() const;
 	bool isTemporaryAccessConsumed() const;
+	bool isTemporaryAccessExpired() const;
+	bool isDispatching() const;
+	unsigned int authLockoutRemainingSeconds() const;
 	bool canRevokeControl() const;
 	void revokeControl();
 	std::wstring status() const;
@@ -90,9 +93,12 @@ private:
 	void layoutControls(int width, int height);
 	void layoutFullscreen(int width, int height);
 	void updateWhiteboardControls();
+	void updateViewerOptionControls();
 	void setControlButtonLabel(const wchar_t *label);
 	void toggleFullscreen();
 	void setFullscreen(bool fullscreen);
+	void toggleDrawer(bool forceExpand = false);
+	void updateDrawerVisibility();
 	void resizeFullscreenToMonitor();
 	void updateFullscreenShortcut(bool active);
 	void stopViewerPresentation();
@@ -143,6 +149,7 @@ private:
 	void appendLog(const std::wstring &message);
 	void setConnectionControlsEnabled(bool enabled);
 	void setStatus(const std::wstring &status);
+	void restoreViewerFocus();
 	int scaled(int value) const;
 
 	RDSRelayRole m_role;
@@ -167,11 +174,20 @@ private:
 	HWND m_whiteboardButton = nullptr;
 	HWND m_clearWhiteboardButton = nullptr;
 	HWND m_detailsButton = nullptr;
+	HWND m_quickFileButton = nullptr;
+	HWND m_quickDisplayButton = nullptr;
+	HWND m_quickTerminalButton = nullptr;
+	HWND m_qualityButton = nullptr;
+	HWND m_wallpaperButton = nullptr;
+	HWND m_cursorButton = nullptr;
+	HWND m_drawerButton = nullptr;
+	bool m_drawerExpanded = false;
 	HMENU m_sessionMenu;
 	HMENU m_windowedMenu;
 	WINDOWPLACEMENT m_windowedPlacement;
 	LONG_PTR m_windowedStyle;
 	LONG_PTR m_sessionHostStyle;
+	HFONT m_uiFont = nullptr;
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
@@ -201,6 +217,7 @@ private:
 	bool m_deviceAccessPersistent;
 	bool m_fileOnly;
 	bool m_temporaryAccessConsumed;
+	unsigned int m_dispatchDepth = 0;
 	std::chrono::steady_clock::time_point m_deviceAccessEnabledAt;
 	std::unique_ptr<RDSRemoteFilesPanel> m_remoteFiles;
 	std::unique_ptr<RDSConnectionDetails> m_connectionDetails;

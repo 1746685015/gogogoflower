@@ -87,7 +87,9 @@ public:
 		std::size_t capacity,
 		std::size_t *bytesRead);
 	RDSKcpChannelResult update(std::uint32_t currentMilliseconds);
+	RDSKcpChannelResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
+	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
 	RDSKcpMetrics metrics() const;
@@ -319,6 +321,32 @@ RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::update(
 	return collectOutput();
 }
 
+RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::flush(
+	std::uint32_t currentMilliseconds)
+{
+	if (m_state != RDSKcpChannelState::ActiveKcpChannelState)
+		return RDSKcpChannelResult::NotActiveKcpChannelResult;
+	m_now = currentMilliseconds;
+	if (!m_clockInitialized)
+	{
+		m_clockInitialized = true;
+		m_lastRotation = currentMilliseconds;
+	}
+	if (m_aeadCodec)
+		m_aeadCodec->retirePreviousKey(currentMilliseconds);
+	if (m_offer.keyRotation)
+	{
+		const auto keyResult = updateKeys(currentMilliseconds);
+		if (keyResult != RDSKcpChannelResult::SuccessKcpChannelResult)
+			return keyResult;
+	}
+	const RDSKcpChannelResult flushResult =
+		MapAdapterResult(m_adapter.flush(currentMilliseconds));
+	if (flushResult != RDSKcpChannelResult::SuccessKcpChannelResult)
+		return flushResult;
+	return collectOutput();
+}
+
 RDSKcpChannelResult RDSKcpChannel::RDSKcpChannelData::collectOutput()
 {
 	std::vector<std::uint8_t> datagram;
@@ -431,6 +459,13 @@ std::uint32_t RDSKcpChannel::RDSKcpChannelData::nextUpdateTime(
 	return m_state == RDSKcpChannelState::ActiveKcpChannelState
 		? m_adapter.nextUpdateTime(currentMilliseconds)
 		: currentMilliseconds;
+}
+
+bool RDSKcpChannel::RDSKcpChannelData::shouldFlushNow(
+	std::uint32_t currentMilliseconds) const
+{
+	return m_state == RDSKcpChannelState::ActiveKcpChannelState
+		&& m_adapter.shouldFlushNow(currentMilliseconds);
 }
 
 bool RDSKcpChannel::RDSKcpChannelData::takeOutputPacket(
@@ -546,10 +581,22 @@ RDSKcpChannelResult RDSKcpChannel::update(
 	return m_data->update(currentMilliseconds);
 }
 
+RDSKcpChannelResult RDSKcpChannel::flush(
+	std::uint32_t currentMilliseconds)
+{
+	return m_data->flush(currentMilliseconds);
+}
+
 std::uint32_t RDSKcpChannel::nextUpdateTime(
 	std::uint32_t currentMilliseconds) const
 {
 	return m_data->nextUpdateTime(currentMilliseconds);
+}
+
+bool RDSKcpChannel::shouldFlushNow(
+	std::uint32_t currentMilliseconds) const
+{
+	return m_data->shouldFlushNow(currentMilliseconds);
 }
 
 bool RDSKcpChannel::takeOutputPacket(std::vector<std::uint8_t> *packet)

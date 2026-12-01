@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "remote/device_identity.h"
 #include "remote/hello_negotiation.h"
 #include "remote/pairing_token.h"
 #include "remote/relay_protocol.h"
@@ -41,7 +42,7 @@
 namespace
 {
 constexpr long CONNECT_TIMEOUT_SECONDS = 5;
-constexpr long SELECT_INTERVAL_SECONDS = 1;
+constexpr long SELECT_INTERVAL_MICROSECONDS = 200000;
 constexpr long HEARTBEAT_INTERVAL_SECONDS = 30;
 constexpr long MANAGED_HEARTBEAT_INTERVAL_SECONDS = 5;
 constexpr auto MANAGED_RELAY_RESPONSE_TIMEOUT = std::chrono::seconds(15);
@@ -50,6 +51,43 @@ constexpr unsigned long MINIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 30;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
 constexpr unsigned long DEFAULT_PAIRING_TOKEN_MAXIMUM_USES = 1;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_USES = 8;
+constexpr std::size_t DEVICE_CODE_DIGIT_LENGTH = 9;
+
+std::int64_t MonotonicMilliseconds64()
+{
+	return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool IsValidDeviceRouteCode(const std::wstring &value)
+{
+	if (value.size() != DEVICE_CODE_DIGIT_LENGTH || value.front() < L'1' || value.front() > L'9')
+		return false;
+	for (wchar_t character : value)
+	{
+		if (character < L'0' || character > L'9')
+			return false;
+	}
+	return true;
+}
+
+bool IsValidRelayCredential(const std::wstring &value)
+{
+	return remote::IsValidPairingToken(value) || IsValidDeviceRouteCode(value);
+}
+
+std::string EncodeLowerHex(const std::uint8_t *bytes, std::size_t size)
+{
+	static constexpr char HEX[] = "0123456789abcdef";
+	std::string encoded;
+	encoded.resize(size * 2U);
+	for (std::size_t index = 0; index < size; ++index)
+	{
+		encoded[index * 2U] = HEX[bytes[index] >> 4U];
+		encoded[index * 2U + 1U] = HEX[bytes[index] & 0x0fU];
+	}
+	return encoded;
+}
 
 std::uint64_t BackendCapabilities(remote::RDSRdpBackendPolicy policy)
 {
@@ -110,24 +148,6 @@ bool GetPairedBackend(
 		return false;
 	*backend = selected;
 	return true;
-}
-
-bool IsRetryableRelayNetworkError(int errorCode)
-{
-	switch (errorCode)
-	{
-	case WSAECONNRESET:
-	case WSAECONNREFUSED:
-	case WSAENETDOWN:
-	case WSAENETRESET:
-	case WSAENETUNREACH:
-	case WSAEHOSTUNREACH:
-	case WSAETIMEDOUT:
-	case WSATRY_AGAIN:
-		return true;
-	default:
-		return false;
-	}
 }
 
 struct RDSAddressInfoDeleter
@@ -334,6 +354,26 @@ int LoadTlsClientOptions(
 	options->trustMode = remote::RDSTlsTrustMode::PinnedCertificateTlsTrustMode;
 	return ERROR_SUCCESS;
 }
+bool IsEncryptedFileTaskMessage(remote::RDSRelayMessageType messageType)
+{
+	switch (messageType)
+	{
+	case remote::RDSRelayMessageType::FileOfferRelayMessageType:
+	case remote::RDSRelayMessageType::FileAcceptRelayMessageType:
+	case remote::RDSRelayMessageType::FileChunkRelayMessageType:
+	case remote::RDSRelayMessageType::FileAckRelayMessageType:
+	case remote::RDSRelayMessageType::FileFinishRelayMessageType:
+	case remote::RDSRelayMessageType::FileVerifyRelayMessageType:
+	case remote::RDSRelayMessageType::FileCancelRelayMessageType:
+	case remote::RDSRelayMessageType::FileListRequestRelayMessageType:
+	case remote::RDSRelayMessageType::FileListResultRelayMessageType:
+	case remote::RDSRelayMessageType::FilePullRequestRelayMessageType:
+	case remote::RDSRelayMessageType::TaskErrorRelayMessageType:
+		return true;
+	default:
+		return false;
+	}
+}
 }
 
 namespace remote
@@ -408,8 +448,10 @@ public:
 		const std::wstring &token,
 		RDSRdpBackendPolicy backendPolicy,
 		bool monitorLiveness);
+	void abortIo();
 	void stop();
 	bool isRunning() const;
+	std::uint32_t maximumPayload() const;
 	RDSConnectionCounters tcpCounters() const;
 	void setDataObserver(
 		const RDSRelaySessionId &sessionId,
@@ -438,6 +480,10 @@ public:
 		std::uint64_t requestId,
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &payload);
+	int setSessionTaskCipher(
+		const RDSRelaySessionId &sessionId,
+		const RDSAeadKeyMaterial &keyMaterial);
+	void clearSessionTaskCipher(const RDSRelaySessionId &sessionId);
 
 private:
 	RDSRelayConnectionData(const RDSRelayConnectionData &) = delete;
@@ -450,9 +496,14 @@ private:
 	int sendPairingCredential(
 		RDSRelayMessageType messageType,
 		const std::wstring &token);
+	int flushPendingDeviceRegister();
 	int eventLoop();
 	int handleFrame(const RDSRelayFrame &frame, bool *shouldClose);
 	int sendFrame(const RDSRelayFrame &frame);
+	int sendFrameLocked(const RDSRelayFrame &frame);
+	std::shared_ptr<RDSChannelAead> findSessionTaskCipher(
+		const RDSRelaySessionId &sessionId,
+		bool *requiresEncryption) const;
 	int receiveFrame(RDSRelayFrame *frame);
 	int sendAll(const std::vector<std::uint8_t> &data);
 	int receiveAll(std::uint8_t *data, std::size_t size);
@@ -488,6 +539,7 @@ private:
 	mutable std::mutex m_socketMutex;
 	mutable std::mutex m_sendMutex;
 	mutable std::mutex m_dataObserverMutex;
+	mutable std::mutex m_taskCipherMutex;
 	SOCKET m_socket;
 	std::thread m_worker;
 	RDSRelayRole m_role;
@@ -497,11 +549,21 @@ private:
 	std::uint16_t m_port;
 	std::wstring m_token;
 	std::string m_helloNonce;
+	std::string m_registerChallenge;
+	std::wstring m_pendingRegisterToken;
+	bool m_deviceCodeRegistrationMode;
+	std::uint64_t m_inFlightRegisterRequestId;
+	bool m_inFlightRegisterIsDeviceCode;
+	std::chrono::steady_clock::time_point m_inFlightRegisterSentAt;
+	bool m_registerChallengeLost;
 	std::uint64_t m_helloRequestId;
-	std::uint64_t m_negotiatedCapabilities;
+	std::atomic<std::uint64_t> m_negotiatedCapabilities;
 	std::atomic<std::uint32_t> m_maximumPayload;
+	std::int64_t m_relayServerTimeUnix;
+	std::int64_t m_relayServerTimeSteadyMs;
 	RDSTlsClientOptions m_tlsOptions;
 	RDSTlsClientStream m_tlsStream;
+	std::atomic<bool> m_tlsReady;
 	std::atomic<std::uint64_t> m_nextRequestId;
 	long m_heartbeatIntervalSeconds;
 	bool m_monitorLiveness;
@@ -512,6 +574,8 @@ private:
 	std::chrono::steady_clock::time_point m_stageStarted;
 	bool m_retryableConnectionLoss;
 	std::map<RDSRelaySessionId, IRDSRelayDataObserver *> m_dataObservers;
+	std::map<RDSRelaySessionId, std::shared_ptr<RDSChannelAead>> m_sessionTaskCiphers;
+	std::set<RDSRelaySessionId> m_encryptedFileSessions;
 	IRDSRelayDataOfferObserver *m_dataOfferObserver;
 	IRDSRelayInvitationObserver *m_invitationObserver;
 	IRDSRelayControlObserver *m_controlObserver;
@@ -526,6 +590,7 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_socketMutex()
 	, m_sendMutex()
 	, m_dataObserverMutex()
+	, m_taskCipherMutex()
 	, m_socket(INVALID_SOCKET)
 	, m_worker()
 	, m_role(RDSRelayRole::ClientRelayRole)
@@ -535,11 +600,21 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_port(0)
 	, m_token()
 	, m_helloNonce()
+	, m_registerChallenge()
+	, m_pendingRegisterToken()
+	, m_deviceCodeRegistrationMode(false)
+	, m_inFlightRegisterRequestId(0)
+	, m_inFlightRegisterIsDeviceCode(false)
+	, m_inFlightRegisterSentAt()
+	, m_registerChallengeLost(false)
 	, m_helloRequestId(0)
 	, m_negotiatedCapabilities(0)
 	, m_maximumPayload(RELAY_DEFAULT_MAXIMUM_PAYLOAD)
+	, m_relayServerTimeUnix(0)
+	, m_relayServerTimeSteadyMs(0)
 	, m_tlsOptions()
 	, m_tlsStream()
+	, m_tlsReady(false)
 	, m_nextRequestId(1)
 	, m_heartbeatIntervalSeconds(HEARTBEAT_INTERVAL_SECONDS)
 	, m_monitorLiveness(false)
@@ -550,6 +625,8 @@ RDSRelayConnection::RDSRelayConnectionData::RDSRelayConnectionData(
 	, m_stageStarted()
 	, m_retryableConnectionLoss(false)
 	, m_dataObservers()
+	, m_sessionTaskCiphers()
+	, m_encryptedFileSessions()
 	, m_dataOfferObserver(nullptr)
 	, m_invitationObserver(nullptr)
 	, m_controlObserver(nullptr)
@@ -594,7 +671,7 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	RDSRdpBackendPolicy backendPolicy,
 	bool monitorLiveness)
 {
-	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidPairingToken(token))
+	if (m_observer == nullptr || host.empty() || port == 0 || !IsValidRelayCredential(token))
 		return ERROR_INVALID_PARAMETER;
 	if (m_running.load())
 		return ERROR_BUSY;
@@ -621,10 +698,28 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	ClearSensitiveString(&m_token);
 	m_token = token;
 	ClearSensitiveUtf8String(&m_helloNonce);
+	{
+		std::lock_guard<std::mutex> lock(m_sendMutex);
+		ClearSensitiveUtf8String(&m_registerChallenge);
+		ClearSensitiveString(&m_pendingRegisterToken);
+		m_deviceCodeRegistrationMode = role == RDSRelayRole::ServerRelayRole && IsValidDeviceRouteCode(token);
+		m_inFlightRegisterRequestId = 0;
+		m_inFlightRegisterIsDeviceCode = false;
+		m_inFlightRegisterSentAt = {};
+		m_registerChallengeLost = false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+		m_sessionTaskCiphers.clear();
+		m_encryptedFileSessions.clear();
+	}
 	m_helloRequestId = 0;
-	m_negotiatedCapabilities = 0;
+	m_negotiatedCapabilities.store(0);
 	m_maximumPayload.store(RELAY_DEFAULT_MAXIMUM_PAYLOAD);
+	m_relayServerTimeUnix = 0;
+	m_relayServerTimeSteadyMs = 0;
 	m_tlsOptions = tlsOptions;
+	m_tlsReady.store(false);
 	m_nextRequestId = 1;
 	m_monitorLiveness = monitorLiveness;
 	m_heartbeatIntervalSeconds = monitorLiveness ? MANAGED_HEARTBEAT_INTERVAL_SECONDS : HEARTBEAT_INTERVAL_SECONDS;
@@ -649,20 +744,46 @@ int RDSRelayConnection::RDSRelayConnectionData::start(
 	return ERROR_SUCCESS;
 }
 
-void RDSRelayConnection::RDSRelayConnectionData::stop()
+void RDSRelayConnection::RDSRelayConnectionData::abortIo()
 {
 	m_stopRequested.store(true);
-	closeSocket();
+	std::lock_guard<std::mutex> lock(m_socketMutex);
+	if (m_socket != INVALID_SOCKET)
+		shutdown(m_socket, SD_BOTH);
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::stop()
+{
+	abortIo();
 	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id())
 		m_worker.join();
+	// Only close the Winsock descriptor after the worker thread has stopped using it
+	// so the handle cannot be recycled onto another socket while recv/send is in flight.
 	if (!m_running.load())
-		m_tlsStream.reset();
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			m_tlsReady.store(false);
+			m_tlsStream.reset();
+		}
+		closeSocket();
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+		m_sessionTaskCiphers.clear();
+		m_encryptedFileSessions.clear();
+	}
 	m_running.store(false);
 }
 
 bool RDSRelayConnection::RDSRelayConnectionData::isRunning() const
 {
 	return m_running.load();
+}
+
+std::uint32_t RDSRelayConnection::RDSRelayConnectionData::maximumPayload() const
+{
+	return m_maximumPayload.load();
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::setDataObserver(
@@ -719,14 +840,27 @@ int RDSRelayConnection::RDSRelayConnectionData::rotatePairingToken(
 {
 	if (!m_running.load() || m_role != RDSRelayRole::ServerRelayRole)
 		return WSAENOTCONN;
-	if (!IsValidPairingToken(token))
+	if (!IsValidRelayCredential(token))
 		return WSAEINVAL;
+	if (IsValidDeviceRouteCode(token))
+	{
+		if ((m_negotiatedCapabilities.load() & HELLO_CAPABILITY_DEVICE_CODE_ROUTE) == 0)
+			return WSAEPROTONOSUPPORT;
+		// Queue device-code renewals for the single connection worker thread so challenge
+		// selection, request ID assignment, signing, and transmission are strictly serialized.
+		std::lock_guard<std::mutex> lock(m_sendMutex);
+		if (m_registerChallengeLost)
+			return WSAENOTCONN;
+		m_pendingRegisterToken = token;
+		return ERROR_SUCCESS;
+	}
 	return sendPairingCredential(RDSRelayMessageType::RegisterRelayMessageType, token);
 }
 
 int RDSRelayConnection::RDSRelayConnectionData::closeSession(
 	const RDSRelaySessionId &sessionId)
 {
+	clearSessionTaskCipher(sessionId);
 	if (!m_paired.load() || sessionId == RDSRelaySessionId())
 		return WSAENOTCONN;
 	RDSRelayFrame frame;
@@ -867,8 +1001,69 @@ int RDSRelayConnection::RDSRelayConnectionData::sendTaskMessage(
 	frame.type = messageType;
 	frame.requestId = requestId;
 	frame.sessionId = sessionId;
+	if (IsEncryptedFileTaskMessage(messageType))
+	{
+		std::lock_guard<std::mutex> lock(m_sendMutex);
+		bool requiresEncryption = false;
+		const auto cipher = findSessionTaskCipher(sessionId, &requiresEncryption);
+		if (requiresEncryption && !cipher)
+			return WSAEACCES;
+		if (cipher)
+		{
+			if (cipher->encrypt(sessionId, messageType, requestId, payload, &frame.payload)
+				!= RDSAeadResult::SuccessAeadResult)
+			{
+				return WSAEINVAL;
+			}
+			if (frame.payload.size() > m_maximumPayload.load())
+				return WSAEMSGSIZE;
+		}
+		else
+		{
+			frame.payload = payload;
+		}
+		return sendFrameLocked(frame);
+	}
 	frame.payload = payload;
 	return sendFrame(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::setSessionTaskCipher(
+	const RDSRelaySessionId &sessionId,
+	const RDSAeadKeyMaterial &keyMaterial)
+{
+	if (sessionId == RDSRelaySessionId() || !keyMaterial.isConfigured())
+		return ERROR_INVALID_PARAMETER;
+	auto cipher = std::make_shared<RDSChannelAead>();
+	if (!cipher || cipher->init(keyMaterial) != RDSAeadResult::SuccessAeadResult)
+		return ERROR_GEN_FAILURE;
+	std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+	m_encryptedFileSessions.insert(sessionId);
+	m_sessionTaskCiphers[sessionId] = std::move(cipher);
+	return ERROR_SUCCESS;
+}
+
+void RDSRelayConnection::RDSRelayConnectionData::clearSessionTaskCipher(
+	const RDSRelaySessionId &sessionId)
+{
+	std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+	// Keep sessionId in m_encryptedFileSessions so racing worker threads fail closed
+	// rather than falling back to plaintext during teardown.
+	m_sessionTaskCiphers.erase(sessionId);
+}
+
+std::shared_ptr<RDSChannelAead> RDSRelayConnection::RDSRelayConnectionData::findSessionTaskCipher(
+	const RDSRelaySessionId &sessionId,
+	bool *requiresEncryption) const
+{
+	std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+	if (requiresEncryption != nullptr)
+	{
+		*requiresEncryption = m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy
+			|| m_encryptedFileSessions.find(sessionId) != m_encryptedFileSessions.end();
+	}
+	const auto found = m_sessionTaskCiphers.find(sessionId);
+	return found != m_sessionTaskCiphers.end() ? found->second : nullptr;
 }
 
 void RDSRelayConnection::RDSRelayConnectionData::run()
@@ -911,6 +1106,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 		result = m_tlsStream.start(socketValue(), m_tlsOptions);
 		if (result == ERROR_SUCCESS)
 		{
+			m_tlsReady.store(true);
 			RDSTlsConnectionInfo connectionInfo;
 			result = m_tlsStream.getConnectionInfo(&connectionInfo);
 			if (result == ERROR_SUCCESS)
@@ -924,7 +1120,7 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 					RDSRelayEventType::StatusRelayEventType,
 					L"Negotiating Relay application protocol and capabilities...");
 				result = sendHandshake();
-				if (m_backendPolicy != RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+				if (m_backendPolicy != RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy && !IsValidDeviceRouteCode(m_token))
 					ClearSensitiveString(&m_token);
 			}
 		}
@@ -949,9 +1145,10 @@ void RDSRelayConnection::RDSRelayConnectionData::run()
 		L"Closing Relay connection and releasing resources...");
 	ClearSensitiveString(&m_token);
 	ClearSensitiveUtf8String(&m_helloNonce);
-
 	{
 		std::lock_guard<std::mutex> lock(m_sendMutex);
+		ClearSensitiveUtf8String(&m_registerChallenge);
+		m_tlsReady.store(false);
 		m_tlsStream.reset();
 	}
 	closeSocket();
@@ -1018,14 +1215,37 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 				continue;
 			}
 
+			const auto connectDeadline = std::chrono::steady_clock::now()
+				+ std::chrono::seconds(CONNECT_TIMEOUT_SECONDS);
+			int selection = 0;
 			fd_set writeSet;
 			fd_set exceptionSet;
-			FD_ZERO(&writeSet);
-			FD_ZERO(&exceptionSet);
-			FD_SET(candidate, &writeSet);
-			FD_SET(candidate, &exceptionSet);
-			timeval timeout = {CONNECT_TIMEOUT_SECONDS, 0};
-			const int selection = select(0, nullptr, &writeSet, &exceptionSet, &timeout);
+			while (!m_stopRequested.load())
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= connectDeadline)
+				{
+					selection = 0;
+					break;
+				}
+				const auto remainingUs = std::chrono::duration_cast<std::chrono::microseconds>(
+					connectDeadline - now).count();
+				const long sliceUs = static_cast<long>((std::min<long long>)(
+					remainingUs, SELECT_INTERVAL_MICROSECONDS));
+				FD_ZERO(&writeSet);
+				FD_ZERO(&exceptionSet);
+				FD_SET(candidate, &writeSet);
+				FD_SET(candidate, &exceptionSet);
+				timeval timeout = {0, sliceUs > 0 ? sliceUs : 1000};
+				selection = select(0, nullptr, &writeSet, &exceptionSet, &timeout);
+				if (selection != 0)
+					break;
+			}
+			if (m_stopRequested.load())
+			{
+				closeSocket();
+				return WSA_OPERATION_ABORTED;
+			}
 			if (selection <= 0)
 			{
 				result = selection == 0 ? WSAETIMEDOUT : WSAGetLastError();
@@ -1061,18 +1281,25 @@ int RDSRelayConnection::RDSRelayConnectionData::connectSocket()
 			closeSocket();
 			continue;
 		}
-		if (m_monitorLiveness)
+		const BOOL noDelay = TRUE;
+		setsockopt(candidate, IPPROTO_TCP, TCP_NODELAY,
+			reinterpret_cast<const char *>(&noDelay), sizeof(noDelay));
+		tcp_keepalive keepAlive = {};
+		keepAlive.onoff = 1;
+		keepAlive.keepalivetime = 10000;
+		keepAlive.keepaliveinterval = 3000;
+		DWORD keepAliveBytes = 0;
+		WSAIoctl(candidate, SIO_KEEPALIVE_VALS, &keepAlive, sizeof(keepAlive),
+			nullptr, 0, &keepAliveBytes, nullptr, nullptr);
+		const DWORD timeout = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			MANAGED_RELAY_RESPONSE_TIMEOUT).count());
+		const char *option = reinterpret_cast<const char *>(&timeout);
+		if (setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, option, sizeof(timeout)) == SOCKET_ERROR
+			|| setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, option, sizeof(timeout)) == SOCKET_ERROR)
 		{
-			const DWORD timeout = static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
-				MANAGED_RELAY_RESPONSE_TIMEOUT).count());
-			const char *option = reinterpret_cast<const char *>(&timeout);
-			if (setsockopt(candidate, SOL_SOCKET, SO_RCVTIMEO, option, sizeof(timeout)) == SOCKET_ERROR
-				|| setsockopt(candidate, SOL_SOCKET, SO_SNDTIMEO, option, sizeof(timeout)) == SOCKET_ERROR)
-			{
-				result = WSAGetLastError();
-				closeSocket();
-				continue;
-			}
+			result = WSAGetLastError();
+			closeSocket();
+			continue;
 		}
 		return ERROR_SUCCESS;
 	}
@@ -1087,7 +1314,7 @@ int RDSRelayConnection::RDSRelayConnectionData::sendHandshake()
 	const int helloResult = sendHello();
 	if (helloResult != ERROR_SUCCESS)
 		return helloResult;
-	if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+	if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy || IsValidDeviceRouteCode(m_token))
 		return ERROR_SUCCESS;
 	const RDSRelayMessageType messageType = m_role == RDSRelayRole::ServerRelayRole
 		? RDSRelayMessageType::RegisterRelayMessageType
@@ -1139,10 +1366,14 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 	RDSRelayMessageType messageType,
 	const std::wstring &token)
 {
+	const bool deviceCode = IsValidDeviceRouteCode(token);
 	std::string utf8Token;
-	if (!IsValidPairingToken(token) || !WideToUtf8(token, &utf8Token))
+	if ((!deviceCode && !IsValidPairingToken(token)) || !WideToUtf8(token, &utf8Token))
 		return WSAEINVAL;
 
+	RDSRelayFrame frame;
+	frame.type = messageType;
+	frame.requestId = m_nextRequestId++;
 	std::string payloadText;
 	if (messageType == RDSRelayMessageType::RegisterRelayMessageType)
 	{
@@ -1154,21 +1385,93 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 			SecureZeroMemory(utf8Token.data(), utf8Token.size());
 			return policyResult;
 		}
-		payloadText = std::string("{\"Token\":\"") + utf8Token
-			+ "\",\"ExpiresInSeconds\":" + std::to_string(lifetimeSeconds)
-			+ ",\"MaximumUses\":" + std::to_string(maximumUses) + "}";
+		if (deviceCode && maximumUses < MAXIMUM_PAIRING_TOKEN_USES
+			&& GetEnvironmentVariableW(L"RDS_PAIRING_TOKEN_MAX_USES", nullptr, 0) == 0)
+		{
+			maximumUses = MAXIMUM_PAIRING_TOKEN_USES;
+		}
+		if (deviceCode)
+		{
+			// Device-code REGISTER signing, request ID allocation, and transmission run exclusively
+			// on the connection worker thread (HELLO_OK or eventLoop/flushPendingDeviceRegister),
+			// guaranteeing the challenge cannot rotate while signing.
+			std::string registerChallenge;
+			{
+				std::lock_guard<std::mutex> lock(m_sendMutex);
+				if (m_registerChallengeLost || m_inFlightRegisterRequestId != 0 || m_registerChallenge.empty())
+				{
+					SecureZeroMemory(utf8Token.data(), utf8Token.size());
+					return WSAENOTCONN;
+				}
+				registerChallenge = m_registerChallenge;
+			}
+			RDSDeviceIdentityPublicKey publicKey{};
+			RDSDeviceIdentitySignature signature{};
+			const std::string proof = "rds/device-register/v3/" + registerChallenge + "/"
+				+ utf8Token + "/" + std::to_string(frame.requestId);
+			ClearSensitiveUtf8String(&registerChallenge);
+			if (LoadDeviceIdentityPublicKey(&publicKey) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+				|| SignDeviceIdentity(
+					reinterpret_cast<const std::uint8_t *>(proof.data()),
+					proof.size(),
+					&signature) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+			{
+				SecureZeroMemory(publicKey.data(), publicKey.size());
+				SecureZeroMemory(signature.data(), signature.size());
+				SecureZeroMemory(utf8Token.data(), utf8Token.size());
+				return ERROR_GEN_FAILURE;
+			}
+			payloadText = std::string("{\"DeviceCode\":\"") + utf8Token
+				+ "\",\"DevicePublicKey\":\"" + EncodeLowerHex(publicKey.data(), publicKey.size())
+				+ "\",\"DeviceSignature\":\"" + EncodeLowerHex(signature.data(), signature.size())
+				+ "\",\"ExpiresInSeconds\":" + std::to_string(lifetimeSeconds)
+				+ ",\"MaximumUses\":" + std::to_string(maximumUses) + "}";
+			SecureZeroMemory(publicKey.data(), publicKey.size());
+			SecureZeroMemory(signature.data(), signature.size());
+
+			frame.payload.assign(payloadText.begin(), payloadText.end());
+			int sendResult = ERROR_SUCCESS;
+			{
+				std::lock_guard<std::mutex> lock(m_sendMutex);
+				ClearSensitiveUtf8String(&m_registerChallenge);
+				m_inFlightRegisterRequestId = frame.requestId;
+				m_inFlightRegisterIsDeviceCode = true;
+				m_inFlightRegisterSentAt = std::chrono::steady_clock::now();
+				sendResult = sendFrameLocked(frame);
+				if (sendResult != ERROR_SUCCESS)
+				{
+					m_inFlightRegisterRequestId = 0;
+					m_inFlightRegisterIsDeviceCode = false;
+					m_inFlightRegisterSentAt = {};
+					m_registerChallengeLost = true;
+					ClearSensitiveString(&m_pendingRegisterToken);
+					if (!IsRetryableRelayNetworkError(sendResult))
+						sendResult = WSAECONNRESET;
+				}
+			}
+			if (!frame.payload.empty())
+				SecureZeroMemory(frame.payload.data(), frame.payload.size());
+			if (!payloadText.empty())
+				SecureZeroMemory(payloadText.data(), payloadText.size());
+			if (!utf8Token.empty())
+				SecureZeroMemory(utf8Token.data(), utf8Token.size());
+			return sendResult;
+		}
+		else
+		{
+			payloadText = std::string("{\"Token\":\"") + utf8Token
+				+ "\",\"ExpiresInSeconds\":" + std::to_string(lifetimeSeconds)
+				+ ",\"MaximumUses\":" + std::to_string(maximumUses) + "}";
+		}
 	}
 	else if (messageType == RDSRelayMessageType::ConnectRelayMessageType)
-		payloadText = std::string("{\"Token\":\"") + utf8Token + "\"}";
+		payloadText = std::string(deviceCode ? "{\"DeviceCode\":\"" : "{\"Token\":\"") + utf8Token + "\"}";
 	else
 	{
 		SecureZeroMemory(utf8Token.data(), utf8Token.size());
 		return WSAEINVAL;
 	}
 
-	RDSRelayFrame frame;
-	frame.type = messageType;
-	frame.requestId = m_nextRequestId++;
 	frame.payload.assign(payloadText.begin(), payloadText.end());
 	const int result = sendFrame(frame);
 	if (!frame.payload.empty())
@@ -1180,12 +1483,50 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 	return result;
 }
 
+int RDSRelayConnection::RDSRelayConnectionData::flushPendingDeviceRegister()
+{
+	std::wstring pendingToken;
+	{
+		std::lock_guard<std::mutex> lock(m_sendMutex);
+		if (m_registerChallengeLost)
+		{
+			ClearSensitiveString(&m_pendingRegisterToken);
+			return WSAECONNRESET;
+		}
+		if (m_inFlightRegisterRequestId != 0 || m_pendingRegisterToken.empty())
+			return ERROR_SUCCESS;
+		if (m_registerChallenge.empty())
+		{
+			m_registerChallengeLost = true;
+			ClearSensitiveString(&m_pendingRegisterToken);
+			return WSAECONNRESET;
+		}
+		pendingToken.swap(m_pendingRegisterToken);
+	}
+	const int result = sendPairingCredential(
+		RDSRelayMessageType::RegisterRelayMessageType,
+		pendingToken);
+	ClearSensitiveString(&pendingToken);
+	if (result == ERROR_GEN_FAILURE)
+	{
+		notify(
+			RDSRelayEventType::StatusRelayEventType,
+			L"Device identity signing failed during registration renewal; keeping current challenge for retry.");
+		return ERROR_SUCCESS;
+	}
+	return result;
+}
+
 int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 {
 	auto lastHeartbeat = std::chrono::steady_clock::now();
 	std::uint64_t pendingHeartbeat = 0;
 	while (!m_stopRequested.load())
 	{
+		const int renewResult = flushPendingDeviceRegister();
+		if (renewResult != ERROR_SUCCESS)
+			return renewResult;
+
 		const SOCKET currentSocket = socketValue();
 		if (currentSocket == INVALID_SOCKET)
 			return WSAENOTSOCK;
@@ -1196,7 +1537,7 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 		if (!m_tlsStream.hasBufferedData())
 		{
 			FD_SET(currentSocket, &readSet);
-			timeval timeout = {SELECT_INTERVAL_SECONDS, 0};
+			timeval timeout = {0, SELECT_INTERVAL_MICROSECONDS};
 			selection = select(0, &readSet, nullptr, nullptr, &timeout);
 			if (selection == SOCKET_ERROR)
 				return WSAGetLastError();
@@ -1218,10 +1559,39 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 				return result;
 		}
 
-		const auto sinceHeartbeat = std::chrono::steady_clock::now() - lastHeartbeat;
+		const auto now = std::chrono::steady_clock::now();
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			if (m_registerChallengeLost)
+			{
+				ClearSensitiveString(&m_pendingRegisterToken);
+				return WSAECONNRESET;
+			}
+			if (m_inFlightRegisterRequestId != 0
+				&& now - m_inFlightRegisterSentAt >= MANAGED_RELAY_RESPONSE_TIMEOUT)
+			{
+				m_inFlightRegisterRequestId = 0;
+				m_inFlightRegisterIsDeviceCode = false;
+				m_inFlightRegisterSentAt = {};
+				m_registerChallengeLost = true;
+				ClearSensitiveString(&m_pendingRegisterToken);
+				return WSAETIMEDOUT;
+			}
+		}
+		const auto sinceHeartbeat = now - lastHeartbeat;
+		if ((m_stage == RDSRelayConnectionStage::HelloNegotiatingRelayConnectionStage
+				|| m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage)
+			&& now - m_stageStarted >= MANAGED_RELAY_RESPONSE_TIMEOUT)
+		{
+			return WSAETIMEDOUT;
+		}
 		if (pendingHeartbeat != 0 && sinceHeartbeat >= MANAGED_RELAY_RESPONSE_TIMEOUT)
 			return WSAETIMEDOUT;
-		if (pendingHeartbeat == 0 && sinceHeartbeat >= std::chrono::seconds(m_heartbeatIntervalSeconds))
+		const bool readyForHeartbeat = m_helloNonce.empty()
+			&& (m_stage == RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage
+				|| m_stage == RDSRelayConnectionStage::PairedRelayConnectionStage);
+		if (readyForHeartbeat && pendingHeartbeat == 0
+			&& sinceHeartbeat >= std::chrono::seconds(m_heartbeatIntervalSeconds))
 		{
 			RDSRelayFrame heartbeat;
 			heartbeat.type = RDSRelayMessageType::PingRelayMessageType;
@@ -1230,8 +1600,7 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 			const int result = sendFrame(heartbeat);
 			if (result != ERROR_SUCCESS)
 				return result;
-			if (m_monitorLiveness)
-				pendingHeartbeat = heartbeat.requestId;
+			pendingHeartbeat = heartbeat.requestId;
 			lastHeartbeat = std::chrono::steady_clock::now();
 		}
 	}
@@ -1257,6 +1626,9 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::HelloOkRelayMessageType:
 	{
 		std::uint32_t negotiatedMaximumPayload = 0;
+		std::uint64_t negotiatedCapabilities = 0;
+		std::string registerChallenge;
+		std::int64_t serverTimeUnix = 0;
 		if (frame.requestId != m_helloRequestId
 			|| frame.sessionId != RDSRelaySessionId()
 			|| ValidateHelloResponse(
@@ -1264,14 +1636,35 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			m_helloNonce,
 			RELAY_DEFAULT_MAXIMUM_PAYLOAD,
 			&negotiatedMaximumPayload,
-			&m_negotiatedCapabilities)
+			&negotiatedCapabilities,
+			&registerChallenge,
+			&serverTimeUnix)
 			!= RDSHelloNegotiationResult::SuccessHelloNegotiationResult)
 		{
 			ClearSensitiveUtf8String(&m_helloNonce);
 			m_helloRequestId = 0;
 			return WSAEPROTONOSUPPORT;
 		}
+		m_negotiatedCapabilities.store(negotiatedCapabilities);
 		m_maximumPayload.store(negotiatedMaximumPayload);
+		if (serverTimeUnix > 0 && (negotiatedCapabilities & HELLO_CAPABILITY_SERVER_TIME) != 0)
+		{
+			m_relayServerTimeUnix = serverTimeUnix;
+			m_relayServerTimeSteadyMs = MonotonicMilliseconds64();
+		}
+		else
+		{
+			m_relayServerTimeUnix = 0;
+			m_relayServerTimeSteadyMs = 0;
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			m_registerChallenge = std::move(registerChallenge);
+			m_inFlightRegisterRequestId = 0;
+			m_inFlightRegisterIsDeviceCode = false;
+			m_inFlightRegisterSentAt = {};
+			m_registerChallengeLost = false;
+		}
 		ClearSensitiveUtf8String(&m_helloNonce);
 		m_helloRequestId = 0;
 		completeStage(
@@ -1284,20 +1677,83 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			m_role == RDSRelayRole::ServerRelayRole
 				? L"Registering the Server pairing token..."
 				: L"Authenticating the Client pairing token...");
-		if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy)
+		if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy || IsValidDeviceRouteCode(m_token))
 		{
-			if ((m_negotiatedCapabilities & HELLO_CAPABILITY_BACKEND_FILES) == 0)
+			if (m_backendPolicy == RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy
+				&& (negotiatedCapabilities & HELLO_CAPABILITY_BACKEND_FILES) == 0)
 			{
 				notify(RDSRelayEventType::ErrorRelayEventType, L"The Relay needs an update for file-only connections.");
 				return WSAEPROTONOSUPPORT;
 			}
-			const int result = sendPairingCredential(RDSRelayMessageType::ConnectRelayMessageType, m_token);
+			if (IsValidDeviceRouteCode(m_token)
+				&& (negotiatedCapabilities & HELLO_CAPABILITY_DEVICE_CODE_ROUTE) == 0)
+			{
+				notify(RDSRelayEventType::ErrorRelayEventType, L"The Relay needs an update for 9-digit device code routing.");
+				return WSAEPROTONOSUPPORT;
+			}
+			if (m_role == RDSRelayRole::ServerRelayRole && IsValidDeviceRouteCode(m_token))
+			{
+				std::lock_guard<std::mutex> lock(m_sendMutex);
+				if (m_registerChallenge.empty())
+				{
+					notify(RDSRelayEventType::ErrorRelayEventType, L"The Relay did not issue a registration challenge.");
+					return WSAEPROTONOSUPPORT;
+				}
+			}
+			const RDSRelayMessageType messageType = m_role == RDSRelayRole::ServerRelayRole
+				? RDSRelayMessageType::RegisterRelayMessageType
+				: RDSRelayMessageType::ConnectRelayMessageType;
+			const int result = sendPairingCredential(messageType, m_token);
 			ClearSensitiveString(&m_token);
 			return result;
 		}
 		break;
 	}
 	case RDSRelayMessageType::RegisterOkRelayMessageType:
+	{
+		std::uint64_t expectedRequestId = 0;
+		bool deviceCodeRegister = false;
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			expectedRequestId = m_inFlightRegisterRequestId;
+			deviceCodeRegister = m_deviceCodeRegistrationMode || m_inFlightRegisterIsDeviceCode;
+		}
+		std::string nextChallenge;
+		if (deviceCodeRegister)
+		{
+			// A 9-digit device-code connection only accepts REGISTER_OK matching the exact
+			// in-flight request ID and carrying a valid fresh 64-hex NextChallenge.
+			// Duplicate, late, or unsolicited REGISTER_OK frames when no request is in flight are rejected.
+			if (expectedRequestId == 0 || frame.requestId != expectedRequestId
+				|| frame.payload.empty()
+				|| !ParseRegisterOkChallenge(frame.payload, &nextChallenge))
+			{
+				std::lock_guard<std::mutex> lock(m_sendMutex);
+				m_inFlightRegisterRequestId = 0;
+				m_inFlightRegisterIsDeviceCode = false;
+				m_inFlightRegisterSentAt = {};
+				m_registerChallengeLost = true;
+				ClearSensitiveString(&m_pendingRegisterToken);
+				return WSAEPROTONOSUPPORT;
+			}
+		}
+		else
+		{
+			if ((expectedRequestId != 0 && frame.requestId != expectedRequestId)
+				|| (!frame.payload.empty() && !ParseRegisterOkChallenge(frame.payload, &nextChallenge)))
+			{
+				return WSAEPROTONOSUPPORT;
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			m_inFlightRegisterRequestId = 0;
+			m_inFlightRegisterIsDeviceCode = false;
+			m_inFlightRegisterSentAt = {};
+			m_registerChallengeLost = false;
+			if (!nextChallenge.empty())
+				m_registerChallenge = std::move(nextChallenge);
+		}
 		if (m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage)
 		{
 			completeStage(
@@ -1315,14 +1771,18 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 				RDSRelayEventType::StatusRelayEventType,
 				L"Pairing token rotated; existing sessions are unchanged.");
 		}
+		const int pendingResult = flushPendingDeviceRegister();
+		if (pendingResult != ERROR_SUCCESS)
+			return pendingResult;
 		break;
+	}
 	case RDSRelayMessageType::PairOkRelayMessageType:
 	{
 		const bool isTlsRestart = m_pendingTlsSessions.erase(frame.sessionId) != 0;
 		RDSRdpBackend backend = RDSRdpBackend::UnspecifiedRdpBackend;
 		if (frame.sessionId == RDSRelaySessionId()
 			|| !GetPairedBackend(frame.payload, m_backendPolicy, m_role == RDSRelayRole::ServerRelayRole && m_monitorLiveness,
-				m_negotiatedCapabilities, &backend))
+				m_negotiatedCapabilities.load(), &backend))
 			return WSAEPROTONOSUPPORT;
 		if (m_role == RDSRelayRole::ClientRelayRole && m_paired.load() && !isTlsRestart)
 			return WSAEPROTONOSUPPORT;
@@ -1336,7 +1796,13 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		else if (backend == RDSRdpBackend::DirectRdpBackend)
 			message += L" RDP backend: Direct COM.";
 		else if (backend == RDSRdpBackend::FilesOnlyRdpBackend)
+		{
+			{
+				std::lock_guard<std::mutex> lock(m_taskCipherMutex);
+				m_encryptedFileSessions.insert(frame.sessionId);
+			}
 			message += L" File-only session.";
+		}
 		completeStage(
 			RDSRelayConnectionStage::PairedRelayConnectionStage,
 			RDSRelayEventType::PairedRelayEventType,
@@ -1377,10 +1843,18 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		if (DecodeDataOffer(frame.payload, &offer)
 			!= RDSDataOfferResult::SuccessDataOfferResult)
 			return WSAEPROTONOSUPPORT;
-		const std::int64_t remainingSeconds = offer.expiresAtUnix - static_cast<std::int64_t>(std::time(nullptr));
-		const auto interval = (std::max)(std::int64_t{1}, remainingSeconds / 3);
-		m_heartbeatIntervalSeconds = static_cast<long>((std::min)(
-			static_cast<std::int64_t>(m_heartbeatIntervalSeconds), interval));
+		offer.serverTimeBaseUnix = m_relayServerTimeUnix;
+		offer.serverTimeBaseSteadyMs = m_relayServerTimeSteadyMs;
+		if (m_role == RDSRelayRole::ClientRelayRole)
+		{
+			const std::int64_t relayNow = m_relayServerTimeUnix > 0
+				? m_relayServerTimeUnix + (MonotonicMilliseconds64() - m_relayServerTimeSteadyMs) / 1000LL
+				: static_cast<std::int64_t>(std::time(nullptr));
+			const std::int64_t remainingSeconds = offer.expiresAtUnix - relayNow;
+			const auto interval = (std::max)(std::int64_t{3}, remainingSeconds / 3);
+			m_heartbeatIntervalSeconds = static_cast<long>((std::min)(
+				static_cast<std::int64_t>(m_heartbeatIntervalSeconds), interval));
+		}
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_dataOfferObserver != nullptr)
 			m_dataOfferObserver->onRelayDataOffer(frame.sessionId, offer);
@@ -1447,6 +1921,39 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::StreamingRelayMessageType:
 	case RDSRelayMessageType::DataLeaseRelayMessageType:
 	{
+		std::vector<std::uint8_t> decryptedPayload;
+		const std::vector<std::uint8_t> *deliveredPayload = &frame.payload;
+		if (IsEncryptedFileTaskMessage(frame.type))
+		{
+			bool requiresEncryption = false;
+			const auto cipher = findSessionTaskCipher(frame.sessionId, &requiresEncryption);
+			if ((requiresEncryption && !cipher)
+				|| (cipher && cipher->decrypt(
+					frame.sessionId,
+					frame.type,
+					frame.requestId,
+					frame.payload,
+					&decryptedPayload) != RDSAeadResult::SuccessAeadResult))
+			{
+				clearSessionTaskCipher(frame.sessionId);
+				if (m_role == RDSRelayRole::ServerRelayRole)
+				{
+					closeSession(frame.sessionId);
+					notify(
+						RDSRelayEventType::ParticipantDisconnectedRelayEventType,
+						L"Encrypted file session authentication failed; session closed.",
+						frame.sessionId);
+					break;
+				}
+				notify(
+					RDSRelayEventType::ErrorRelayEventType,
+					L"Encrypted file session authentication failed; session closed.",
+					frame.sessionId);
+				return WSAEPROTONOSUPPORT;
+			}
+			if (cipher)
+				deliveredPayload = &decryptedPayload;
+		}
 		std::lock_guard<std::mutex> lock(m_dataObserverMutex);
 		if (m_taskObserver != nullptr)
 		{
@@ -1454,7 +1961,7 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 				frame.type,
 				frame.requestId,
 				frame.sessionId,
-				frame.payload);
+				*deliveredPayload);
 		}
 		break;
 	}
@@ -1469,20 +1976,40 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 	case RDSRelayMessageType::ErrorRelayMessageType:
 	{
 		const std::wstring response = Utf8ToWide(frame.payload);
+		bool registerRenewalFailed = false;
+		{
+			std::lock_guard<std::mutex> lock(m_sendMutex);
+			if (frame.requestId != 0 && frame.requestId == m_inFlightRegisterRequestId)
+			{
+				m_inFlightRegisterRequestId = 0;
+				m_inFlightRegisterIsDeviceCode = false;
+				m_inFlightRegisterSentAt = {};
+				m_registerChallengeLost = true;
+				ClearSensitiveString(&m_pendingRegisterToken);
+				registerRenewalFailed = true;
+			}
+		}
 		// The relay sends connection-wide timeout and protocol errors without a request ID.
-		*shouldClose = frame.requestId == 0 || !m_paired.load();
+		// A rejected in-flight REGISTER renewal also loses the one-time challenge and must reconnect.
+		*shouldClose = frame.requestId == 0 || !m_paired.load() || registerRenewalFailed;
 		if (*shouldClose)
 		{
+			const bool idleTimeout = frame.requestId == 0
+				&& (response.rfind(L"{\"Code\":\"IDLE_TIMEOUT\",", 0) == 0
+					|| response.rfind(L"{\"Code\":\"PAIR_TIMEOUT\",", 0) == 0);
 			// The old registration can remain at the relay until its read deadline expires.
-			m_retryableConnectionLoss = m_monitorLiveness && m_role == RDSRelayRole::ServerRelayRole
-				&& m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
+			const bool registrationBusy = m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
 				&& (response.rfind(L"{\"Code\":\"DUPLICATE_TOKEN\",", 0) == 0
 					|| response.rfind(L"{\"Code\":\"RATE_LIMITED\",", 0) == 0);
+			const bool ownershipConflict = response.rfind(L"{\"Code\":\"DEVICE_OWNERSHIP_MISMATCH\",", 0) == 0;
+			m_retryableConnectionLoss = m_role == RDSRelayRole::ServerRelayRole
+				&& !ownershipConflict
+				&& (idleTimeout || registrationBusy || registerRenewalFailed);
 			completeStage(
 				m_stage,
 				RDSRelayEventType::ErrorRelayEventType,
 				response,
-				ERROR_ACCESS_DENIED);
+				idleTimeout ? WSAETIMEDOUT : ERROR_ACCESS_DENIED);
 		}
 		else
 		{
@@ -1491,6 +2018,7 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		break;
 	}
 	case RDSRelayMessageType::CloseRelayMessageType:
+		clearSessionTaskCipher(frame.sessionId);
 		if (m_role == RDSRelayRole::ServerRelayRole
 			&& frame.sessionId != RDSRelaySessionId())
 		{
@@ -1514,6 +2042,11 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 int RDSRelayConnection::RDSRelayConnectionData::sendFrame(const RDSRelayFrame &frame)
 {
 	std::lock_guard<std::mutex> lock(m_sendMutex);
+	return sendFrameLocked(frame);
+}
+
+int RDSRelayConnection::RDSRelayConnectionData::sendFrameLocked(const RDSRelayFrame &frame)
+{
 	std::vector<std::uint8_t> encodedFrame;
 	const RDSRelayProtocolResult result = EncodeRelayFrame(
 		frame,
@@ -1561,6 +2094,8 @@ int RDSRelayConnection::RDSRelayConnectionData::sendAll(
 {
 	if (m_stopRequested.load())
 		return WSA_OPERATION_ABORTED;
+	if (!m_tlsReady.load())
+		return WSAENOTCONN;
 	return m_tlsStream.sendAll(data.data(), data.size());
 }
 
@@ -1695,6 +2230,11 @@ int RDSRelayConnection::start(
 	return m_data->start(role, host, port, token, backendPolicy, monitorLiveness);
 }
 
+void RDSRelayConnection::abortIo()
+{
+	m_data->abortIo();
+}
+
 void RDSRelayConnection::stop()
 {
 	m_data->stop();
@@ -1703,6 +2243,11 @@ void RDSRelayConnection::stop()
 bool RDSRelayConnection::isRunning() const
 {
 	return m_data->isRunning();
+}
+
+std::uint32_t RDSRelayConnection::maximumPayload() const
+{
+	return m_data->maximumPayload();
 }
 
 RDSConnectionCounters RDSRelayConnection::tcpCounters() const
@@ -1790,5 +2335,40 @@ int RDSRelayConnection::sendTaskMessage(
 	const std::vector<std::uint8_t> &payload)
 {
 	return m_data->sendTaskMessage(messageType, requestId, sessionId, payload);
+}
+
+int RDSRelayConnection::setSessionTaskCipher(
+	const RDSRelaySessionId &sessionId,
+	const RDSAeadKeyMaterial &keyMaterial)
+{
+	return m_data->setSessionTaskCipher(sessionId, keyMaterial);
+}
+
+void RDSRelayConnection::clearSessionTaskCipher(const RDSRelaySessionId &sessionId)
+{
+	m_data->clearSessionTaskCipher(sessionId);
+}
+
+bool IsRetryableRelayNetworkError(int errorCode)
+{
+	switch (errorCode)
+	{
+	case WSAECONNRESET:
+	case WSAECONNABORTED:
+	case WSAECONNREFUSED:
+	case WSAENETDOWN:
+	case WSAENETRESET:
+	case WSAENETUNREACH:
+	case WSAEHOSTUNREACH:
+	case WSAETIMEDOUT:
+	case WSATRY_AGAIN:
+	case WSAHOST_NOT_FOUND:
+	case WSANO_DATA:
+	case WSANO_RECOVERY:
+	case WSAEADDRNOTAVAIL:
+		return true;
+	default:
+		return false;
+	}
 }
 }

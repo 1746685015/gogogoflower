@@ -52,6 +52,47 @@ func TestLoadServerConfigRejectsIncompleteMaterial(t *testing.T) {
 	}
 }
 
+func TestLoadReloadableServerConfigHotReloadsAndDisablesTickets(t *testing.T) {
+	certificateFile, privateKeyFile := writeTestCertificate(t)
+	config, reload, err := LoadReloadableServerConfig(certificateFile, privateKeyFile, false, "0.0.0.0:39090")
+	if err != nil {
+		t.Fatalf("LoadReloadableServerConfig() error = %v", err)
+	}
+	if config == nil || !config.SessionTicketsDisabled || len(config.Certificates) != 0 || config.GetCertificate == nil || reload == nil {
+		t.Fatalf("unexpected reloadable TLS config: %#v", config)
+	}
+	firstCert, err := config.GetCertificate(&tls.ClientHelloInfo{})
+	if err != nil || firstCert == nil || len(firstCert.Certificate) == 0 {
+		t.Fatalf("initial GetCertificate(empty SNI) failed: %v", err)
+	}
+
+	nextCertFile, nextKeyFile := writeTestCertificate(t)
+	nextCertPEM, err := os.ReadFile(nextCertFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextKeyPEM, err := os.ReadFile(nextKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certificateFile, nextCertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privateKeyFile, nextKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reload(); err != nil {
+		t.Fatalf("reload() error = %v", err)
+	}
+	secondCert, err := config.GetCertificate(&tls.ClientHelloInfo{})
+	if err != nil || secondCert == nil || len(secondCert.Certificate) == 0 {
+		t.Fatalf("reloaded GetCertificate(empty SNI) failed: %v", err)
+	}
+	if string(firstCert.Certificate[0]) == string(secondCert.Certificate[0]) {
+		t.Fatal("reloaded certificate did not replace the previous certificate")
+	}
+}
+
 func writeTestCertificate(t *testing.T) (string, string) {
 	t.Helper()
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "remote/data_offer.h"
 #include "remote/relay_protocol.h"
@@ -104,6 +105,39 @@ private:
 	RDSAeadCodec &operator=(const RDSAeadCodec &) = delete;
 
 	std::unique_ptr<RDSAeadCodecData> m_data;
+};
+
+constexpr std::size_t CHANNEL_AEAD_OVERHEAD_SIZE = 4 + 8 + AEAD_TAG_SIZE;
+
+// Ordered per-session AES-256-GCM cipher for end-to-end encrypted Relay task payloads (e.g., file sessions).
+class RDSChannelAead final
+{
+public:
+	RDSChannelAead();
+	~RDSChannelAead();
+
+	RDSAeadResult init(const RDSAeadKeyMaterial &keyMaterial);
+	bool isInitialized() const;
+	RDSAeadResult encrypt(
+		const RDSRelaySessionId &sessionId,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const std::vector<std::uint8_t> &plaintext,
+		std::vector<std::uint8_t> *ciphertext);
+	RDSAeadResult decrypt(
+		const RDSRelaySessionId &sessionId,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const std::vector<std::uint8_t> &ciphertext,
+		std::vector<std::uint8_t> *plaintext);
+
+private:
+	class RDSChannelAeadData;
+
+	RDSChannelAead(const RDSChannelAead &) = delete;
+	RDSChannelAead &operator=(const RDSChannelAead &) = delete;
+
+	std::unique_ptr<RDSChannelAeadData> m_data;
 };
 
 } // namespace remote

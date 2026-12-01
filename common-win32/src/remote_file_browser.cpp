@@ -31,6 +31,36 @@ bool ContainsControlCharacter(const std::wstring &value)
 		return character < 32;
 	});
 }
+
+bool IsLocalDrivePath(const std::wstring &canonical)
+{
+	if (canonical.size() < 3)
+		return false;
+	const wchar_t drive = canonical[0];
+	const bool alpha = (drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z');
+	return alpha && canonical[1] == L':' && canonical[2] == L'\\';
+}
+
+bool IsUnsafeReparseTag(DWORD attributes, DWORD reparseTag)
+{
+	if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+		return false;
+	// Allow only Microsoft OneDrive / Cloud Filter placeholders (IO_REPARSE_TAG_CLOUD..CLOUD_F);
+	// reject all symlinks, junctions, mount points, and unknown reparse points.
+	return (reparseTag & ~0x0000F000UL) != 0x9000001AUL;
+}
+
+bool IsUnsafeReparsePoint(const std::wstring &path, DWORD attributes)
+{
+	if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+		return false;
+	WIN32_FIND_DATAW data = {};
+	const HANDLE findHandle = FindFirstFileW(path.c_str(), &data);
+	if (findHandle == INVALID_HANDLE_VALUE)
+		return true;
+	FindClose(findHandle);
+	return IsUnsafeReparseTag(data.dwFileAttributes, data.dwReserved0);
+}
 }
 
 namespace remote
@@ -38,10 +68,16 @@ namespace remote
 bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf)
 {
 	std::wstring canonical;
-	if (!CanonicalRemoteRoot(path, &canonical))
+	if (!CanonicalRemoteRoot(path, &canonical) || !IsLocalDrivePath(canonical))
 		return false;
 	const std::filesystem::path safePath(canonical);
 	auto prefix = safePath.root_path();
+	const DWORD rootAttributes = GetFileAttributesW(prefix.c_str());
+	if (rootAttributes == INVALID_FILE_ATTRIBUTES
+		|| (rootAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+	{
+		return false;
+	}
 	const auto relative = safePath.relative_path();
 	for (auto component = relative.begin(); component != relative.end(); ++component)
 	{
@@ -52,7 +88,8 @@ bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf)
 		const bool leaf = std::next(component) == relative.end();
 		if (attributes == INVALID_FILE_ATTRIBUTES)
 			return leaf && allowMissingLeaf && GetLastError() == ERROR_FILE_NOT_FOUND;
-		if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (!leaf && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0))
+		if (IsUnsafeReparsePoint(prefix.wstring(), attributes)
+			|| (!leaf && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0))
 			return false;
 	}
 	return true;
@@ -67,7 +104,8 @@ std::wstring FileDirectoryScope(const std::wstring &root)
 {
 	if (root.empty() || !HasSafePathComponents(root, false))
 		return {};
-	const HANDLE folder = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	const HANDLE folder = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 	if (folder == INVALID_HANDLE_VALUE)
 		return {};
@@ -75,7 +113,7 @@ std::wstring FileDirectoryScope(const std::wstring &root)
 	const bool read = GetFileInformationByHandle(folder, &info) != FALSE;
 	CloseHandle(folder);
 	if (!read || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-		|| (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+		|| IsUnsafeReparsePoint(root, info.dwFileAttributes))
 	{
 		return {};
 	}
@@ -190,7 +228,7 @@ static HRESULT BuildListing(
 	{
 		const std::wstring name = data.cFileName;
 		if (name == L"." || name == L".."
-			|| (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+			|| IsUnsafeReparseTag(data.dwFileAttributes, data.dwReserved0)
 			|| !IsSafeRemoteRelativePath(name, false) || (after != nullptr && name <= *after))
 			continue;
 		const bool directoryEntry = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;

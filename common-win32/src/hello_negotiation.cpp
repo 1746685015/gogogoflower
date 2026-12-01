@@ -147,6 +147,8 @@ struct RDSHelloResponseFields
 	std::uint64_t capabilities = 0;
 	std::string nonce;
 	std::uint64_t maximumPayload = 0;
+	std::string registerChallenge;
+	std::uint64_t serverTimeUnix = 0;
 	unsigned int fields = 0;
 };
 
@@ -164,7 +166,9 @@ bool ParseHelloResponse(
 	constexpr unsigned int CAPABILITIES_FIELD = 1U << 2U;
 	constexpr unsigned int NONCE_FIELD = 1U << 3U;
 	constexpr unsigned int MAXIMUM_PAYLOAD_FIELD = 1U << 4U;
-	constexpr unsigned int ALL_FIELDS = PROTOCOL_VERSION_FIELD
+	constexpr unsigned int REGISTER_CHALLENGE_FIELD = 1U << 5U;
+	constexpr unsigned int SERVER_TIME_UNIX_FIELD = 1U << 6U;
+	constexpr unsigned int REQUIRED_FIELDS = PROTOCOL_VERSION_FIELD
 		| BUILD_VERSION_FIELD | CAPABILITIES_FIELD | NONCE_FIELD
 		| MAXIMUM_PAYLOAD_FIELD;
 	RDSJsonReader reader(text);
@@ -202,6 +206,17 @@ bool ParseHelloResponse(
 			field = MAXIMUM_PAYLOAD_FIELD;
 			parsed = reader.parseUnsigned(&response->maximumPayload);
 		}
+		else if (name == "RegisterChallenge")
+		{
+			field = REGISTER_CHALLENGE_FIELD;
+			parsed = reader.parseString(&response->registerChallenge);
+		}
+		else if (name == "ServerTimeUnix")
+		{
+			field = SERVER_TIME_UNIX_FIELD;
+			parsed = reader.parseUnsigned(&response->serverTimeUnix)
+				&& response->serverTimeUnix <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+		}
 		if (field == 0 || !parsed || (response->fields & field) != 0)
 			return false;
 		response->fields |= field;
@@ -213,7 +228,8 @@ bool ParseHelloResponse(
 		else if (reader.nextToken() != '}')
 			return false;
 	}
-	return reader.consume('}') && reader.atEnd() && response->fields == ALL_FIELDS;
+	return reader.consume('}') && reader.atEnd()
+		&& (response->fields & REQUIRED_FIELDS) == REQUIRED_FIELDS;
 }
 }
 
@@ -273,17 +289,50 @@ RDSHelloNegotiationResult ValidateHelloResponse(
 	std::uint32_t *negotiatedMaximumPayload,
 	std::uint64_t *negotiatedCapabilities)
 {
-	if (negotiatedMaximumPayload == nullptr || negotiatedCapabilities == nullptr)
+	std::string ignoredChallenge;
+	return ValidateHelloResponse(
+		payload, expectedNonce, offeredMaximumPayload, negotiatedMaximumPayload,
+		negotiatedCapabilities, &ignoredChallenge);
+}
+
+RDSHelloNegotiationResult ValidateHelloResponse(
+	const std::vector<std::uint8_t> &payload,
+	const std::string &expectedNonce,
+	std::uint32_t offeredMaximumPayload,
+	std::uint32_t *negotiatedMaximumPayload,
+	std::uint64_t *negotiatedCapabilities,
+	std::string *registerChallenge)
+{
+	std::int64_t ignoredServerTime = 0;
+	return ValidateHelloResponse(
+		payload, expectedNonce, offeredMaximumPayload, negotiatedMaximumPayload,
+		negotiatedCapabilities, registerChallenge, &ignoredServerTime);
+}
+
+RDSHelloNegotiationResult ValidateHelloResponse(
+	const std::vector<std::uint8_t> &payload,
+	const std::string &expectedNonce,
+	std::uint32_t offeredMaximumPayload,
+	std::uint32_t *negotiatedMaximumPayload,
+	std::uint64_t *negotiatedCapabilities,
+	std::string *registerChallenge,
+	std::int64_t *serverTimeUnix)
+{
+	if (negotiatedMaximumPayload == nullptr || negotiatedCapabilities == nullptr
+		|| registerChallenge == nullptr || serverTimeUnix == nullptr)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	*negotiatedMaximumPayload = 0;
 	*negotiatedCapabilities = 0;
+	registerChallenge->clear();
+	*serverTimeUnix = 0;
 	if (!IsValidNonce(expectedNonce) || offeredMaximumPayload == 0)
 		return RDSHelloNegotiationResult::InvalidArgumentHelloNegotiationResult;
 	const std::string text(payload.begin(), payload.end());
 	RDSHelloResponseFields response;
 	if (!ParseHelloResponse(text, &response)
 		|| !IsValidBuildVersion(response.buildVersion)
-		|| !IsValidNonce(response.nonce))
+		|| !IsValidNonce(response.nonce)
+		|| (!response.registerChallenge.empty() && !IsValidNonce(response.registerChallenge)))
 	{
 		return RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult;
 	}
@@ -304,6 +353,29 @@ RDSHelloNegotiationResult ValidateHelloResponse(
 	}
 	*negotiatedMaximumPayload = static_cast<std::uint32_t>(response.maximumPayload);
 	*negotiatedCapabilities = response.capabilities;
+	*registerChallenge = std::move(response.registerChallenge);
+	*serverTimeUnix = static_cast<std::int64_t>(response.serverTimeUnix);
 	return RDSHelloNegotiationResult::SuccessHelloNegotiationResult;
+}
+
+bool ParseRegisterOkChallenge(
+	const std::vector<std::uint8_t> &payload,
+	std::string *nextChallenge)
+{
+	if (nextChallenge == nullptr || payload.empty() || payload.size() > MAXIMUM_HELLO_PAYLOAD_SIZE)
+		return false;
+	nextChallenge->clear();
+	const std::string text(payload.begin(), payload.end());
+	RDSJsonReader reader(text);
+	std::string name;
+	std::string value;
+	if (!reader.consume('{') || !reader.parseString(&name) || name != "NextChallenge"
+		|| !reader.consume(':') || !reader.parseString(&value)
+		|| !reader.consume('}') || !reader.atEnd() || !IsValidNonce(value))
+	{
+		return false;
+	}
+	*nextChallenge = std::move(value);
+	return true;
 }
 }

@@ -15,12 +15,33 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <vector>
 
 #include "rdp/rdp_viewer_events.h"
+#include "remote/rdp_display_options_channel.h"
 #include "remote/rdp_whiteboard_channel.h"
+#include "remote/relay_app_controller.h"
 
 namespace remote
 {
+enum class RDSHostCursorKind
+{
+	UnknownHostCursorKind = 0,
+	ArrowHostCursorKind,
+	IBeamHostCursorKind,
+	HandHostCursorKind,
+	SizeWEHostCursorKind,
+	SizeNSHostCursorKind,
+	SizeNWSEHostCursorKind,
+	SizeNESWHostCursorKind,
+	WaitHostCursorKind,
+	SizeAllHostCursorKind,
+	CrossHostCursorKind,
+	OtherHostCursorKind
+};
+
+struct RDSViewerCursorSharedState;
+
 RECT FitViewerToViewport(const SIZE &viewport, const SIZE &desktop);
 
 class RDSViewerProbe
@@ -44,6 +65,20 @@ public:
 	HWND surfaceWindow() const;
 	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
 	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
+	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive);
+	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
+	HRESULT requestColorDepth(long bitsPerPixel);
+	long colorDepth() const;
+	void setCursorMode(RDSViewerCursorMode mode);
+	RDSViewerCursorMode cursorMode() const;
+	void setHostCursorKind(RDSHostCursorKind kind);
+	RDSHostCursorKind hostCursorKind() const;
+	void setHostCursorHidden(bool hidden);
+	bool isHostCursorHidden() const;
+	void focusViewer();
+	void setDotCursorEnabled(bool enabled);
+	bool isDotCursorEnabled() const;
+	void refreshCursorHooks();
 	RDSViewerConnectionState connectionState() const;
 	HRESULT lastConnectionError() const;
 
@@ -52,6 +87,11 @@ private:
 	RDSViewerProbe &operator=(const RDSViewerProbe &) = delete;
 	HRESULT configureViewer();
 	void layoutViewer();
+	void ensureCustomCursors();
+	void attachCursorSubclassToChildren();
+	void resetCursorState();
+	void notifyChildCursorRefresh();
+	static BOOL CALLBACK attachCursorChildCallback(HWND child, LPARAM parameter);
 	static LRESULT CALLBACK viewerHostProcedure(
 		HWND window, UINT message, WPARAM wordParameter, LPARAM longParameter,
 		UINT_PTR subclassId, DWORD_PTR referenceData);
@@ -63,7 +103,19 @@ private:
 	HMODULE m_atlModule;
 	HWND m_hostWindow;
 	bool m_isConnected;
+	bool m_smartSizingEnabled;
+	long m_colorDepth;
+	RDSViewerCursorMode m_cursorMode;
+	RDSHostCursorKind m_hostCursorKind;
+	bool m_hostCursorHidden;
+	int m_cursorPixelSize;
+	HCURSOR m_dotCursor;
+	HCURSOR m_hiddenCursor;
+	std::vector<HCURSOR> m_retiredCursors;
+	std::vector<HWND> m_subclassedChildren;
+	RDSViewerCursorSharedState *m_cursorState;
 	RDSRdpWhiteboardChannel m_whiteboardChannel;
+	RDSRdpDisplayOptionsChannel m_displayOptionsChannel;
 };
 }
 

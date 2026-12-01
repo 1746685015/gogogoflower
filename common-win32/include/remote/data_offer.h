@@ -55,6 +55,10 @@ struct RDSDataOffer
 	std::int64_t expiresAtUnix;
 	std::uint16_t maximumDatagram;
 	bool keyRotation;
+	// Local non-serialized relay clock anchor captured when HELLO_OK arrived:
+	// relayNowUnix(t) = serverTimeBaseUnix + (t - serverTimeBaseSteadyMs) / 1000.
+	std::int64_t serverTimeBaseUnix = 0;
+	std::int64_t serverTimeBaseSteadyMs = 0;
 };
 
 RDSDataOfferResult EncodeDataOffer(

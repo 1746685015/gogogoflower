@@ -39,6 +39,7 @@ enum class RDSKeyExchangeResult
 	InvalidArgumentKeyExchangeResult,
 	InvalidStateKeyExchangeResult,
 	InvalidMessageKeyExchangeResult,
+	IncompatibleVersionKeyExchangeResult,
 	CommitmentMismatchKeyExchangeResult,
 	IdentityAuthenticationFailedKeyExchangeResult,
 	AuthenticationFailedKeyExchangeResult,

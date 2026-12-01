@@ -39,6 +39,7 @@ type admissionController struct {
 	maximumFailureEntries   int
 	maximumRateEntries      int
 	lastFailurePrune        time.Time
+	lastRatePrune           time.Time
 	now                     func() time.Time
 }
 
@@ -105,9 +106,9 @@ func (controller *admissionController) acquire(address net.Addr) (string, bool) 
 func (controller *admissionController) allowNewConnection(addressKey string, now time.Time) bool {
 	state := controller.connectionRates[addressKey]
 	if state == nil {
-		controller.pruneConnectionRates(now)
-		if len(controller.connectionRates) >= controller.maximumRateEntries {
-			return false
+		if len(controller.connectionRates) >= controller.maximumRateEntries ||
+			now.Sub(controller.lastRatePrune) >= controller.failureWindow {
+			controller.pruneConnectionRates(now)
 		}
 		state = &connectionRateState{
 			tokens:       controller.connectionBurst,
@@ -134,10 +135,27 @@ func (controller *admissionController) allowNewConnection(addressKey string, now
 }
 
 func (controller *admissionController) pruneConnectionRates(now time.Time) {
+	controller.lastRatePrune = now
 	for addressKey, state := range controller.connectionRates {
 		if now.Sub(state.lastActivity) > controller.failureWindow*2 {
 			delete(controller.connectionRates, addressKey)
 		}
+	}
+	if len(controller.connectionRates) < controller.maximumRateEntries {
+		return
+	}
+	// Evict the oldest tracked rate entry so a flood of distinct source IPs
+	// cannot permanently lock out unseen legitimate endpoints.
+	oldestKey := ""
+	var oldestActivity time.Time
+	for addressKey, state := range controller.connectionRates {
+		if oldestKey == "" || state.lastActivity.Before(oldestActivity) {
+			oldestKey = addressKey
+			oldestActivity = state.lastActivity
+		}
+	}
+	if oldestKey != "" {
+		delete(controller.connectionRates, oldestKey)
 	}
 }
 
@@ -188,6 +206,9 @@ func (controller *admissionController) recordAuthenticationFailure(addressKey st
 	if now.Sub(state.windowStarted) > controller.failureWindow {
 		state.windowStarted = now
 		state.failureCount = 0
+		if state.penaltyLevel > 0 && !now.Before(state.blockedUntil) {
+			state.penaltyLevel--
+		}
 	}
 	state.failureCount++
 	state.lastActivity = now
@@ -248,6 +269,12 @@ func remoteAddressKey(address net.Addr) string {
 		return strings.ToLower(address.Network())
 	}
 	if ipAddress := net.ParseIP(host); ipAddress != nil {
+		if ipv4 := ipAddress.To4(); ipv4 != nil {
+			return ipv4.String()
+		}
+		if len(ipAddress) == net.IPv6len && !ipAddress.IsLoopback() {
+			return ipAddress.Mask(net.CIDRMask(64, 128)).String() + "/64"
+		}
 		return ipAddress.String()
 	}
 	return strings.ToLower(host)

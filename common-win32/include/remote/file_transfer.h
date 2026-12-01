@@ -78,6 +78,8 @@ public:
 	void cancel(bool retainPartialFile);
 	std::uint64_t confirmedOffset() const;
 	const std::wstring &partialPath() const;
+	HRESULT lastStagingCleanupResult() const;
+	const std::wstring &lastCleanupWarning() const;
 
 private:
 	class RDSFileSinkData;

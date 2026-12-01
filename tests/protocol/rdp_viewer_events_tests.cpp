@@ -115,6 +115,53 @@ bool TestFitViewerViewport()
 		&& EqualRect(&fittedUnknown, &unknownDesktop) != FALSE
 		&& EqualRect(&fittedMinimized, &minimized) != FALSE;
 }
+
+bool TestDisplayOptionCursorSyncCodec()
+{
+	const std::array<remote::RDSDisplayOptionOperation, 19> operations{
+		remote::RDSDisplayOptionOperation::RestoreWallpaperDisplayOption,
+		remote::RDSDisplayOptionOperation::HideWallpaperDisplayOption,
+		remote::RDSDisplayOptionOperation::WallpaperFailedDisplayOption,
+		remote::RDSDisplayOptionOperation::QualityFastDisplayOption,
+		remote::RDSDisplayOptionOperation::QualityBalancedDisplayOption,
+		remote::RDSDisplayOptionOperation::QualityCrispDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorArrowDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorIBeamDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorHandDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorSizeWEDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorSizeNSDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorSizeNWSEDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorSizeNESWDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorOtherDisplayOption,
+		remote::RDSDisplayOptionOperation::ShowHostCursorDisplayOption,
+		remote::RDSDisplayOptionOperation::HideHostCursorDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorWaitDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorSizeAllDisplayOption,
+		remote::RDSDisplayOptionOperation::HostCursorCrossDisplayOption
+	};
+	for (const auto expected : operations)
+	{
+		std::wstring encoded;
+		remote::RDSDisplayOptionOperation decoded =
+			remote::RDSDisplayOptionOperation::RestoreWallpaperDisplayOption;
+		if (!remote::EncodeDisplayOptionMessage(expected, &encoded)
+			|| encoded.empty()
+			|| !remote::DecodeDisplayOptionMessage(encoded, &decoded)
+			|| decoded != expected)
+		{
+			return false;
+		}
+	}
+	remote::RDSDisplayOptionOperation invalid =
+		remote::RDSDisplayOptionOperation::RestoreWallpaperDisplayOption;
+	if (remote::DecodeDisplayOptionMessage(L"1CZ", &invalid)
+		|| remote::DecodeDisplayOptionMessage(L"1H2", &invalid)
+		|| remote::DecodeDisplayOptionMessage(L"", &invalid))
+	{
+		return false;
+	}
+	return true;
+}
 }
 
 int main()
@@ -129,6 +176,11 @@ int main()
 		std::cerr << "Viewer desktop sizing tests failed.\n";
 		return 1;
 	}
-	std::cout << "Viewer event state and desktop sizing tests passed.\n";
+	if (!TestDisplayOptionCursorSyncCodec())
+	{
+		std::cerr << "Display option cursor sync codec tests failed.\n";
+		return 1;
+	}
+	std::cout << "Viewer event state, desktop sizing, and display option tests passed.\n";
 	return 0;
 }

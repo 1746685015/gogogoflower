@@ -25,8 +25,15 @@ constexpr std::size_t MAXIMUM_QUEUE_BYTES = 4U * 1024U * 1024U;
 
 bool IsAbsoluteQueuePath(const std::wstring &path)
 {
-	return !path.empty() && path.size() <= 32767 && path.find_first_of(L"\t\r\n") == std::wstring::npos
-		&& path.find(L'\0') == std::wstring::npos && std::filesystem::path(path).is_absolute();
+	if (path.size() < 3 || path.size() > 32767 || path.find_first_of(L"\t\r\n") != std::wstring::npos
+		|| path.find(L'\0') != std::wstring::npos)
+	{
+		return false;
+	}
+	const wchar_t drive = path[0];
+	const bool driveLetter = (drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z');
+	return driveLetter && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')
+		&& std::filesystem::path(path).is_absolute();
 }
 
 bool IsValidFileJob(const remote::RDSFileJob &job)
@@ -158,7 +165,7 @@ bool RDSFileQueueStore::save(const std::vector<RDSStoredFileJob> &jobs) const
 	if (output.size() > MAXIMUM_QUEUE_BYTES / sizeof(wchar_t))
 		return false;
 	const auto staging = m_path + L".tmp";
-	const HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+	const HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
 		FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
@@ -167,8 +174,18 @@ bool RDSFileQueueStore::save(const std::vector<RDSStoredFileJob> &jobs) const
 	const bool saved = WriteFile(file, output.data(), byteCount, &written, nullptr) != FALSE
 		&& written == byteCount && FlushFileBuffers(file) != FALSE;
 	CloseHandle(file);
-	if (saved && MoveFileExW(staging.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-		return true;
+	if (saved)
+	{
+		for (int attempt = 0; attempt < 5; ++attempt)
+		{
+			if (MoveFileExW(staging.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+				return true;
+			const DWORD error = GetLastError();
+			if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(30);
+		}
+	}
 	DeleteFileW(staging.c_str());
 	return false;
 }

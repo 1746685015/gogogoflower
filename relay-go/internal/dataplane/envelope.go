@@ -61,6 +61,22 @@ func Encode(envelope Envelope) ([]byte, error) {
 }
 
 func Decode(packet []byte) (Envelope, error) {
+	envelope, err := DecodeHeader(packet)
+	if err != nil {
+		return Envelope{}, err
+	}
+	if len(envelope.Payload) > 0 {
+		copied := make([]byte, len(envelope.Payload))
+		copy(copied, envelope.Payload)
+		envelope.Payload = copied
+	}
+	return envelope, nil
+}
+
+// DecodeHeader validates a datagram header and returns an Envelope whose Payload
+// aliases packet[HeaderSize:] without allocating. Callers must not retain Payload
+// after reusing the backing buffer.
+func DecodeHeader(packet []byte) (Envelope, error) {
 	if len(packet) > MaximumDatagramSize {
 		return Envelope{}, ErrDatagramTooLarge
 	}
@@ -95,8 +111,7 @@ func Decode(packet []byte) (Envelope, error) {
 	}
 	copy(envelope.RouteID[:], packet[12:28])
 	if payloadLength > 0 {
-		envelope.Payload = make([]byte, payloadLength)
-		copy(envelope.Payload, packet[HeaderSize:])
+		envelope.Payload = packet[HeaderSize:]
 	}
 	return envelope, nil
 }

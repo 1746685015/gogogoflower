@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <cwctype>
 #include <limits>
@@ -28,6 +29,7 @@ namespace
 {
 constexpr std::size_t TLS_READ_BUFFER_SIZE = 16U * 1024U;
 constexpr std::size_t TLS_MAXIMUM_BUFFERED_CIPHERTEXT = 1024U * 1024U;
+constexpr auto TLS_HANDSHAKE_TIMEOUT = std::chrono::seconds(15);
 
 struct RDSCertificateContextDeleter
 {
@@ -57,6 +59,35 @@ bool ConstantTimeEqual(
 	for (std::size_t index = 0; index < left.size(); ++index)
 		difference |= left[index] ^ right[index];
 	return difference == 0;
+}
+
+int TlsFailureResult(SECURITY_STATUS status)
+{
+	switch (status)
+	{
+	case CRYPT_E_NO_REVOCATION_CHECK:
+	case CRYPT_E_REVOCATION_OFFLINE:
+	case CERT_E_REVOCATION_FAILURE:
+		// Revocation server outages on restricted or transitioning networks are transient.
+		return WSAETIMEDOUT;
+	case SEC_E_UNTRUSTED_ROOT:
+	case SEC_E_CERT_EXPIRED:
+	case SEC_E_CERT_UNKNOWN:
+	case SEC_E_WRONG_PRINCIPAL:
+	case SEC_E_UNKNOWN_CREDENTIALS:
+	case CRYPT_E_REVOKED:
+	case CERT_E_EXPIRED:
+	case CERT_E_UNTRUSTEDROOT:
+	case CERT_E_CHAINING:
+	case CERT_E_CN_NO_MATCH:
+	case CERT_E_REVOKED:
+	case CERT_E_WRONG_USAGE:
+	case TRUST_E_EXPLICIT_DISTRUST:
+		return ERROR_ACCESS_DENIED;
+	default:
+		// Only the socket operations report Winsock transport errors.
+		return static_cast<int>(status);
+	}
 }
 
 std::wstring TlsProtocolName(DWORD protocol)
@@ -267,8 +298,10 @@ int RDSTlsClientStream::RDSTlsClientStreamData::start(
 			&m_context,
 			SECPKG_ATTR_STREAM_SIZES,
 			&m_streamSizes);
-		if (status != SEC_E_OK || m_streamSizes.cbMaximumMessage == 0)
-			result = WSAECONNABORTED;
+		if (status != SEC_E_OK)
+			result = TlsFailureResult(status);
+		else if (m_streamSizes.cbMaximumMessage == 0)
+			result = ERROR_INVALID_DATA;
 	}
 	if (result == ERROR_SUCCESS)
 		result = queryConnectionInfo();
@@ -335,7 +368,7 @@ int RDSTlsClientStream::RDSTlsClientStreamData::acquireCredentials(
 			| SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
 	}
 	TimeStamp expiry = {};
-	const SECURITY_STATUS status = AcquireCredentialsHandleW(
+	SECURITY_STATUS status = AcquireCredentialsHandleW(
 		nullptr,
 		const_cast<wchar_t *>(UNISP_NAME_W),
 		SECPKG_CRED_OUTBOUND,
@@ -345,8 +378,25 @@ int RDSTlsClientStream::RDSTlsClientStreamData::acquireCredentials(
 		nullptr,
 		&m_credentials,
 		&expiry);
+#ifdef SP_PROT_TLS1_3_CLIENT
+	if (status != SEC_E_OK && (credentials.grbitEnabledProtocols & SP_PROT_TLS1_3_CLIENT) != 0)
+	{
+		// Older Windows builds reject SP_PROT_TLS1_3_CLIENT; retry cleanly with TLS 1.2.
+		credentials.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+		status = AcquireCredentialsHandleW(
+			nullptr,
+			const_cast<wchar_t *>(UNISP_NAME_W),
+			SECPKG_CRED_OUTBOUND,
+			nullptr,
+			&credentials,
+			nullptr,
+			nullptr,
+			&m_credentials,
+			&expiry);
+	}
+#endif
 	if (status != SEC_E_OK)
-		return WSAECONNABORTED;
+		return TlsFailureResult(status);
 	m_credentialsInitialized = true;
 	return ERROR_SUCCESS;
 }
@@ -389,13 +439,16 @@ int RDSTlsClientStream::RDSTlsClientStreamData::performHandshake(
 	int result = sendHandshakeToken(outputBuffer);
 	if (outputBuffer.pvBuffer != nullptr)
 		FreeContextBuffer(outputBuffer.pvBuffer);
+	if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED)
+		return TlsFailureResult(status);
 	if (result != ERROR_SUCCESS)
 		return result;
-	if (status != SEC_I_CONTINUE_NEEDED)
-		return WSAECONNABORTED;
 
+	const auto handshakeDeadline = std::chrono::steady_clock::now() + TLS_HANDSHAKE_TIMEOUT;
 	while (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_INCOMPLETE_MESSAGE)
 	{
+		if (std::chrono::steady_clock::now() >= handshakeDeadline)
+			return WSAETIMEDOUT;
 		if (status == SEC_E_INCOMPLETE_MESSAGE || m_ciphertext.empty())
 		{
 			result = receiveCiphertext();
@@ -433,12 +486,12 @@ int RDSTlsClientStream::RDSTlsClientStreamData::performHandshake(
 		result = sendHandshakeToken(outputBuffer);
 		if (outputBuffer.pvBuffer != nullptr)
 			FreeContextBuffer(outputBuffer.pvBuffer);
+		if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED && status != SEC_E_INCOMPLETE_MESSAGE)
+			return TlsFailureResult(status);
 		if (result != ERROR_SUCCESS)
 			return result;
 		if (status == SEC_E_INCOMPLETE_MESSAGE)
 			continue;
-		if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED)
-			return WSAECONNABORTED;
 
 		if (inputBuffers[1].BufferType == SECBUFFER_EXTRA)
 		{
@@ -495,15 +548,17 @@ int RDSTlsClientStream::RDSTlsClientStreamData::queryConnectionInfo()
 		SECPKG_ATTR_CONNECTION_INFO,
 		&connectionInfo);
 	if (status != SEC_E_OK)
-		return WSAECONNABORTED;
+		return TlsFailureResult(status);
 
 	CERT_CONTEXT *rawCertificateContext = nullptr;
 	status = QueryContextAttributesW(
 		&m_context,
 		SECPKG_ATTR_REMOTE_CERT_CONTEXT,
 		&rawCertificateContext);
-	if (status != SEC_E_OK || rawCertificateContext == nullptr)
-		return WSAECONNABORTED;
+	if (status != SEC_E_OK)
+		return TlsFailureResult(status);
+	if (rawCertificateContext == nullptr)
+		return ERROR_ACCESS_DENIED;
 	std::unique_ptr<CERT_CONTEXT, RDSCertificateContextDeleter> certificateContext(
 		rawCertificateContext);
 
@@ -586,7 +641,7 @@ int RDSTlsClientStream::RDSTlsClientStreamData::decryptNextRecord()
 		if (status == SEC_I_RENEGOTIATE)
 			return WSAEPROTONOSUPPORT;
 		if (status != SEC_E_OK)
-			return WSAECONNABORTED;
+			return TlsFailureResult(status);
 
 		std::vector<std::uint8_t> extra;
 		for (const SecBuffer &buffer : buffers)
@@ -648,8 +703,9 @@ int RDSTlsClientStream::RDSTlsClientStreamData::sendAll(
 		descriptor.cBuffers = static_cast<unsigned long>(buffers.size());
 		descriptor.pBuffers = buffers.data();
 
-		if (EncryptMessage(&m_context, 0, &descriptor, 0) != SEC_E_OK)
-			return WSAECONNABORTED;
+		const SECURITY_STATUS status = EncryptMessage(&m_context, 0, &descriptor, 0);
+		if (status != SEC_E_OK)
+			return TlsFailureResult(status);
 		const std::size_t bytesToSend = buffers[0].cbBuffer
 			+ buffers[1].cbBuffer
 			+ buffers[2].cbBuffer;

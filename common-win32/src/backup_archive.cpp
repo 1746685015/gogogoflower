@@ -253,7 +253,8 @@ HRESULT CollectEntries(
 		if (cancelRequested != nullptr && cancelRequested->load())
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		const std::wstring name = data.cFileName;
-		if (name == L"." || name == L".." || _wcsicmp(name.c_str(), L".rds-transfer") == 0)
+		if (name == L"." || name == L".." || _wcsicmp(name.c_str(), L".rds-transfer") == 0
+			|| _wcsnicmp(name.c_str(), L".rds-folder-", 12) == 0)
 			continue;
 		if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 			continue;
@@ -296,7 +297,7 @@ HRESULT CopyFileToArchive(
 		FILE_SHARE_READ,
 		nullptr,
 		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (source.get() == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
@@ -481,26 +482,19 @@ HRESULT CreateFolderArchive(const std::wstring &sourceDirectory, const std::wstr
 	return WriteArchive(sourceDirectory, archivePath, true, cancelRequested, &summary);
 }
 
-static HRESULT ReadArchive(
-	const std::wstring &archivePath,
+static HRESULT ReadArchiveFromHandle(
+	HANDLE archive,
 	const std::wstring &stagingRoot,
 	const std::atomic<bool> *cancelRequested,
 	RDSBackupSummary *summary)
 {
-	if (archivePath.empty() || summary == nullptr)
+	if (archive == INVALID_HANDLE_VALUE || archive == nullptr || summary == nullptr)
 		return E_INVALIDARG;
-	RDSScopedHandle archive(CreateFileW(
-		archivePath.c_str(),
-		GENERIC_READ,
-		FILE_SHARE_READ,
-		nullptr,
-		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL,
-		nullptr));
-	if (archive.get() == INVALID_HANDLE_VALUE)
+	LARGE_INTEGER origin = {};
+	if (!SetFilePointerEx(archive, origin, nullptr, FILE_BEGIN))
 		return HRESULT_FROM_WIN32(GetLastError());
 	std::array<std::uint8_t, ARCHIVE_HEADER_SIZE> header = {};
-	HRESULT result = ReadAll(archive.get(), header.data(), header.size());
+	HRESULT result = ReadAll(archive, header.data(), header.size());
 	const auto &magic = stagingRoot.empty() ? BACKUP_MAGIC : FOLDER_MAGIC;
 	if (FAILED(result) || !std::equal(magic.begin(), magic.end(), header.begin()))
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -515,7 +509,7 @@ static HRESULT ReadArchive(
 		if (cancelRequested != nullptr && cancelRequested->load())
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		std::array<std::uint8_t, ENTRY_HEADER_SIZE> entryHeader = {};
-		result = ReadAll(archive.get(), entryHeader.data(), entryHeader.size());
+		result = ReadAll(archive, entryHeader.data(), entryHeader.size());
 		if (FAILED(result))
 			return result;
 		const std::uint16_t entryFlags = ReadUint16(entryHeader.data());
@@ -526,7 +520,7 @@ static HRESULT ReadArchive(
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		std::vector<std::uint8_t> name(nameSize);
 		std::wstring relativePath;
-		if (FAILED(ReadAll(archive.get(), name.data(), name.size()))
+		if (FAILED(ReadAll(archive, name.data(), name.size()))
 			|| !DecodeRelativePath(name, &relativePath) || !names.insert(name).second)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		RDSScopedHandle output;
@@ -547,7 +541,7 @@ static HRESULT ReadArchive(
 				return HRESULT_FROM_WIN32(GetLastError());
 		}
 		remote::RDSSha256Digest measuredDigest{};
-		result = CopyAndHashFileRange(archive.get(), output.get(), fileSize, cancelRequested, &measuredDigest);
+		result = CopyAndHashFileRange(archive, output.get(), fileSize, cancelRequested, &measuredDigest);
 		if (FAILED(result))
 			return result;
 		if (!std::equal(measuredDigest.begin(), measuredDigest.end(), entryHeader.begin() + 10))
@@ -558,12 +552,33 @@ static HRESULT ReadArchive(
 	}
 	std::uint8_t trailing = 0;
 	DWORD trailingRead = 0;
-	if (!ReadFile(archive.get(), &trailing, 1, &trailingRead, nullptr)
+	if (!ReadFile(archive, &trailing, 1, &trailingRead, nullptr)
 		|| trailingRead != 0 || measuredBytes != contentBytes)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	summary->fileCount = fileCount;
 	summary->contentBytes = contentBytes;
 	return S_OK;
+}
+
+static HRESULT ReadArchive(
+	const std::wstring &archivePath,
+	const std::wstring &stagingRoot,
+	const std::atomic<bool> *cancelRequested,
+	RDSBackupSummary *summary)
+{
+	if (archivePath.empty() || summary == nullptr)
+		return E_INVALIDARG;
+	RDSScopedHandle archive(CreateFileW(
+		archivePath.c_str(),
+		GENERIC_READ,
+		FILE_SHARE_READ,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+		nullptr));
+	if (archive.get() == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+	return ReadArchiveFromHandle(archive.get(), stagingRoot, cancelRequested, summary);
 }
 
 HRESULT InspectBackupArchive(const std::wstring &archivePath, RDSBackupSummary *summary)
@@ -593,9 +608,11 @@ static HRESULT CommitRestoredFolder(const std::filesystem::path &staging, const 
 	return HRESULT_FROM_WIN32(error);
 }
 
-HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring &destination,
+HRESULT RestoreFolderArchive(HANDLE archiveHandle, const std::wstring &destination,
 	const std::atomic<bool> *cancelRequested)
 {
+	if (archiveHandle == INVALID_HANDLE_VALUE || archiveHandle == nullptr || destination.empty())
+		return E_INVALIDARG;
 	GUID identifier{};
 	wchar_t suffix[40]{};
 	if (FAILED(CoCreateGuid(&identifier)) || StringFromGUID2(identifier, suffix, 40) == 0)
@@ -605,7 +622,7 @@ HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring
 	if (!CreateDirectoryW(staging.c_str(), nullptr))
 		return HRESULT_FROM_WIN32(GetLastError());
 	RDSBackupSummary summary;
-	HRESULT result = ReadArchive(archivePath, staging.wstring(), cancelRequested, &summary);
+	HRESULT result = ReadArchiveFromHandle(archiveHandle, staging.wstring(), cancelRequested, &summary);
 	if (SUCCEEDED(result))
 		result = CommitRestoredFolder(staging, destination, cancelRequested);
 	if (FAILED(result))
@@ -614,5 +631,23 @@ HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring
 		std::filesystem::remove_all(staging, error);
 	}
 	return result;
+}
+
+HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring &destination,
+	const std::atomic<bool> *cancelRequested)
+{
+	if (archivePath.empty() || destination.empty())
+		return E_INVALIDARG;
+	RDSScopedHandle archive(CreateFileW(
+		archivePath.c_str(),
+		GENERIC_READ,
+		FILE_SHARE_READ,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+		nullptr));
+	if (archive.get() == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+	return RestoreFolderArchive(archive.get(), destination, cancelRequested);
 }
 }

@@ -91,6 +91,10 @@ int main()
 	std::wstring resolved;
 	std::wstring listing;
 	const bool valid = remote::CanonicalRemoteRoot(rootInput, &root)
+		&& remote::HasSafePathComponents(nested + L"\\sample.txt", false)
+		&& !remote::HasSafePathComponents(L"\\\\server\\share\\file.txt", true)
+		&& !remote::HasSafePathComponents(L"\\\\?\\C:\\Windows\\win.ini", true)
+		&& !remote::HasSafePathComponents(L"\\\\.\\PhysicalDrive0", true)
 		&& remote::ResolveRemotePath(root, L"nested\\sample.txt", false, &resolved)
 		&& resolved == nested + L"\\sample.txt"
 		&& !remote::ResolveRemotePath(root, L"..\\outside.txt", false, &resolved)

@@ -103,6 +103,25 @@ bool TestInteractiveTerminal()
 		&& result.exitCode == 0
 		&& ContainsText(output, "M6-terminal-output");
 }
+
+bool TestLargeOutputDoesNotDeadlock()
+{
+	remote::RDSCommandTaskRunner runner;
+	std::atomic<bool> cancelRequested(false);
+	std::vector<std::uint8_t> output;
+	remote::RDSCommandResult result;
+	const std::wstring chunk(512U, L'A');
+	const std::wstring command = L"for /L %i in (1,1,2400) do @echo " + chunk;
+	return SUCCEEDED(runner.run(
+		command,
+		15,
+		&cancelRequested,
+		&output,
+		&result))
+		&& result.status == remote::RDSCommandCompletionStatus::CompletedCommandCompletionStatus
+		&& result.exitCode == 0
+		&& output.size() == 1024U * 1024U;
+}
 }
 
 int main()
@@ -126,6 +145,11 @@ int main()
 	{
 		std::cerr << "Interactive terminal test failed.\n";
 		return 4;
+	}
+	if (!TestLargeOutputDoesNotDeadlock())
+	{
+		std::cerr << "Large command output draining test failed.\n";
+		return 5;
 	}
 	std::cout << "Command task runner tests passed.\n";
 	return 0;

@@ -294,6 +294,130 @@ void RDSServerSessionController::setDeviceAccess(
 {
 	SecureZeroMemory(m_deviceAccessBinding.data(), m_deviceAccessBinding.size());
 	m_deviceAccessBinding = binding;
+	m_deviceAuthLockout.reset();
+	m_deviceAccessPersistent = true;
+	m_deviceAccessExpiresAt = {};
+	m_temporaryAccessConsumed = false;
+	m_didAuthenticateDeviceSession = false;
+}
+
+void RDSServerSessionController::setDeviceAccessPolicy(
+	bool persistent, std::chrono::steady_clock::time_point expiresAt)
+{
+	m_deviceAccessPersistent = persistent;
+	m_deviceAccessExpiresAt = persistent ? std::chrono::steady_clock::time_point{} : expiresAt;
+	m_temporaryAccessConsumed = false;
+}
+
+unsigned int RDSServerSessionController::authLockoutRemainingSeconds() const
+{
+	unsigned int remaining = 0;
+	m_deviceAuthLockout.isLocked(std::chrono::steady_clock::now(), &remaining);
+	return remaining;
+}
+
+bool RDSServerSessionController::hasAuthenticatedDeviceSession() const
+{
+	return m_didAuthenticateDeviceSession;
+}
+
+bool RDSServerSessionController::isTemporaryAccessConsumed() const
+{
+	return m_temporaryAccessConsumed;
+}
+
+bool RDSServerSessionController::canAcceptDeviceAccessNow(
+	std::chrono::steady_clock::time_point now,
+	std::wstring *reason,
+	HRESULT *errorCode) const
+{
+	unsigned int remaining = 0;
+	if (m_deviceAuthLockout.isLocked(now, &remaining))
+	{
+		if (reason != nullptr)
+			*reason = L"验证码验证失败次数过多，已暂时锁定连接（剩余 " + std::to_wstring(remaining) + L" 秒）。";
+		if (errorCode != nullptr)
+			*errorCode = HRESULT_FROM_WIN32(ERROR_ACCOUNT_LOCKED_OUT);
+		return false;
+	}
+	if (!m_deviceAccessPersistent && m_temporaryAccessConsumed)
+	{
+		if (reason != nullptr)
+			*reason = L"本次临时验证码已使用，已拒绝本次连接。";
+		if (errorCode != nullptr)
+			*errorCode = E_ACCESSDENIED;
+		return false;
+	}
+	if (!m_deviceAccessPersistent && m_deviceAccessExpiresAt != std::chrono::steady_clock::time_point{}
+		&& now >= m_deviceAccessExpiresAt)
+	{
+		if (reason != nullptr)
+			*reason = L"临时验证码已到期，已拒绝本次连接。";
+		if (errorCode != nullptr)
+			*errorCode = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+		return false;
+	}
+	return true;
+}
+
+void RDSServerSessionController::rejectOtherPendingDeviceAccessSessions(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &acceptedSessionId)
+{
+	for (auto iterator = m_pendingSecureSessions.begin(); iterator != m_pendingSecureSessions.end();)
+	{
+		if (iterator->first != acceptedSessionId && iterator->second.deviceAccess)
+		{
+			if (connection != nullptr)
+			{
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					KEY_EXCHANGE_REQUEST_ID,
+					iterator->first,
+					{});
+				connection->closeSession(iterator->first);
+			}
+			iterator = m_pendingSecureSessions.erase(iterator);
+		}
+		else
+		{
+			++iterator;
+		}
+	}
+}
+
+HRESULT RDSServerSessionController::recordDeviceAuthFailureAndReject(
+	RDSRelayConnection *connection,
+	std::map<RDSRelaySessionId, RDSPendingSecureSession>::iterator pending,
+	std::uint64_t requestId,
+	std::chrono::steady_clock::time_point now,
+	std::wstring *status)
+{
+	const RDSRelaySessionId sessionId = pending->first;
+	if (!pending->second.authFailureRecorded)
+	{
+		pending->second.authFailureRecorded = true;
+		m_deviceAuthLockout.recordFailure(now);
+	}
+	unsigned int remaining = 0;
+	const bool locked = m_deviceAuthLockout.isLocked(now, &remaining);
+	if (connection != nullptr)
+	{
+		connection->sendTaskMessage(
+			RDSRelayMessageType::KeyRejectRelayMessageType,
+			requestId,
+			sessionId,
+			{});
+		connection->closeSession(sessionId);
+	}
+	m_pendingSecureSessions.erase(pending);
+	if (status != nullptr)
+	{
+		*status = locked
+			? L"验证码验证失败次数过多，已暂时锁定连接（剩余 " + std::to_wstring(remaining) + L" 秒）。"
+			: L"远端验证码校验失败，已拒绝本次连接。";
+	}
+	return S_OK;
 }
 
 bool RDSServerSessionController::hasActiveSessions() const
@@ -346,9 +470,64 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 			{
 				receiveWhiteboard(sender, message);
 			});
+			m_sharing.enableDisplayOptions([this](long sender, RDSDisplayOptionOperation operation)
+			{
+				receiveDisplayOption(sender, operation);
+			});
 		}
 	}
 	return result;
+}
+
+void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
+{
+	const auto participant = m_participants.find(m_controllerSessionId);
+	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
+		|| !m_sharing.isDisplayOptionsAttendee(sender))
+	{
+		return;
+	}
+	if (operation == RDSDisplayOptionOperation::HideWallpaperDisplayOption
+		|| operation == RDSDisplayOptionOperation::RestoreWallpaperDisplayOption)
+	{
+		const bool hide = operation == RDSDisplayOptionOperation::HideWallpaperDisplayOption;
+		const HRESULT result = m_sharing.setWallpaperHidden(hide);
+		m_sharing.sendDisplayOption(SUCCEEDED(result)
+			? (m_sharing.isWallpaperHidden()
+				? RDSDisplayOptionOperation::HideWallpaperDisplayOption
+				: RDSDisplayOptionOperation::RestoreWallpaperDisplayOption)
+			: RDSDisplayOptionOperation::WallpaperFailedDisplayOption);
+		return;
+	}
+	if (operation == RDSDisplayOptionOperation::HideHostCursorDisplayOption
+		|| operation == RDSDisplayOptionOperation::ShowHostCursorDisplayOption)
+	{
+		const bool hide = operation == RDSDisplayOptionOperation::HideHostCursorDisplayOption;
+		const HRESULT result = m_sharing.setHostCursorHidden(hide);
+		m_sharing.sendDisplayOption((SUCCEEDED(result) && m_sharing.isHostCursorHidden())
+			? RDSDisplayOptionOperation::HideHostCursorDisplayOption
+			: RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
+		m_sharing.syncHostCursorShape();
+		return;
+	}
+	if (operation == RDSDisplayOptionOperation::QualityFastDisplayOption
+		|| operation == RDSDisplayOptionOperation::QualityBalancedDisplayOption
+		|| operation == RDSDisplayOptionOperation::QualityCrispDisplayOption)
+	{
+		const RDSDisplayQualityMode mode =
+			operation == RDSDisplayOptionOperation::QualityFastDisplayOption
+			? RDSDisplayQualityMode::Fast
+			: (operation == RDSDisplayOptionOperation::QualityCrispDisplayOption
+				? RDSDisplayQualityMode::Crisp
+				: RDSDisplayQualityMode::Balanced);
+		(void)m_sharing.setDisplayQualityMode(mode);
+		const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+		m_sharing.sendDisplayOption(active == RDSDisplayQualityMode::Fast
+			? RDSDisplayOptionOperation::QualityFastDisplayOption
+			: (active == RDSDisplayQualityMode::Crisp
+				? RDSDisplayOptionOperation::QualityCrispDisplayOption
+				: RDSDisplayOptionOperation::QualityBalancedDisplayOption));
+	}
 }
 
 void RDSServerSessionController::receiveWhiteboard(long sender, const RDSWhiteboardMessage &message)
@@ -440,7 +619,7 @@ HRESULT RDSServerSessionController::onPaired(
 	{
 		pending->second.loopback = loopback;
 		const HRESULT result = beginKeyExchange(connection, sessionId, &pending->second);
-		if (FAILED(result) && pending->second.deviceAccess)
+		if (FAILED(result))
 		{
 			m_pendingSecureSessions.erase(pending);
 			connection->closeSession(sessionId);
@@ -544,10 +723,7 @@ HRESULT RDSServerSessionController::openParticipant(
 		if (participant.bridge)
 			participant.bridge->stop();
 		if (participant.stream)
-		{
-			participant.stream->abort(result);
 			participant.stream->shutdown();
-		}
 		if (participant.kcpSession)
 			participant.kcpSession->stop();
 		return result;
@@ -567,6 +743,8 @@ HRESULT RDSServerSessionController::onDataOffer(
 		return E_INVALIDARG;
 	RDSPendingSecureSession pending;
 	pending.offer = offer;
+	pending.expires = std::chrono::steady_clock::now() + std::chrono::seconds(
+		m_deviceAccessBinding != RDSSha256Digest{} ? TRANSPORT_READY_TIMEOUT_SECONDS : 180U);
 	pending.keyExchange = std::make_unique<RDSKeyExchange>();
 	if (!pending.keyExchange)
 		return E_OUTOFMEMORY;
@@ -584,6 +762,20 @@ HRESULT RDSServerSessionController::beginKeyExchange(
 		return E_INVALIDARG;
 	std::vector<std::uint8_t> commitMessage;
 	pendingSession->deviceAccess = m_deviceAccessBinding != RDSSha256Digest{};
+	if (pendingSession->deviceAccess)
+	{
+		HRESULT rejectionError = S_OK;
+		if (!canAcceptDeviceAccessNow(std::chrono::steady_clock::now(), nullptr, &rejectionError))
+		{
+			connection->sendTaskMessage(
+				RDSRelayMessageType::KeyRejectRelayMessageType,
+				KEY_EXCHANGE_REQUEST_ID,
+				sessionId,
+				{});
+			// Callers own erasing the pending-session iterator and closing the Relay session.
+			return rejectionError;
+		}
+	}
 	RDSKeyExchangeResult result;
 	if (pendingSession->fileOnly)
 		result = pendingSession->keyExchange->initializeFileSession(sessionId, RDSDataEndpointRole::ServerDataEndpointRole,
@@ -632,9 +824,23 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 	std::vector<std::uint8_t> response;
 	if (messageType == RDSRelayMessageType::KeyCommitRelayMessageType)
 	{
-		if (exchange.receiveCommit(payload, &response)
-			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		const RDSKeyExchangeResult commitResult = exchange.receiveCommit(payload, &response);
+		if (commitResult != RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			if (commitResult == RDSKeyExchangeResult::IncompatibleVersionKeyExchangeResult)
+			{
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					requestId,
+					sessionId,
+					{});
+				connection->closeSession(sessionId);
+				m_pendingSecureSessions.erase(pending);
+				*status = L"对方客户端版本过旧或不兼容，请将双方升级到最新版本。";
+				return S_OK;
+			}
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
 		const int sendResult = connection->sendTaskMessage(
 			RDSRelayMessageType::KeyRevealRelayMessageType,
 			requestId,
@@ -645,10 +851,42 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 	}
 	if (messageType == RDSRelayMessageType::KeyRevealRelayMessageType)
 	{
+		const auto now = std::chrono::steady_clock::now();
+		if (deviceAccess)
+		{
+			std::wstring rejectionReason;
+			HRESULT rejectionError = S_OK;
+			if (!canAcceptDeviceAccessNow(now, &rejectionReason, &rejectionError))
+			{
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					requestId,
+					sessionId,
+					{});
+				connection->closeSession(sessionId);
+				m_pendingSecureSessions.erase(pending);
+				*status = rejectionReason;
+				return S_OK;
+			}
+		}
 		std::wstring authenticationCode;
-		if (exchange.receiveReveal(payload, &authenticationCode)
-			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		const RDSKeyExchangeResult revealResult = exchange.receiveReveal(payload, &authenticationCode);
+		if (revealResult != RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			if (deviceAccess)
+			{
+				if (revealResult == RDSKeyExchangeResult::AuthenticationFailedKeyExchangeResult)
+					return recordDeviceAuthFailureAndReject(connection, pending, requestId, now, status);
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					requestId,
+					sessionId,
+					{});
+				connection->closeSession(sessionId);
+				m_pendingSecureSessions.erase(pending);
+			}
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
 		if (deviceAccess)
 		{
 			*status = L"Client identity received. Waiting for device access proof.";
@@ -717,19 +955,48 @@ HRESULT RDSServerSessionController::handleKeyExchangeMessage(
 	}
 	if (messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType)
 	{
+		const auto now = std::chrono::steady_clock::now();
+		if (deviceAccess)
+		{
+			std::wstring rejectionReason;
+			HRESULT rejectionError = S_OK;
+			if (!canAcceptDeviceAccessNow(now, &rejectionReason, &rejectionError))
+			{
+				connection->sendTaskMessage(
+					RDSRelayMessageType::KeyRejectRelayMessageType,
+					requestId,
+					sessionId,
+					{});
+				connection->closeSession(sessionId);
+				m_pendingSecureSessions.erase(pending);
+				*status = rejectionReason;
+				return S_OK;
+			}
+		}
 		if (exchange.receiveConfirmation(payload)
 			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			if (deviceAccess)
+				return recordDeviceAuthFailureAndReject(connection, pending, requestId, now, status);
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
 		if (deviceAccess)
 		{
 			// Managed receiving was enabled locally. The peer proof gates RDP startup.
 			if (exchange.confirmAuthenticationCode(true, &response)
 				!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
 				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+			m_deviceAuthLockout.recordSuccess();
+			if (!m_deviceAccessPersistent)
+			{
+				m_temporaryAccessConsumed = true;
+				rejectOtherPendingDeviceAccessSessions(connection, sessionId);
+			}
 			const int result = connection->sendTaskMessage(RDSRelayMessageType::KeyConfirmationRelayMessageType,
 				requestId, sessionId, response);
 			if (result != ERROR_SUCCESS)
 				return HRESULT_FROM_WIN32(result);
+			m_didAuthenticateDeviceSession = true;
 			return completeKeyExchange(connection, sessionId, status);
 		}
 		if (exchange.state() != RDSKeyExchangeState::ReadyKeyExchangeState)
@@ -756,6 +1023,20 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 	{
 		if (pending->second.keyExchange->state() != RDSKeyExchangeState::ReadyKeyExchangeState)
 			return E_ACCESSDENIED;
+		RDSAeadKeyMaterial fileKeyMaterial;
+		if (pending->second.keyExchange->takeKeyMaterial(&fileKeyMaterial)
+			!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		}
+		const int cipherResult = connection->setSessionTaskCipher(sessionId, fileKeyMaterial);
+		fileKeyMaterial.clear();
+		if (cipherResult != ERROR_SUCCESS)
+		{
+			connection->closeSession(sessionId);
+			m_pendingSecureSessions.erase(pending);
+			return HRESULT_FROM_WIN32(cipherResult);
+		}
 		RDSServerParticipant participant{};
 		participant.name = ParticipantName(sessionId);
 		participant.deviceAccess = true;
@@ -784,7 +1065,7 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 			connection->closeSession(sessionId);
 			return HRESULT_FROM_WIN32(result);
 		}
-		*status = L"Remote files connected.";
+		*status = L"Remote files connected (end-to-end encrypted).";
 		return S_OK;
 	}
 	std::wstring peerFingerprint;
@@ -879,6 +1160,8 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 bool RDSServerSessionController::onParticipantDisconnected(
 	const RDSRelaySessionId &sessionId)
 {
+	if (m_connection != nullptr)
+		m_connection->clearSessionTaskCipher(sessionId);
 	m_recoveringSessions.erase(sessionId);
 	m_pendingSecureSessions.erase(sessionId);
 	m_pendingTransports.erase(sessionId);
@@ -889,11 +1172,7 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	if (participant->second.bridge)
 		participant->second.bridge->stop();
 	if (participant->second.stream)
-	{
-		participant->second.stream->abort(
-			HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED));
 		participant->second.stream->shutdown();
-	}
 	if (participant->second.kcpSession)
 		participant->second.kcpSession->stop();
 	if (participant->second.fileTasks)
@@ -901,6 +1180,9 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	if (controllerDisconnected)
 	{
 		m_whiteboard.close();
+		m_whiteboardSessionId = RDSRelaySessionId();
+		m_sharing.resetWhiteboardAttendee();
+		m_sharing.resetDisplayOptionsAttendee();
 		int changedAttendees = 0;
 		m_sharing.setAttendeeControlLevel(participant->second.name, CTRL_LEVEL_VIEW, &changedAttendees);
 		m_controllerSessionId = RDSRelaySessionId();
@@ -924,6 +1206,20 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	}
 	m_seenTaskIds.erase(sessionId);
 	m_participants.erase(participant);
+	bool hasDesktopParticipant = false;
+	for (const auto &remaining : m_participants)
+	{
+		if (!remaining.second.fileOnly)
+		{
+			hasDesktopParticipant = true;
+			break;
+		}
+	}
+	if (!hasDesktopParticipant && m_pendingTransports.empty()
+		&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
+	{
+		m_sharing.close();
+	}
 	return controllerDisconnected;
 }
 
@@ -1005,6 +1301,9 @@ HRESULT RDSServerSessionController::onControlMessage(
 			m_controllerSessionId = RDSRelaySessionId();
 			m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 			m_whiteboard.close();
+			m_whiteboardSessionId = RDSRelaySessionId();
+			m_sharing.resetWhiteboardAttendee();
+			m_sharing.resetDisplayOptionsAttendee();
 		}
 		*status = participant->second.name + L" released control and remains view-only.";
 		*nextButtonLabel = L"Approve request";
@@ -1211,7 +1510,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		const DWORD attributes = GetFileAttributesW(directory.c_str());
 		if (attributes == INVALID_FILE_ATTRIBUTES
 			|| (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-			|| (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+			|| !HasSafePathComponents(directory, false))
 		{
 			return SendTaskFailure(
 				connection,
@@ -1327,7 +1626,6 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			filePath.c_str(),
 			GetFileExInfoStandard,
 			&information)
-			|| (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 			|| ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 				!= (placement.kind == RDSFileOfferKind::FolderFileOfferKind))
 		{
@@ -1948,6 +2246,9 @@ HRESULT RDSServerSessionController::toggleControl(
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 		m_whiteboard.close();
+		m_whiteboardSessionId = RDSRelaySessionId();
+		m_sharing.resetWhiteboardAttendee();
+		m_sharing.resetDisplayOptionsAttendee();
 		if (sendResult != ERROR_SUCCESS)
 			return HRESULT_FROM_WIN32(sendResult);
 		*status = controller->second.name + L" control revoked; all viewers are view-only.";
@@ -2084,10 +2385,12 @@ HRESULT RDSServerSessionController::updateControlLease(
 		queuedMilliseconds = (std::max)(queuedMilliseconds, peerQueue);
 	}
 	m_sharing.updateCapturePacing(queuedMilliseconds);
+	m_sharing.syncHostCursorShape();
 	const auto now = std::chrono::steady_clock::now();
 	for (auto pending = m_pendingSecureSessions.begin(); pending != m_pendingSecureSessions.end();)
 	{
-		if (pending->second.fileOnly && now >= pending->second.expires)
+		if (pending->second.expires != std::chrono::steady_clock::time_point()
+			&& now >= pending->second.expires)
 		{
 			m_connection->closeSession(pending->first);
 			pending = m_pendingSecureSessions.erase(pending);
@@ -2121,25 +2424,8 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 		for (auto &participant : m_participants)
 		{
-			const auto files = participant.second.fileTasks;
-			if (files)
-			{
-				const HRESULT fileResult = files->pollPreparation(status);
-				if (fileResult != S_FALSE)
-				{
-					*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
-					return fileResult;
-				}
-			}
-			if (participant.second.bridge && FAILED(participant.second.bridge->result()))
-			{
-				const RDSRelaySessionId sessionId = participant.first;
-				m_connection->closeSession(sessionId);
-				onParticipantDisconnected(sessionId);
-				*status = ParticipantName(sessionId) + L" [Loopback Failed] Local RDP bridge closed.";
-				*nextButtonLabel = L"Approve request";
-				return S_OK;
-			}
+			// Check KCP failure before loopback bridge failure so KCP->TLS fallback runs
+			// instead of being masked by the downstream bridge close.
 			if (participant.second.kcpSession
 				&& participant.second.kcpSession->state() == RDSKcpUdpSessionState::FailedKcpUdpSessionState)
 			{
@@ -2149,13 +2435,22 @@ HRESULT RDSServerSessionController::updateControlLease(
 				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
 				return result;
 			}
+			if (participant.second.bridge && FAILED(participant.second.bridge->result()))
+			{
+				const RDSRelaySessionId sessionId = participant.first;
+				m_connection->closeSession(sessionId);
+				onParticipantDisconnected(sessionId);
+				*status = ParticipantName(sessionId) + L" [Loopback Failed] Local RDP bridge closed.";
+				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+				return S_OK;
+			}
 			if (participant.second.readiness.hasExpired(now))
 			{
 				const RDSRelaySessionId sessionId = participant.first;
 				m_connection->closeSession(sessionId);
 				onParticipantDisconnected(sessionId);
 				*status = ParticipantName(sessionId) + L" [Viewer Failed] Authentication timed out; session closed.";
-				*nextButtonLabel = L"Approve request";
+				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
 				return S_OK;
 			}
 			if (participant.second.readiness.isViewerReady() && !participant.second.readiness.isStreaming())
@@ -2211,6 +2506,18 @@ HRESULT RDSServerSessionController::updateControlLease(
 				: L"Revoke control";
 			return S_OK;
 		}
+		for (auto &participant : m_participants)
+		{
+			const auto files = participant.second.fileTasks;
+			if (!files)
+				continue;
+			const HRESULT fileResult = files->pollPreparation(status);
+			if (fileResult != S_FALSE)
+			{
+				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+				return fileResult;
+			}
+		}
 	}
 	if (!controlLeaseExpired)
 		return S_FALSE;
@@ -2221,6 +2528,9 @@ HRESULT RDSServerSessionController::updateControlLease(
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 		m_whiteboard.close();
+		m_whiteboardSessionId = RDSRelaySessionId();
+		m_sharing.resetWhiteboardAttendee();
+		m_sharing.resetDisplayOptionsAttendee();
 		return S_FALSE;
 	}
 
@@ -2237,6 +2547,9 @@ HRESULT RDSServerSessionController::updateControlLease(
 	m_controllerSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_whiteboard.close();
+	m_whiteboardSessionId = RDSRelaySessionId();
+	m_sharing.resetWhiteboardAttendee();
+	m_sharing.resetDisplayOptionsAttendee();
 	if (sendResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(sendResult);
 

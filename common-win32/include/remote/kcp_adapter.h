@@ -56,6 +56,7 @@ struct RDSKcpMetrics
 	int retransmissionTimeoutMilliseconds;
 	int pendingSendSegments;
 	int queuedSendSegments;
+	std::uint64_t estimatedBandwidthBytesPerSecond = 0;
 	std::uint16_t transmitKeyEpoch;
 	std::uint16_t receiveKeyEpoch;
 };
@@ -93,7 +94,9 @@ public:
 		std::size_t length,
 		std::optional<std::uint32_t> arrivalMilliseconds = std::nullopt);
 	RDSKcpAdapterResult update(std::uint32_t currentMilliseconds);
+	RDSKcpAdapterResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
+	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
 
 	bool takeOutputDatagram(std::vector<std::uint8_t> *datagram);
 	std::size_t pendingOutputDatagramCount() const;

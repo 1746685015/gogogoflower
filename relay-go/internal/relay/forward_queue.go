@@ -9,16 +9,18 @@ import (
 )
 
 const (
-	maximumForwardBytes        = 8 * 1024 * 1024
-	maximumForwardMessages     = 256
-	maximumSessionForwardBytes = 1024 * 1024
-	maximumSessionForwardCount = 32
-	maximumBulkForwardBytes    = 6 * 1024 * 1024
-	maximumBulkForwardCount    = 192
-	maximumSessionBulkBytes    = 768 * 1024
-	maximumSessionBulkCount    = 24
-	interactiveBurst           = 4
-	maximumTunnelQueueWait     = 75 * time.Millisecond
+	maximumForwardBytes           = 8 * 1024 * 1024
+	maximumForwardMessages        = 1024
+	maximumSessionForwardBytes    = 1024 * 1024
+	maximumSessionForwardCount    = 128
+	maximumBulkForwardBytes       = 6 * 1024 * 1024
+	maximumBulkForwardCount       = 768
+	maximumSessionBulkBytes       = 768 * 1024
+	maximumSessionBulkCount       = 96
+	interactiveBurst              = 4
+	maximumTunnelQueueWait        = 500 * time.Millisecond
+	maximumServerForwardQueueWait = 250 * time.Millisecond
+	maximumServerBulkQueueWait    = 150 * time.Millisecond
 )
 
 var errForwardCapacity = errors.New("endpoint forwarding queue capacity reached")
@@ -55,7 +57,7 @@ func newForwardQueue() *forwardQueue {
 	return &forwardQueue{
 		sessions: make(map[[16]byte]*sessionForwardQueue),
 		wake:     make(chan struct{}, 1),
-		space:    make(chan struct{}, 1),
+		space:    make(chan struct{}),
 		stopped:  make(chan struct{}),
 	}
 }
@@ -65,7 +67,7 @@ func isBulkForward(messageType protocol.MessageType) bool {
 	case protocol.TypeFileOffer, protocol.TypeFileAccept, protocol.TypeFileChunk,
 		protocol.TypeFileAck, protocol.TypeFileFinish, protocol.TypeFileVerify, protocol.TypeFileCancel,
 		protocol.TypeFileListRequest, protocol.TypeFileListResult, protocol.TypeFilePullRequest,
-		protocol.TypeDiagnosticRequest, protocol.TypeDiagnosticResult:
+		protocol.TypeTaskError, protocol.TypeDiagnosticRequest, protocol.TypeDiagnosticResult:
 		return true
 	default:
 		return false
@@ -73,10 +75,15 @@ func isBulkForward(messageType protocol.MessageType) bool {
 }
 
 func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, client *endpoint) error {
+	err, _ := queue.enqueueOrWaitChannel(message, source, client)
+	return err
+}
+
+func (queue *forwardQueue) enqueueOrWaitChannel(message protocol.Message, source *endpoint, client *endpoint) (error, <-chan struct{}) {
 	queue.mutex.Lock()
 	defer queue.mutex.Unlock()
 	if queue.closed {
-		return errCloseRequested
+		return errCloseRequested, nil
 	}
 	current := queue.sessions[message.SessionID]
 	size := len(message.Payload) + protocol.HeaderSize
@@ -85,12 +92,12 @@ func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, c
 		size > maximumSessionForwardBytes ||
 		(current != nil && (len(current.interactive)+len(current.bulk) >= maximumSessionForwardCount ||
 			size > maximumSessionForwardBytes-current.bytes)) {
-		return errForwardCapacity
+		return errForwardCapacity, queue.space
 	}
 	if bulk && (size > maximumBulkForwardBytes-queue.bulkBytes || queue.bulkCount >= maximumBulkForwardCount ||
 		size > maximumSessionBulkBytes ||
 		(current != nil && (len(current.bulk) >= maximumSessionBulkCount || size > maximumSessionBulkBytes-current.bulkBytes))) {
-		return errForwardCapacity
+		return errForwardCapacity, queue.space
 	}
 	if current == nil {
 		current = &sessionForwardQueue{}
@@ -115,12 +122,12 @@ func (queue *forwardQueue) enqueue(message protocol.Message, source *endpoint, c
 	case queue.wake <- struct{}{}:
 	default:
 	}
-	return nil
+	return nil, nil
 }
 
 // Give the receiver a bounded interval to drain a burst without growing the queue.
 func (queue *forwardQueue) enqueueTunnel(message protocol.Message, source *endpoint, client *endpoint, wait time.Duration) error {
-	err := queue.enqueue(message, source, client)
+	err, space := queue.enqueueOrWaitChannel(message, source, client)
 	if err != errForwardCapacity {
 		return err
 	}
@@ -132,8 +139,8 @@ func (queue *forwardQueue) enqueueTunnel(message protocol.Message, source *endpo
 			return errCloseRequested
 		case <-timer.C:
 			return errForwardCapacity
-		case <-queue.space:
-			err = queue.enqueue(message, source, client)
+		case <-space:
+			err, space = queue.enqueueOrWaitChannel(message, source, client)
 		}
 	}
 	return err
@@ -174,10 +181,8 @@ func (queue *forwardQueue) take() (forwardMessage, bool) {
 	} else {
 		delete(queue.sessions, id)
 	}
-	select {
-	case queue.space <- struct{}{}:
-	default:
-	}
+	close(queue.space)
+	queue.space = make(chan struct{})
 	return message, true
 }
 
@@ -221,10 +226,13 @@ func (server *Server) enqueueForward(destination *endpoint, source *endpoint, cl
 	}
 	queue := destination.forwardQueue
 	destination.forwardMutex.Unlock()
-	if message.Type == protocol.TypeTunnelData {
+	if !source.serverRole {
 		return queue.enqueueTunnel(message, source, client, maximumTunnelQueueWait)
 	}
-	return queue.enqueue(message, source, client)
+	if message.Type == protocol.TypeTunnelData {
+		return queue.enqueueTunnel(message, source, client, maximumServerForwardQueueWait)
+	}
+	return queue.enqueueTunnel(message, source, client, maximumServerBulkQueueWait)
 }
 
 func (server *Server) runForwardQueue(destination *endpoint, queue *forwardQueue) {

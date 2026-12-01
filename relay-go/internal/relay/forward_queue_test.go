@@ -218,3 +218,34 @@ func TestEOFDrainsFinalQueuedReply(t *testing.T) {
 		_ = clientConnection.Close()
 	}
 }
+
+func TestTaskErrorPreservesFifoOrderWithEncryptedFileFrames(t *testing.T) {
+	queue := newForwardQueue()
+	defer queue.close()
+	source := &endpoint{}
+	sessionID := [16]byte{0x42}
+	sequence := []struct {
+		kind protocol.MessageType
+		id   uint64
+	}{
+		{protocol.TypeFileChunk, 1},
+		{protocol.TypeTaskError, 2},
+		{protocol.TypeFileChunk, 3},
+	}
+	for _, entry := range sequence {
+		if err := queue.enqueue(protocol.Message{
+			Type:      entry.kind,
+			SessionID: sessionID,
+			RequestID: entry.id,
+		}, source, nil); err != nil {
+			t.Fatalf("enqueue(%d) failed: %v", entry.id, err)
+		}
+	}
+	for _, expected := range sequence {
+		item, ok := queue.take()
+		if !ok || item.message.Type != expected.kind || item.message.RequestID != expected.id {
+			t.Fatalf("dequeued (%v, %d), want (%v, %d)", item.message.Type, item.message.RequestID, expected.kind, expected.id)
+		}
+		item.source.completePending()
+	}
+}

@@ -2,8 +2,10 @@ package relay
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +38,12 @@ const (
 	defaultMinimumPairingTokenLifetime    = 30 * time.Second
 	defaultMaximumPairingTokenLifetime    = 15 * time.Minute
 	defaultMaximumPairingTokenUses        = 8
+	tlsHandshakeTimeout                   = 15 * time.Second
+	preAuthTimeout                        = 15 * time.Second
+	closeNotifyTimeout                    = 2 * time.Second
+	closePendingWaitTimeout               = time.Second
+	registerRotationBurst                 = 16.0
+	registerRotationsPerMinute            = 30.0
 )
 
 var errCloseRequested = errors.New("endpoint requested session close")
@@ -64,6 +72,7 @@ type Config struct {
 	MaximumPairingTokenLifetime    time.Duration
 	MaximumPairingTokenUses        int
 	AllowLegacyPairing             bool
+	DeviceOwnerStorePath           string
 }
 
 type ErrorResponse struct {
@@ -84,15 +93,18 @@ type Server struct {
 	nextID     atomic.Uint64
 	endpoints  sync.Map
 	waitGroup  sync.WaitGroup
-	dataMutex  sync.Mutex
-	dataRoutes map[[16]byte][16]byte
-	admission  *admissionController
+	dataMutex          sync.Mutex
+	dataRoutes         map[[16]byte][16]byte
+	beforeOfferPublish func()
+	deviceOwners       *deviceOwnerStore
+	admission          *admissionController
 }
 
 type endpoint struct {
 	id              uint64
 	connection      net.Conn
-	writerMutex     sync.Mutex
+	writerLockOnce  sync.Once
+	writerLock      chan struct{}
 	routeMutex      sync.Mutex
 	closeOnce       sync.Once
 	paired          atomic.Bool
@@ -101,9 +113,10 @@ type endpoint struct {
 	serverRole      bool
 	addressKey      string
 	sessionAdmitted bool
-	helloComplete   bool
-	helloRole       string
-	capabilities    uint64
+	helloComplete     bool
+	helloRole         string
+	registerChallenge string
+	capabilities      uint64
 	sessionBackend  atomic.Uint32
 	maximumPayload  uint32
 	forwardMutex    sync.Mutex
@@ -115,6 +128,10 @@ type endpoint struct {
 
 	// Only the endpoint read loop applies REGISTER requests.
 	lastRegisterRequestID uint64
+	usesDeviceCode        bool
+	devicePublicKey       [72]byte
+	registerTokens        float64
+	lastRegisterRefill    time.Time
 }
 
 func NewServer(config Config, logger *log.Logger) (*Server, error) {
@@ -160,6 +177,10 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	ownerStore, err := newDeviceOwnerStore(config.DeviceOwnerStorePath)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Server{
 		config: config,
@@ -168,8 +189,9 @@ func NewServer(config Config, logger *log.Logger) (*Server, error) {
 			config.MaximumSessions,
 			config.MaximumSessionsPerServer,
 		),
-		dataRoutes: make(map[[16]byte][16]byte),
-		admission:  newAdmissionController(config),
+		dataRoutes:   make(map[[16]byte][16]byte),
+		deviceOwners: ownerStore,
+		admission:    newAdmissionController(config),
 	}, nil
 }
 
@@ -245,7 +267,15 @@ func applyResourceDefaults(config *Config) error {
 }
 
 func (server *Server) ListenAndServe(ctx context.Context) error {
-	listener, err := net.Listen("tcp", server.config.Address)
+	listenConfig := net.ListenConfig{
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     10 * time.Second,
+			Interval: 3 * time.Second,
+			Count:    3,
+		},
+	}
+	listener, err := listenConfig.Listen(ctx, "tcp", server.config.Address)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", server.config.Address, err)
 	}
@@ -271,14 +301,31 @@ func (server *Server) Serve(ctx context.Context, listener net.Listener) error {
 	}()
 
 	server.logger.Printf("relay listening on %s", listener.Addr())
+	acceptRetryDelay := 5 * time.Millisecond
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("accept relay connection: %w", err)
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("accept relay connection: %w", err)
+			}
+			server.logger.Printf("transient relay accept error (retrying in %s): %v", acceptRetryDelay, err)
+			timer := time.NewTimer(acceptRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			acceptRetryDelay *= 2
+			if acceptRetryDelay > time.Second {
+				acceptRetryDelay = time.Second
+			}
+			continue
 		}
+		acceptRetryDelay = 5 * time.Millisecond
 		if ctx.Err() != nil {
 			_ = connection.Close()
 			return nil
@@ -318,6 +365,25 @@ func (server *Server) serveEndpoint(currentEndpoint *endpoint) {
 	defer server.waitGroup.Done()
 	defer server.admission.release(currentEndpoint.addressKey)
 	defer server.cleanupEndpoint(currentEndpoint)
+
+	if tlsConnection, ok := currentEndpoint.connection.(*tls.Conn); ok {
+		handshakeTimeout := tlsHandshakeTimeout
+		if server.config.IdleTimeout > 0 && server.config.IdleTimeout < handshakeTimeout {
+			handshakeTimeout = server.config.IdleTimeout
+		}
+		if err := tlsConnection.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+			return
+		}
+		if err := tlsConnection.Handshake(); err != nil {
+			if !errors.Is(err, io.EOF) && !isExpectedNetworkClose(err) {
+				server.logger.Printf("endpoint %d TLS handshake failed: %v", currentEndpoint.id, err)
+			}
+			return
+		}
+		if err := tlsConnection.SetWriteDeadline(time.Time{}); err != nil {
+			return
+		}
+	}
 
 	for {
 		if err := currentEndpoint.connection.SetReadDeadline(currentEndpoint.readDeadline(server.config)); err != nil {
@@ -373,7 +439,7 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 	case protocol.TypePing:
 		if !currentEndpoint.known {
 			server.sendError(currentEndpoint, message.RequestID, "NOT_REGISTERED", "endpoint must register or connect first")
-			return nil
+			return errCloseRequested
 		}
 		if err := currentEndpoint.send(server.config, protocol.Message{
 			Type:      protocol.TypePong,
@@ -441,6 +507,9 @@ func (server *Server) handleMessage(currentEndpoint *endpoint, message protocol.
 		return errCloseRequested
 	default:
 		server.sendError(currentEndpoint, message.RequestID, "UNEXPECTED_MESSAGE", "message is not allowed from this endpoint")
+		if !currentEndpoint.known {
+			return errCloseRequested
+		}
 		return nil
 	}
 }
@@ -463,12 +532,27 @@ func (server *Server) handleHello(currentEndpoint *endpoint, message protocol.Me
 	if negotiatedMaximumPayload > server.config.MaximumPayload {
 		negotiatedMaximumPayload = server.config.MaximumPayload
 	}
+	negotiatedCapabilities := request.Capabilities & relayCapabilities
+	registerChallenge := ""
+	if request.Role == "server" && negotiatedCapabilities&capabilityDeviceCodeRoute != 0 {
+		challenge, err := generateRegisterChallenge()
+		if err != nil {
+			return fmt.Errorf("generate registration challenge: %w", err)
+		}
+		registerChallenge = challenge
+	}
+	var serverTimeUnix int64
+	if negotiatedCapabilities&capabilityServerTime != 0 {
+		serverTimeUnix = time.Now().Unix()
+	}
 	responsePayload, err := json.Marshal(helloResponse{
-		ProtocolVersion: applicationProtocolVersion,
-		BuildVersion:    relayBuildVersion,
-		Capabilities:    request.Capabilities & relayCapabilities,
-		Nonce:           request.Nonce,
-		MaximumPayload:  negotiatedMaximumPayload,
+		ProtocolVersion:   applicationProtocolVersion,
+		BuildVersion:      relayBuildVersion,
+		Capabilities:      negotiatedCapabilities,
+		Nonce:             request.Nonce,
+		MaximumPayload:    negotiatedMaximumPayload,
+		RegisterChallenge: registerChallenge,
+		ServerTimeUnix:    serverTimeUnix,
 	})
 	if err != nil {
 		return fmt.Errorf("encode HELLO response: %w", err)
@@ -482,9 +566,18 @@ func (server *Server) handleHello(currentEndpoint *endpoint, message protocol.Me
 	}
 	currentEndpoint.helloComplete = true
 	currentEndpoint.helloRole = request.Role
-	currentEndpoint.capabilities = request.Capabilities & relayCapabilities
+	currentEndpoint.registerChallenge = registerChallenge
+	currentEndpoint.capabilities = negotiatedCapabilities
 	currentEndpoint.maximumPayload = negotiatedMaximumPayload
 	return nil
+}
+
+func generateRegisterChallenge() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
 }
 
 func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol.Message) error {
@@ -511,30 +604,91 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 			"REGISTER requires a new, increasing request ID")
 		return nil
 	}
+	if currentEndpoint.known && !currentEndpoint.allowRegisterRotation(time.Now()) {
+		server.sendError(currentEndpoint, message.RequestID, "RATE_LIMITED", "too many token rotations; retry later")
+		return nil
+	}
 	authenticationKey := currentEndpoint.addressKey + "|register"
 	if allowed, _ := server.admission.authenticationAllowed(authenticationKey); !allowed {
 		server.sendError(currentEndpoint, message.RequestID, "RATE_LIMITED", "too many authentication failures; retry later")
 		return errCloseRequested
 	}
 
-	credential, err := decodeRegisterCredential(message.Payload, server.config, time.Now())
+	credential, err := decodeRegisterCredential(
+		message.Payload,
+		server.config,
+		time.Now(),
+		currentEndpoint.registerChallenge,
+		message.RequestID,
+	)
 	if err != nil {
 		server.admission.recordAuthenticationFailure(authenticationKey)
 		server.sendError(currentEndpoint, message.RequestID, "INVALID_TOKEN", err.Error())
 		return nil
 	}
-	register := server.sessions.RegisterToken
-	if currentEndpoint.known {
-		register = func(token string, endpointID uint64, expiresAt time.Time, maximumUses int) error {
-			return server.sessions.RotateToken(endpointID, token, expiresAt, maximumUses)
+	if currentEndpoint.known && (currentEndpoint.usesDeviceCode != credential.hasDevicePublicKey ||
+		(credential.hasDevicePublicKey && currentEndpoint.devicePublicKey != credential.devicePublicKey)) {
+		server.admission.recordAuthenticationFailure(authenticationKey)
+		server.sendError(currentEndpoint, message.RequestID, "DEVICE_OWNERSHIP_MISMATCH",
+			"connection cannot change registered device identity")
+		return nil
+	}
+	if credential.hasDevicePublicKey {
+		// Invalidate the one-time verifier challenge immediately after signature verification.
+		currentEndpoint.registerChallenge = ""
+		owned, persistErr, err := server.deviceOwners.bindOrVerifyWithWarning(
+			credential.value,
+			credential.devicePublicKey,
+			time.Now(),
+		)
+		if err != nil {
+			return fmt.Errorf("persist device ownership: %w", err)
+		}
+		if persistErr != nil {
+			server.logger.Printf("endpoint %d device ownership metadata save warning: %v", currentEndpoint.id, persistErr)
+		}
+		if !owned {
+			server.admission.recordAuthenticationFailure(authenticationKey)
+			server.sendError(currentEndpoint, message.RequestID, "DEVICE_OWNERSHIP_MISMATCH",
+				"device code is bound to a different device identity")
+			return nil
 		}
 	}
-	if err := register(
-		credential.value,
-		currentEndpoint.id,
-		credential.expiresAt,
-		credential.maximumUses,
-	); err != nil {
+	var replacedID uint64
+	var replacedPeers []session.Peer
+	var revokedRoutes [][16]byte
+	if currentEndpoint.known {
+		err = server.sessions.RotateToken(
+			currentEndpoint.id,
+			credential.value,
+			credential.expiresAt,
+			credential.maximumUses,
+		)
+	} else if credential.hasDevicePublicKey {
+		ownerKey := hex.EncodeToString(credential.devicePublicKey[:])
+		// Hold dataMutex across session takeover and dataRoutes detachment so a
+		// concurrent offerDataRoute cannot publish an orphaned UDP route after revocation.
+		server.dataMutex.Lock()
+		replacedID, replacedPeers, err = server.sessions.RegisterOrReplaceOwnerToken(
+			ownerKey,
+			credential.value,
+			currentEndpoint.id,
+			credential.expiresAt,
+			credential.maximumUses,
+		)
+		if err == nil && replacedID != 0 {
+			revokedRoutes = server.detachDataRoutesLocked(replacedPeers)
+		}
+		server.dataMutex.Unlock()
+	} else {
+		err = server.sessions.RegisterToken(
+			credential.value,
+			currentEndpoint.id,
+			credential.expiresAt,
+			credential.maximumUses,
+		)
+	}
+	if err != nil {
 		if errors.Is(err, session.ErrDuplicateKey) {
 			server.admission.recordAuthenticationFailure(authenticationKey)
 			server.sendError(currentEndpoint, message.RequestID, "DUPLICATE_TOKEN", "pairing token is already registered")
@@ -542,15 +696,39 @@ func (server *Server) handleRegister(currentEndpoint *endpoint, message protocol
 		}
 		return fmt.Errorf("register endpoint: %w", err)
 	}
+	if replacedID != 0 {
+		server.logger.Printf("endpoint %d superseded stale registration of endpoint %d", currentEndpoint.id, replacedID)
+		server.revokeDataRouteIDs(revokedRoutes)
+		server.notifyAndClosePeersAsync(replacedPeers, true)
+		if oldValue, exists := server.endpoints.Load(replacedID); exists {
+			oldValue.(*endpoint).close()
+		}
+	}
 	server.admission.recordAuthenticationSuccess(authenticationKey)
 
 	currentEndpoint.known = true
 	currentEndpoint.serverRole = true
+	currentEndpoint.usesDeviceCode = credential.hasDevicePublicKey
+	currentEndpoint.devicePublicKey = credential.devicePublicKey
 	currentEndpoint.registeredAt = time.Now()
 	currentEndpoint.lastRegisterRequestID = message.RequestID
+	var registerOkPayload []byte
+	if credential.hasDevicePublicKey {
+		nextChallenge, err := generateRegisterChallenge()
+		if err != nil {
+			return fmt.Errorf("generate next registration challenge: %w", err)
+		}
+		encoded, err := json.Marshal(registerOkResponse{NextChallenge: nextChallenge})
+		if err != nil {
+			return fmt.Errorf("encode REGISTER_OK challenge: %w", err)
+		}
+		currentEndpoint.registerChallenge = nextChallenge
+		registerOkPayload = encoded
+	}
 	return currentEndpoint.send(server.config, protocol.Message{
 		Type:      protocol.TypeRegisterOK,
 		RequestID: message.RequestID,
+		Payload:   registerOkPayload,
 	})
 }
 
@@ -662,7 +840,6 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 		return fmt.Errorf("pair endpoint: %w", err)
 	}
 	admitted = true
-	server.admission.recordAuthenticationSuccess(authenticationKey)
 
 	currentEndpoint.known = true
 	currentEndpoint.sessionAdmitted = true
@@ -675,6 +852,9 @@ func (server *Server) handleConnect(currentEndpoint *endpoint, message protocol.
 	pairMessage := pairResponse(message.RequestID, sessionID, rdpBackend)
 	if useKCP {
 		if err := server.offerDataRoute(serverEndpoint, currentEndpoint, sessionID); err != nil {
+			if errors.Is(err, errCloseRequested) {
+				return errCloseRequested
+			}
 			return fmt.Errorf("offer data route: %w", err)
 		}
 	}
@@ -716,6 +896,9 @@ func (server *Server) handleTunnelData(currentEndpoint *endpoint, message protoc
 			server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "message does not belong to an active session")
 		} else {
 			server.sendError(currentEndpoint, message.RequestID, "NOT_PAIRED", "endpoint has no active session")
+		}
+		if !currentEndpoint.known {
+			return errCloseRequested
 		}
 		return nil
 	}
@@ -788,16 +971,21 @@ func (server *Server) handleTransportRestart(currentEndpoint *endpoint, message 
 	}
 	server.dataMutex.Lock()
 	_, hasKCPRoute := server.dataRoutes[message.SessionID]
-	server.dataMutex.Unlock()
 	if !hasKCPRoute {
+		server.dataMutex.Unlock()
 		server.sendError(currentEndpoint, message.RequestID, "RESTART_LIMIT", "only an existing KCP session can fall back once")
 		return nil
 	}
 	newSessionID, err := server.sessions.ReplaceSession(currentEndpoint.id, message.SessionID)
+	var revokedRoutes [][16]byte
+	if err == nil {
+		revokedRoutes = server.detachDataRoutesLocked([]session.Peer{{SessionID: message.SessionID}})
+	}
+	server.dataMutex.Unlock()
 	if err != nil {
 		return fmt.Errorf("replace transport session: %w", err)
 	}
-	server.revokeDataRoute(message.SessionID)
+	server.revokeDataRouteIDs(revokedRoutes)
 	resetPayload := append(append([]byte{}, message.Payload...), newSessionID[:]...)
 	reset := protocol.Message{
 		Type: protocol.TypeSessionReset, RequestID: message.RequestID,
@@ -871,6 +1059,12 @@ func (server *Server) renewDataLease(clientEndpoint *endpoint, heartbeat protoco
 }
 
 func (server *Server) closeParticipant(currentEndpoint *endpoint, message protocol.Message) error {
+	// Flush recently enqueued frames (such as TypeKeyReject) before removing the session route.
+	waitTimeout := closePendingWaitTimeout
+	if server.config.WriteTimeout > 0 && server.config.WriteTimeout < waitTimeout {
+		waitTimeout = server.config.WriteTimeout
+	}
+	currentEndpoint.waitForPending(waitTimeout)
 	peerID, exists := server.sessions.Peer(currentEndpoint.id, message.SessionID)
 	if !exists {
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session is not active")
@@ -882,19 +1076,20 @@ func (server *Server) closeParticipant(currentEndpoint *endpoint, message protoc
 	}
 	peerEndpoint := peerValue.(*endpoint)
 	peerEndpoint.routeMutex.Lock()
-	defer peerEndpoint.routeMutex.Unlock()
 	if _, active := server.sessions.Peer(currentEndpoint.id, message.SessionID); !active {
+		peerEndpoint.routeMutex.Unlock()
 		server.sendError(currentEndpoint, message.RequestID, "SESSION_MISMATCH", "session was already replaced")
 		return nil
 	}
 	// Revoke routing before acknowledging the close; the Server's other sessions remain registered.
+	server.dataMutex.Lock()
 	server.sessions.Remove(peerID)
-	server.revokeDataRoute(message.SessionID)
-	if peerValue, exists := server.endpoints.Load(peerID); exists {
-		peerEndpoint := peerValue.(*endpoint)
-		_ = peerEndpoint.send(server.config, message)
-		peerEndpoint.close()
-	}
+	revokedRoutes := server.detachDataRoutesLocked([]session.Peer{{SessionID: message.SessionID}})
+	server.dataMutex.Unlock()
+	peerEndpoint.routeMutex.Unlock()
+
+	server.revokeDataRouteIDs(revokedRoutes)
+	server.notifyAndClosePeerAsync(peerEndpoint, message, true)
 	return currentEndpoint.send(server.config, message)
 }
 
@@ -923,7 +1118,11 @@ func (server *Server) sendPairFailed(currentEndpoint *endpoint, requestID uint64
 }
 
 func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
-	currentEndpoint.waitForPending(server.config.WriteTimeout)
+	waitTimeout := server.config.WriteTimeout
+	if waitTimeout > closeNotifyTimeout {
+		waitTimeout = closeNotifyTimeout
+	}
+	currentEndpoint.waitForPending(waitTimeout)
 	if !currentEndpoint.serverRole {
 		currentEndpoint.routeMutex.Lock()
 		defer currentEndpoint.routeMutex.Unlock()
@@ -932,25 +1131,44 @@ func (server *Server) cleanupEndpoint(currentEndpoint *endpoint) {
 		server.admission.releaseSession(currentEndpoint.addressKey)
 		currentEndpoint.sessionAdmitted = false
 	}
+	server.dataMutex.Lock()
 	peers := server.sessions.Remove(currentEndpoint.id)
+	revokedRoutes := server.detachDataRoutesLocked(peers)
+	server.dataMutex.Unlock()
 	server.endpoints.Delete(currentEndpoint.id)
 	currentEndpoint.close()
 
+	server.revokeDataRouteIDs(revokedRoutes)
+	server.notifyAndClosePeersAsync(peers, currentEndpoint.serverRole)
+}
+
+func (server *Server) notifyAndClosePeersAsync(peers []session.Peer, closePeers bool) {
 	for _, peer := range peers {
-		server.revokeDataRoute(peer.SessionID)
 		peerValue, exists := server.endpoints.Load(peer.EndpointID)
 		if !exists {
 			continue
 		}
 		peerEndpoint := peerValue.(*endpoint)
-		_ = peerEndpoint.send(server.config, protocol.Message{
+		server.notifyAndClosePeerAsync(peerEndpoint, protocol.Message{
 			Type:      protocol.TypeClose,
 			SessionID: peer.SessionID,
-		})
-		if currentEndpoint.serverRole {
+		}, closePeers)
+	}
+}
+
+func (server *Server) notifyAndClosePeerAsync(peerEndpoint *endpoint, message protocol.Message, closePeer bool) {
+	server.waitGroup.Add(1)
+	go func() {
+		defer server.waitGroup.Done()
+		timeout := closeNotifyTimeout
+		if server.config.WriteTimeout > 0 && server.config.WriteTimeout < timeout {
+			timeout = server.config.WriteTimeout
+		}
+		_ = peerEndpoint.sendWithTimeout(server.config, timeout, message)
+		if closePeer {
 			peerEndpoint.close()
 		}
-	}
+	}()
 }
 
 func (server *Server) offerDataRoute(
@@ -962,9 +1180,23 @@ func (server *Server) offerDataRoute(
 	if err != nil {
 		return err
 	}
+	if server.beforeOfferPublish != nil {
+		server.beforeOfferPublish()
+	}
+	// Verify session ownership and publish the UDP route under the same dataMutex
+	// boundary used by session revocation so takeover/cleanup cannot miss this route.
 	server.dataMutex.Lock()
-	server.dataRoutes[sessionID] = serverCredential.RouteID
+	peerID, active := server.sessions.Peer(clientEndpoint.id, sessionID)
+	if active && peerID == serverEndpoint.id {
+		server.dataRoutes[sessionID] = serverCredential.RouteID
+	} else {
+		active = false
+	}
 	server.dataMutex.Unlock()
+	if !active {
+		server.config.DataRegistry.Revoke(serverCredential.RouteID)
+		return errCloseRequested
+	}
 
 	expiresAt := time.Now().Add(server.config.DataRouteTTL).Unix()
 	keyRotation := serverEndpoint.capabilities&clientEndpoint.capabilities&capabilityKeyRotation != 0
@@ -1011,6 +1243,31 @@ func (server *Server) encodeDataOffer(credential dataplane.BindingCredential, ex
 	})
 }
 
+func (server *Server) detachDataRoutesLocked(peers []session.Peer) [][16]byte {
+	if server.config.DataRegistry == nil || len(peers) == 0 {
+		return nil
+	}
+	var routeIDs [][16]byte
+	for _, peer := range peers {
+		routeID, exists := server.dataRoutes[peer.SessionID]
+		if !exists {
+			continue
+		}
+		delete(server.dataRoutes, peer.SessionID)
+		routeIDs = append(routeIDs, routeID)
+	}
+	return routeIDs
+}
+
+func (server *Server) revokeDataRouteIDs(routeIDs [][16]byte) {
+	if server.config.DataRegistry == nil {
+		return
+	}
+	for _, routeID := range routeIDs {
+		server.config.DataRegistry.Revoke(routeID)
+	}
+}
+
 func (server *Server) revokeDataRoute(sessionID [16]byte) {
 	if server.config.DataRegistry == nil {
 		return
@@ -1033,11 +1290,49 @@ func (server *Server) closeAllEndpoints() {
 	})
 }
 
-func (currentEndpoint *endpoint) send(config Config, message protocol.Message) error {
-	currentEndpoint.writerMutex.Lock()
-	defer currentEndpoint.writerMutex.Unlock()
+func (currentEndpoint *endpoint) ensureWriterLock() chan struct{} {
+	currentEndpoint.writerLockOnce.Do(func() {
+		currentEndpoint.writerLock = make(chan struct{}, 1)
+	})
+	return currentEndpoint.writerLock
+}
 
-	if err := currentEndpoint.connection.SetWriteDeadline(time.Now().Add(config.WriteTimeout)); err != nil {
+func (currentEndpoint *endpoint) lockWriterBefore(deadline time.Time) bool {
+	lock := currentEndpoint.ensureWriterLock()
+	select {
+	case lock <- struct{}{}:
+		return true
+	default:
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case lock <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (currentEndpoint *endpoint) send(config Config, message protocol.Message) error {
+	return currentEndpoint.sendWithTimeout(config, config.WriteTimeout, message)
+}
+
+func (currentEndpoint *endpoint) sendWithTimeout(config Config, timeout time.Duration, message protocol.Message) error {
+	deadline := time.Now().Add(timeout)
+	if !currentEndpoint.lockWriterBefore(deadline) {
+		return context.DeadlineExceeded
+	}
+	defer func() { <-currentEndpoint.writerLock }()
+
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	if err := currentEndpoint.connection.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	maximumPayload := config.MaximumPayload
@@ -1045,6 +1340,27 @@ func (currentEndpoint *endpoint) send(config Config, message protocol.Message) e
 		maximumPayload = currentEndpoint.maximumPayload
 	}
 	return protocol.Write(currentEndpoint.connection, message, maximumPayload)
+}
+
+func (currentEndpoint *endpoint) allowRegisterRotation(now time.Time) bool {
+	if currentEndpoint.lastRegisterRefill.IsZero() {
+		currentEndpoint.registerTokens = registerRotationBurst
+		currentEndpoint.lastRegisterRefill = now
+	} else {
+		elapsed := now.Sub(currentEndpoint.lastRegisterRefill).Seconds()
+		if elapsed > 0 {
+			currentEndpoint.registerTokens += elapsed * (registerRotationsPerMinute / 60.0)
+			if currentEndpoint.registerTokens > registerRotationBurst {
+				currentEndpoint.registerTokens = registerRotationBurst
+			}
+			currentEndpoint.lastRegisterRefill = now
+		}
+	}
+	if currentEndpoint.registerTokens < 1.0 {
+		return false
+	}
+	currentEndpoint.registerTokens--
+	return true
 }
 
 func (currentEndpoint *endpoint) close() {
@@ -1061,7 +1377,14 @@ func (currentEndpoint *endpoint) close() {
 
 func (currentEndpoint *endpoint) readDeadline(config Config) time.Time {
 	deadline := time.Now().Add(config.IdleTimeout)
-	if !currentEndpoint.known || currentEndpoint.paired.Load() || currentEndpoint.registeredAt.IsZero() {
+	if !currentEndpoint.known {
+		authDeadline := time.Now().Add(preAuthTimeout)
+		if authDeadline.Before(deadline) {
+			return authDeadline
+		}
+		return deadline
+	}
+	if currentEndpoint.paired.Load() || currentEndpoint.registeredAt.IsZero() {
 		return deadline
 	}
 

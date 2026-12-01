@@ -7,6 +7,7 @@
 #include "remote/aead_codec.h"
 #include "remote/rotating_aead_codec.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -289,6 +290,82 @@ bool TestIndependentRotationVector()
 		&& envelope.flags == 0x1235 && envelope.payload == expected;
 }
 
+bool TestChannelAeadFileSessionEncryption(const RDSTestKeyPair &keys)
+{
+	remote::RDSChannelAead server;
+	remote::RDSChannelAead client;
+	if (server.init(keys.server) != remote::RDSAeadResult::SuccessAeadResult
+		|| client.init(keys.client) != remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	remote::RDSRelaySessionId sessionId{};
+	sessionId[0] = 0x42U;
+	sessionId[15] = 0x99U;
+
+	// 1. Secret file chunk must not appear in plaintext on the wire and round-trips cleanly.
+	const std::string secret = "TOP-SECRET-FILE-PAYLOAD-9382-DO-NOT-LEAK";
+	const std::vector<std::uint8_t> plaintext(secret.begin(), secret.end());
+	std::vector<std::uint8_t> ciphertext;
+	std::vector<std::uint8_t> decrypted;
+	if (server.encrypt(sessionId, remote::RDSRelayMessageType::FileChunkRelayMessageType, 7, plaintext, &ciphertext)
+			!= remote::RDSAeadResult::SuccessAeadResult
+		|| ciphertext.size() != plaintext.size() + remote::CHANNEL_AEAD_OVERHEAD_SIZE
+		|| std::search(ciphertext.begin(), ciphertext.end(), plaintext.begin(), plaintext.end()) != ciphertext.end()
+		|| client.decrypt(sessionId, remote::RDSRelayMessageType::FileChunkRelayMessageType, 7, ciphertext, &decrypted)
+			!= remote::RDSAeadResult::SuccessAeadResult
+		|| decrypted != plaintext)
+	{
+		return false;
+	}
+
+	// 2. Replay of the same ciphertext must be rejected.
+	if (client.decrypt(sessionId, remote::RDSRelayMessageType::FileChunkRelayMessageType, 7, ciphertext, &decrypted)
+		!= remote::RDSAeadResult::ReplayRejectedAeadResult)
+	{
+		return false;
+	}
+
+	// 3. Empty payload (e.g. FileFinish) must encrypt and decrypt cleanly.
+	std::vector<std::uint8_t> emptyCiphertext;
+	std::vector<std::uint8_t> emptyPlaintext(1, 0xFFU);
+	if (client.encrypt(sessionId, remote::RDSRelayMessageType::FileFinishRelayMessageType, 9, {}, &emptyCiphertext)
+			!= remote::RDSAeadResult::SuccessAeadResult
+		|| emptyCiphertext.size() != remote::CHANNEL_AEAD_OVERHEAD_SIZE
+		|| server.decrypt(sessionId, remote::RDSRelayMessageType::FileFinishRelayMessageType, 9, emptyCiphertext, &emptyPlaintext)
+			!= remote::RDSAeadResult::SuccessAeadResult
+		|| !emptyPlaintext.empty())
+	{
+		return false;
+	}
+
+	// 4. Tampered tag, wrong messageType, wrong requestId, or wrong sessionId must fail authentication.
+	std::vector<std::uint8_t> nextCipher;
+	if (server.encrypt(sessionId, remote::RDSRelayMessageType::FileOfferRelayMessageType, 11, plaintext, &nextCipher)
+		!= remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	auto tampered = nextCipher;
+	tampered.back() ^= 1U;
+	remote::RDSRelaySessionId otherSession = sessionId;
+	otherSession[1] ^= 1U;
+	if (client.decrypt(sessionId, remote::RDSRelayMessageType::FileOfferRelayMessageType, 11, tampered, &decrypted)
+			!= remote::RDSAeadResult::AuthenticationFailedAeadResult
+		|| client.decrypt(sessionId, remote::RDSRelayMessageType::FileChunkRelayMessageType, 11, nextCipher, &decrypted)
+			!= remote::RDSAeadResult::AuthenticationFailedAeadResult
+		|| client.decrypt(sessionId, remote::RDSRelayMessageType::FileOfferRelayMessageType, 12, nextCipher, &decrypted)
+			!= remote::RDSAeadResult::AuthenticationFailedAeadResult
+		|| client.decrypt(otherSession, remote::RDSRelayMessageType::FileOfferRelayMessageType, 11, nextCipher, &decrypted)
+			!= remote::RDSAeadResult::AuthenticationFailedAeadResult
+		|| client.decrypt(sessionId, remote::RDSRelayMessageType::FileOfferRelayMessageType, 11, nextCipher, &decrypted)
+			!= remote::RDSAeadResult::SuccessAeadResult)
+	{
+		return false;
+	}
+	return true;
+}
+
 } // namespace
 
 int main()
@@ -333,6 +410,11 @@ int main()
 	{
 		std::cerr << "AEAD epoch rotation test failed.\n";
 		return 8;
+	}
+	if (!TestChannelAeadFileSessionEncryption(keys))
+	{
+		std::cerr << "Channel AEAD file-session E2EE test failed.\n";
+		return 9;
 	}
 	std::cout << "AEAD codec tests passed.\n";
 	return 0;

@@ -129,6 +129,70 @@ bool TestResponseRejections()
 	}
 	return true;
 }
+bool TestRegisterChallengeParsing()
+{
+	const std::string challenge(64U, 'a');
+	const std::string response =
+		"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":131583,"
+		"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536,\"RegisterChallenge\":\"" + challenge + "\"}";
+	std::uint32_t maxPayload = 0;
+	std::uint64_t caps = 0;
+	std::string parsedChallenge;
+	if (remote::ValidateHelloResponse(Bytes(response), NONCE, 65536, &maxPayload, &caps, &parsedChallenge)
+		!= remote::RDSHelloNegotiationResult::SuccessHelloNegotiationResult
+		|| parsedChallenge != challenge)
+	{
+		return false;
+	}
+	const std::string badChallengeResponse =
+		"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":131583,"
+		"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536,\"RegisterChallenge\":\"short\"}";
+	if (remote::ValidateHelloResponse(Bytes(badChallengeResponse), NONCE, 65536, &maxPayload, &caps, &parsedChallenge)
+		!= remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult)
+	{
+		return false;
+	}
+	std::string nextChallenge;
+	return remote::ParseRegisterOkChallenge(Bytes("{\"NextChallenge\":\"" + challenge + "\"}"), &nextChallenge)
+		&& nextChallenge == challenge
+		&& !remote::ParseRegisterOkChallenge(Bytes("{\"NextChallenge\":\"bad\"}"), &nextChallenge)
+		&& !remote::ParseRegisterOkChallenge(Bytes("{\"Other\":\"" + challenge + "\"}"), &nextChallenge);
+}
+
+bool TestServerTimeParsing()
+{
+	static_assert(
+		(remote::HELLO_ENDPOINT_CAPABILITIES & remote::HELLO_CAPABILITY_SERVER_TIME) != 0,
+		"HELLO_CAPABILITY_SERVER_TIME must be enabled in endpoint capabilities");
+	const std::string withTime =
+		"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":393727,"
+		"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536,\"ServerTimeUnix\":1760000123}";
+	std::uint32_t maxPayload = 0;
+	std::uint64_t caps = 0;
+	std::string challenge;
+	std::int64_t serverTime = -1;
+	if (remote::ValidateHelloResponse(Bytes(withTime), NONCE, 65536, &maxPayload, &caps, &challenge, &serverTime)
+		!= remote::RDSHelloNegotiationResult::SuccessHelloNegotiationResult
+		|| serverTime != 1760000123)
+	{
+		return false;
+	}
+	const std::string withoutTime =
+		"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":511,"
+		"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536}";
+	serverTime = 42;
+	if (remote::ValidateHelloResponse(Bytes(withoutTime), NONCE, 65536, &maxPayload, &caps, &challenge, &serverTime)
+		!= remote::RDSHelloNegotiationResult::SuccessHelloNegotiationResult
+		|| serverTime != 0)
+	{
+		return false;
+	}
+	const std::string invalidTime =
+		"{\"ProtocolVersion\":2,\"BuildVersion\":\"0.1.0\",\"Capabilities\":393727,"
+		"\"Nonce\":\"" + NONCE + "\",\"MaximumPayload\":65536,\"ServerTimeUnix\":\"bad\"}";
+	return remote::ValidateHelloResponse(Bytes(invalidTime), NONCE, 65536, &maxPayload, &caps, &challenge, &serverTime)
+		== remote::RDSHelloNegotiationResult::InvalidJsonHelloNegotiationResult;
+}
 }
 
 int main()
@@ -147,6 +211,16 @@ int main()
 	{
 		std::cerr << "HELLO response rejection test failed.\n";
 		return 3;
+	}
+	if (!TestRegisterChallengeParsing())
+	{
+		std::cerr << "RegisterChallenge / NextChallenge parsing test failed.\n";
+		return 4;
+	}
+	if (!TestServerTimeParsing())
+	{
+		std::cerr << "ServerTimeUnix parsing test failed.\n";
+		return 5;
 	}
 	std::cout << "HELLO negotiation tests passed.\n";
 	return 0;

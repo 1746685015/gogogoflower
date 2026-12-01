@@ -7,6 +7,7 @@
  */
 
 #include "remote/loopback_bridge.h"
+#include "remote/rdp_transport_stream.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -26,13 +28,57 @@
 
 namespace
 {
+#ifndef SIO_TCP_SET_ACK_FREQUENCY
+#define SIO_TCP_SET_ACK_FREQUENCY _WSAIOW(IOC_VENDOR, 23)
+#endif
+
 constexpr long BRIDGE_BUFFER_BYTES = 64 * 1024;
+constexpr std::size_t BRIDGE_PIPELINE_DEPTH = 2;
+constexpr int BRIDGE_SOCKET_BUFFER_BYTES = 32 * 1024;
+constexpr DWORD BRIDGE_WAIT_FALLBACK_MS = 50;
+
+class RDSWsaEventGuard final
+{
+public:
+	explicit RDSWsaEventGuard(WSAEVENT handle)
+		: m_handle(handle)
+	{
+	}
+	~RDSWsaEventGuard()
+	{
+		if (m_handle != WSA_INVALID_EVENT)
+			WSACloseEvent(m_handle);
+	}
+	WSAEVENT get() const { return m_handle; }
+
+private:
+	RDSWsaEventGuard(const RDSWsaEventGuard &) = delete;
+	RDSWsaEventGuard &operator=(const RDSWsaEventGuard &) = delete;
+
+	WSAEVENT m_handle;
+};
 
 struct RDSBridgeSignals
 {
+	RDSBridgeSignals()
+		: wakeEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+	{
+	}
+	~RDSBridgeSignals()
+	{
+		if (wakeEvent != nullptr)
+			CloseHandle(wakeEvent);
+	}
+	void signalWake() const
+	{
+		if (wakeEvent != nullptr)
+			SetEvent(wakeEvent);
+	}
+
 	std::mutex mutex;
-	bool readCompleted = false;
-	bool writeCompleted = true;
+	std::deque<IRDPSRAPITransportStreamBuffer *> completedReads;
+	std::deque<IRDPSRAPITransportStreamBuffer *> freeWrites;
+	HANDLE wakeEvent = nullptr;
 	std::atomic<HRESULT> result{S_OK};
 };
 
@@ -46,19 +92,28 @@ public:
 	{
 	}
 	virtual ~RDSBridgeEvents() override = default;
-	virtual void STDMETHODCALLTYPE OnWriteCompleted(IRDPSRAPITransportStreamBuffer *) override
+	virtual void STDMETHODCALLTYPE OnWriteCompleted(IRDPSRAPITransportStreamBuffer *buffer) override
 	{
-		std::lock_guard<std::mutex> lock(m_signals->mutex);
-		m_signals->writeCompleted = true;
+		if (buffer != nullptr)
+		{
+			std::lock_guard<std::mutex> lock(m_signals->mutex);
+			m_signals->freeWrites.push_back(buffer);
+		}
+		m_signals->signalWake();
 	}
-	virtual void STDMETHODCALLTYPE OnReadCompleted(IRDPSRAPITransportStreamBuffer *) override
+	virtual void STDMETHODCALLTYPE OnReadCompleted(IRDPSRAPITransportStreamBuffer *buffer) override
 	{
-		std::lock_guard<std::mutex> lock(m_signals->mutex);
-		m_signals->readCompleted = true;
+		if (buffer != nullptr)
+		{
+			std::lock_guard<std::mutex> lock(m_signals->mutex);
+			m_signals->completedReads.push_back(buffer);
+		}
+		m_signals->signalWake();
 	}
 	virtual void STDMETHODCALLTYPE OnStreamClosed(HRESULT reason) override
 	{
 		m_signals->result.store(FAILED(reason) ? reason : HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED));
+		m_signals->signalWake();
 	}
 
 private:
@@ -213,6 +268,8 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::start(
 void RDSLoopbackBridge::RDSLoopbackBridgeData::stop()
 {
 	m_stopping.store(true);
+	if (m_signals)
+		m_signals->signalWake();
 	if (m_worker.joinable())
 		m_worker.join();
 	if (m_stream)
@@ -303,87 +360,185 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::connectPeer(const SOCKADDR_IN 
 
 HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 {
-	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> readBuffer;
-	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> writeBuffer;
-	HRESULT result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, readBuffer.GetAddressOf());
-	if (SUCCEEDED(result))
-		result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, writeBuffer.GetAddressOf());
-	if (FAILED(result))
-		return result;
-	BYTE *readStorage = nullptr;
-	BYTE *writeStorage = nullptr;
-	readBuffer->get_Storage(&readStorage);
-	writeBuffer->get_Storage(&writeStorage);
-	if (readStorage == nullptr || writeStorage == nullptr)
-		return E_POINTER;
-	result = m_stream->ReadBuffer(readBuffer.Get());
-	if (FAILED(result))
-		return result;
+	std::array<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>, BRIDGE_PIPELINE_DEPTH> readBuffers;
+	std::array<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>, BRIDGE_PIPELINE_DEPTH> writeBuffers;
+	for (std::size_t index = 0; index < BRIDGE_PIPELINE_DEPTH; ++index)
+	{
+		HRESULT result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, readBuffers[index].GetAddressOf());
+		if (SUCCEEDED(result))
+			result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, writeBuffers[index].GetAddressOf());
+		if (FAILED(result))
+			return result;
+		BYTE *readStorage = nullptr;
+		BYTE *writeStorage = nullptr;
+		readBuffers[index]->get_Storage(&readStorage);
+		writeBuffers[index]->get_Storage(&writeStorage);
+		if (readStorage == nullptr || writeStorage == nullptr)
+			return E_POINTER;
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_signals->mutex);
+		m_signals->completedReads.clear();
+		m_signals->freeWrites.clear();
+		for (auto &buffer : writeBuffers)
+			m_signals->freeWrites.push_back(buffer.Get());
+	}
+	for (auto &buffer : readBuffers)
+	{
+		const HRESULT result = m_stream->ReadBuffer(buffer.Get());
+		if (FAILED(result))
+			return result;
+	}
+	RDSWsaEventGuard socketEvent(WSACreateEvent());
+	if (socketEvent.get() == WSA_INVALID_EVENT)
+		return HRESULT_FROM_WIN32(WSAGetLastError());
+	if (WSAEventSelect(m_peer, socketEvent.get(), FD_READ | FD_WRITE | FD_CLOSE) == SOCKET_ERROR)
+		return HRESULT_FROM_WIN32(WSAGetLastError());
+
+	IRDPSRAPITransportStreamBuffer *activeRead = nullptr;
 	long sent = 0;
 	while (!m_stopping.load() && SUCCEEDED(m_signals->result.load()))
 	{
 		bool madeProgress = false;
-		bool readCompleted = false;
-		bool writeCompleted = false;
+		bool socketWriteBlocked = false;
+		bool socketReadBlocked = false;
+
+		// Interleave one step per direction per loop so small mouse/keyboard writes
+		// are never starved behind a burst of inbound desktop frames.
+		if (activeRead == nullptr)
 		{
 			std::lock_guard<std::mutex> lock(m_signals->mutex);
-			readCompleted = m_signals->readCompleted;
-			writeCompleted = m_signals->writeCompleted;
+			if (!m_signals->completedReads.empty())
+			{
+				activeRead = m_signals->completedReads.front();
+				m_signals->completedReads.pop_front();
+				sent = 0;
+			}
 		}
-		if (readCompleted)
+		if (activeRead != nullptr)
 		{
+			BYTE *readStorage = nullptr;
 			long length = 0;
 			long offset = 0;
-			readBuffer->get_PayloadSize(&length);
-			readBuffer->get_PayloadOffset(&offset);
-			if (offset < 0 || length <= 0 || offset > BRIDGE_BUFFER_BYTES - length)
+			activeRead->get_Storage(&readStorage);
+			activeRead->get_PayloadSize(&length);
+			activeRead->get_PayloadOffset(&offset);
+			if (readStorage == nullptr || offset < 0 || length <= 0 || offset > BRIDGE_BUFFER_BYTES - length)
 				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-			const int count = send(m_peer, reinterpret_cast<const char *>(readStorage + offset + sent), length - sent, 0);
+			const int count = send(
+				m_peer,
+				reinterpret_cast<const char *>(readStorage + offset + sent),
+				length - sent,
+				0);
 			if (count > 0)
 			{
 				madeProgress = true;
 				sent += count;
 				if (sent == length)
 				{
+					IRDPSRAPITransportStreamBuffer *completed = activeRead;
+					activeRead = nullptr;
 					sent = 0;
-					{
-						std::lock_guard<std::mutex> lock(m_signals->mutex);
-						m_signals->readCompleted = false;
-					}
-					readBuffer->put_PayloadSize(0);
-					result = m_stream->ReadBuffer(readBuffer.Get());
+					completed->put_PayloadSize(0);
+					const HRESULT result = m_stream->ReadBuffer(completed);
 					if (FAILED(result))
 						return result;
 				}
 			}
-			else if (count == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+			else if (count == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+			{
+				socketWriteBlocked = true;
+			}
+			else
 			{
 				return HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
 			}
 		}
-		if (writeCompleted)
+
+		IRDPSRAPITransportStreamBuffer *writeBuffer = nullptr;
 		{
+			std::lock_guard<std::mutex> lock(m_signals->mutex);
+			if (!m_signals->freeWrites.empty())
+			{
+				writeBuffer = m_signals->freeWrites.front();
+				m_signals->freeWrites.pop_front();
+			}
+		}
+		if (writeBuffer != nullptr)
+		{
+			BYTE *writeStorage = nullptr;
+			writeBuffer->get_Storage(&writeStorage);
+			if (writeStorage == nullptr)
+				return E_POINTER;
 			const int count = recv(m_peer, reinterpret_cast<char *>(writeStorage), BRIDGE_BUFFER_BYTES, 0);
 			if (count > 0)
 			{
 				madeProgress = true;
+				writeBuffer->put_Flags(RDS_TRANSPORT_BUFFER_FLAG_EXACT_OFFSET);
 				writeBuffer->put_PayloadOffset(0);
 				writeBuffer->put_PayloadSize(count);
-				{
-					std::lock_guard<std::mutex> lock(m_signals->mutex);
-					m_signals->writeCompleted = false;
-				}
-				result = m_stream->WriteBuffer(writeBuffer.Get());
+				const HRESULT result = m_stream->WriteBuffer(writeBuffer);
 				if (FAILED(result))
 					return result;
 			}
-			else if (count == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+			else if (count == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+			{
+				{
+					std::lock_guard<std::mutex> lock(m_signals->mutex);
+					m_signals->freeWrites.push_front(writeBuffer);
+				}
+				socketReadBlocked = true;
+			}
+			else
 			{
 				return HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
 			}
 		}
+
 		if (!madeProgress)
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		{
+			if (m_signals->wakeEvent != nullptr)
+				ResetEvent(m_signals->wakeEvent);
+			bool hasCompletedRead = false;
+			bool hasFreeWrite = false;
+			{
+				std::lock_guard<std::mutex> lock(m_signals->mutex);
+				hasCompletedRead = !m_signals->completedReads.empty();
+				hasFreeWrite = !m_signals->freeWrites.empty();
+			}
+			if (m_stopping.load() || FAILED(m_signals->result.load())
+				|| (!socketWriteBlocked && (activeRead != nullptr || hasCompletedRead))
+				|| (!socketReadBlocked && hasFreeWrite))
+			{
+				continue;
+			}
+			WSAEVENT waitHandles[2] = {};
+			DWORD handleCount = 0;
+			const bool waitSocket = socketWriteBlocked || socketReadBlocked;
+			if (waitSocket)
+				waitHandles[handleCount++] = socketEvent.get();
+			if (m_signals->wakeEvent != nullptr)
+				waitHandles[handleCount++] = m_signals->wakeEvent;
+			if (handleCount == 0)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				continue;
+			}
+			const DWORD waitResult = WSAWaitForMultipleEvents(
+				handleCount,
+				waitHandles,
+				FALSE,
+				BRIDGE_WAIT_FALLBACK_MS,
+				FALSE);
+			if (waitResult == WSA_WAIT_FAILED)
+				return HRESULT_FROM_WIN32(WSAGetLastError());
+			if (waitSocket && waitResult == WSA_WAIT_EVENT_0)
+			{
+				WSANETWORKEVENTS networkEvents = {};
+				if (WSAEnumNetworkEvents(m_peer, socketEvent.get(), &networkEvents) == SOCKET_ERROR)
+					return HRESULT_FROM_WIN32(WSAGetLastError());
+			}
+		}
 	}
 	return m_signals->result.load();
 }
@@ -396,9 +551,30 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 		const BOOL noDelay = TRUE;
 		if (setsockopt(m_peer, IPPROTO_TCP, TCP_NODELAY,
 			reinterpret_cast<const char *>(&noDelay), sizeof(noDelay)) == SOCKET_ERROR)
+		{
 			result = HRESULT_FROM_WIN32(WSAGetLastError());
+		}
 		else
+		{
+			const int socketBufferBytes = BRIDGE_SOCKET_BUFFER_BYTES;
+			(void)setsockopt(m_peer, SOL_SOCKET, SO_SNDBUF,
+				reinterpret_cast<const char *>(&socketBufferBytes), sizeof(socketBufferBytes));
+			(void)setsockopt(m_peer, SOL_SOCKET, SO_RCVBUF,
+				reinterpret_cast<const char *>(&socketBufferBytes), sizeof(socketBufferBytes));
+			int ackFrequency = 1;
+			DWORD returnedBytes = 0;
+			(void)WSAIoctl(
+				m_peer,
+				SIO_TCP_SET_ACK_FREQUENCY,
+				&ackFrequency,
+				sizeof(ackFrequency),
+				nullptr,
+				0,
+				&returnedBytes,
+				nullptr,
+				nullptr);
 			result = pump();
+		}
 	}
 	if (!m_stopping.load())
 		m_signals->result.store(result);

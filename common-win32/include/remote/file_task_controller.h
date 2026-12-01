@@ -101,6 +101,8 @@ private:
 	std::atomic<std::uint64_t> m_senderConfirmedOffset;
 	std::atomic<std::uint64_t> m_senderSubmittedOffset;
 	std::atomic<int> m_senderError;
+	std::mutex m_senderAckMutex;
+	std::condition_variable m_senderAckAvailable;
 	std::uint64_t m_reportedOffset;
 	std::uint64_t m_receiverRequestId;
 	RDSFileOffer m_receiverOffer;
@@ -125,6 +127,7 @@ private:
 	std::atomic<std::uint64_t> m_receiverConfirmedOffset;
 	HRESULT m_receiverResult;
 	bool m_receiverVerified;
+	bool m_receiverFinalizing;
 };
 }
 

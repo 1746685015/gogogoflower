@@ -48,13 +48,14 @@ constexpr UINT RELAY_CONTROL_MESSAGE = WM_APP + 3U;
 constexpr UINT RELAY_TASK_MESSAGE = WM_APP + 4U;
 constexpr UINT RELAY_DATA_OFFER_MESSAGE = WM_APP + 5U;
 constexpr UINT_PTR CONTROL_LEASE_TIMER_ID = 1U;
-constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 1000U;
+constexpr UINT CONTROL_LEASE_TIMER_INTERVAL_MILLISECONDS = 25U;
 constexpr UINT_PTR REGISTRATION_RETRY_TIMER_ID = 2U;
 constexpr UINT_PTR DEVICE_ACCESS_RENEWAL_TIMER_ID = 3U;
 constexpr UINT DEVICE_ACCESS_RENEWAL_MILLISECONDS = 60U * 1000U;
 constexpr auto TEMPORARY_DEVICE_ACCESS_LIFETIME = std::chrono::minutes(5);
 constexpr UINT REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS = 2000U;
-constexpr unsigned int MAXIMUM_REGISTRATION_RETRIES = 3U;
+constexpr UINT REGISTRATION_RETRY_MAX_DELAY_MILLISECONDS = 16000U;
+constexpr unsigned int MAXIMUM_REGISTRATION_RETRIES = 6U;
 constexpr int CONNECT_CONTROL_ID = 1001;
 constexpr int CONTROL_PERMISSION_ID = 1002;
 constexpr int SUBMIT_COMMAND_ID = 1003;
@@ -63,6 +64,13 @@ constexpr int FULLSCREEN_CONTROL_ID = 1005;
 constexpr int CONNECTION_DETAILS_CONTROL_ID = 1006;
 constexpr int WHITEBOARD_CONTROL_ID = 1007;
 constexpr int CLEAR_WHITEBOARD_CONTROL_ID = 1008;
+constexpr int QUICK_FILE_CONTROL_ID = 1009;
+constexpr int QUICK_DISPLAY_CONTROL_ID = 1010;
+constexpr int QUICK_TERMINAL_CONTROL_ID = 1011;
+constexpr int TOGGLE_DRAWER_CONTROL_ID = 1012;
+constexpr int QUALITY_CONTROL_ID = 1013;
+constexpr int WALLPAPER_CONTROL_ID = 1014;
+constexpr int CURSOR_CONTROL_ID = 1015;
 constexpr int FULLSCREEN_SHORTCUT_ID = 1;
 constexpr int EXIT_MENU_ID = 2001;
 constexpr int CONNECT_MENU_ID = 2002;
@@ -101,9 +109,9 @@ struct RDSRdpBackendMenuItem
 };
 
 constexpr RDSRdpBackendMenuItem RDP_BACKEND_MENU_ITEMS[] = {
-	{RDP_BACKEND_AUTO_MENU_ID, L"RDP backend: Automatic", remote::RDSRdpBackendPolicy::AutomaticRdpBackendPolicy},
-	{RDP_BACKEND_DIRECT_MENU_ID, L"RDP backend: Direct COM", remote::RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy},
-	{RDP_BACKEND_LOOPBACK_MENU_ID, L"RDP backend: Loopback", remote::RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy},
+	{RDP_BACKEND_AUTO_MENU_ID, L"RDP 传输后端：自动（推荐）", remote::RDSRdpBackendPolicy::AutomaticRdpBackendPolicy},
+	{RDP_BACKEND_DIRECT_MENU_ID, L"RDP 传输后端：Direct COM", remote::RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy},
+	{RDP_BACKEND_LOOPBACK_MENU_ID, L"RDP 传输后端：回环兼容模式", remote::RDSRdpBackendPolicy::LoopbackOnlyRdpBackendPolicy},
 };
 
 struct RDSRelayInvitationEvent
@@ -144,13 +152,32 @@ std::wstring WindowText(HWND window)
 	return std::wstring(buffer.data());
 }
 
-void ApplyDefaultFont(HWND window)
+void ApplyFont(HWND window, HFONT font)
 {
 	SendMessageW(
 		window,
 		WM_SETFONT,
-		reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+		reinterpret_cast<WPARAM>(font != nullptr ? font : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT))),
 		TRUE);
+}
+
+HFONT CreateUiFont(int dpi)
+{
+	return CreateFontW(
+		-MulDiv(9, dpi, 72),
+		0,
+		0,
+		0,
+		FW_NORMAL,
+		FALSE,
+		FALSE,
+		FALSE,
+		DEFAULT_CHARSET,
+		OUT_DEFAULT_PRECIS,
+		CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY,
+		DEFAULT_PITCH | FF_DONTCARE,
+		L"Microsoft YaHei UI");
 }
 
 void MarkFullscreenWindow(HWND window, bool fullscreen)
@@ -331,6 +358,11 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 RDSRelayAppWindow::~RDSRelayAppWindow()
 {
 	close();
+	if (m_uiFont != nullptr)
+	{
+		DeleteObject(m_uiFont);
+		m_uiFont = nullptr;
+	}
 	if (m_controller != nullptr)
 	{
 		m_controller->stop();
@@ -378,7 +410,13 @@ bool RDSRelayAppWindow::isConnectionActive() const
 
 bool RDSRelayAppWindow::isTemporaryAccessConsumed() const
 {
-	return m_temporaryAccessConsumed;
+	return m_temporaryAccessConsumed
+		|| (m_controller != nullptr && m_controller->isTemporaryAccessConsumed());
+}
+
+unsigned int RDSRelayAppWindow::authLockoutRemainingSeconds() const
+{
+	return m_controller != nullptr ? m_controller->authLockoutRemainingSeconds() : 0;
 }
 
 bool RDSRelayAppWindow::hasAuthenticatedSession() const
@@ -403,7 +441,8 @@ int RDSRelayAppWindow::configureDeviceAccess(
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	RDSSha256Digest binding{};
 	if (isOpen() || m_controller == nullptr || address.empty() || port == 0
-		|| !IsValidPairingToken(relayToken) || (!server && expectedId.empty())
+		|| (!IsValidPairingToken(relayToken) && !IsNumericDeviceCode(relayToken))
+		|| (!server && expectedId.empty())
 		|| (persistent && !server) || (fileOnly && server)
 		|| !DecodeDeviceAccessBinding(bindingKey, &binding) || binding == RDSSha256Digest{})
 	{
@@ -423,6 +462,12 @@ int RDSRelayAppWindow::configureDeviceAccess(
 	m_deviceAccessEnabledAt = std::chrono::steady_clock::now();
 	m_registrationRecoveryEnabled = server;
 	m_controller->setDeviceAccess(binding, expectedId);
+	if (server)
+	{
+		m_controller->setDeviceAccessPolicy(
+			persistent,
+			persistent ? std::chrono::steady_clock::time_point{} : m_deviceAccessEnabledAt + TEMPORARY_DEVICE_ACCESS_LIFETIME);
+	}
 	SecureZeroMemory(binding.data(), binding.size());
 	return ERROR_SUCCESS;
 }
@@ -435,29 +480,29 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 
 	WNDCLASSEXW windowClass = {};
 	windowClass.cbSize = sizeof(windowClass);
-	windowClass.style = CS_HREDRAW | CS_VREDRAW;
+	windowClass.style = 0;
 	windowClass.lpfnWndProc = &RDSRelayAppWindow::windowProcedure;
 	windowClass.hInstance = instance;
 	windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
 	windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+	windowClass.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
 	windowClass.lpszClassName = WINDOW_CLASS_NAME;
 	windowClass.hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
 	if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 		return static_cast<int>(GetLastError());
 
-	const wchar_t *title = m_fileOnly ? L"远程文件" : m_role == RDSRelayRole::ServerRelayRole
-		? L"Remote Desktop Server"
-		: L"Remote Desktop Client";
+	const wchar_t *title = m_fileOnly ? L"远程文件传输" : m_role == RDSRelayRole::ServerRelayRole
+		? L"远程桌面 - 被控控制台"
+		: L"远程桌面 - 远控会话";
 	m_window = CreateWindowExW(
 		0,
 		WINDOW_CLASS_NAME,
 		title,
-		WS_OVERLAPPEDWINDOW,
+		WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 		CW_USEDEFAULT,
 		CW_USEDEFAULT,
-		900,
-		620,
+		m_fileOnly ? 980 : 1120,
+		m_fileOnly ? 680 : 720,
 		m_ownerWindow,
 		nullptr,
 		instance,
@@ -472,6 +517,9 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		m_dpi = GetDeviceCaps(deviceContext, LOGPIXELSX);
 		ReleaseDC(m_window, deviceContext);
 	}
+	if (m_uiFont != nullptr)
+		DeleteObject(m_uiFont);
+	m_uiFont = CreateUiFont(m_dpi);
 	if (!createControls() || (!m_fileOnly && !createApplicationMenu()))
 	{
 		const DWORD error = GetLastError();
@@ -500,11 +548,11 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		if (GetClientRect(m_window, &clientArea))
 			layoutControls(clientArea.right, clientArea.bottom);
 	}
-	const std::wstring privilegeLabel = !m_privilegeStatusKnown ? L"Privilege status unknown"
-		: m_isElevated ? L"Administrator" : L"Standard privileges";
+	const std::wstring privilegeLabel = !m_privilegeStatusKnown ? L"权限未知"
+		: m_isElevated ? L"管理员" : L"标准权限";
 	if (!m_fileOnly)
 		SetWindowTextW(m_window, (std::wstring(title) + L" [" + privilegeLabel + L"]").c_str());
-	appendLog(L"Current process privilege level: " + privilegeLabel + L".");
+	appendLog(L"当前进程权限级别：" + privilegeLabel + L"。");
 
 	ShowWindow(m_window, showCommand);
 	UpdateWindow(m_window);
@@ -651,11 +699,17 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		if (command == CONNECT_CONTROL_ID || command == CONNECT_MENU_ID)
 			toggleConnection();
 		else if (command == CONTROL_PERMISSION_ID)
+		{
 			toggleControlPermission();
+			restoreViewerFocus();
+		}
 		else if (command == SUBMIT_COMMAND_ID)
 			submitCommand();
 		else if (command == FULLSCREEN_CONTROL_ID)
+		{
 			toggleFullscreen();
+			restoreViewerFocus();
+		}
 		else if (command == CONNECTION_DETAILS_CONTROL_ID)
 			showConnectionDetails();
 		else if (command == WHITEBOARD_CONTROL_ID || command == CLEAR_WHITEBOARD_CONTROL_ID)
@@ -663,11 +717,49 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			performApplicationAction(command == WHITEBOARD_CONTROL_ID
 				? RDSApplicationAction::ToggleWhiteboardApplicationAction : RDSApplicationAction::ClearWhiteboardApplicationAction);
 			updateWhiteboardControls();
+			restoreViewerFocus();
+		}
+		else if (command == QUALITY_CONTROL_ID)
+		{
+			performApplicationAction(RDSApplicationAction::CycleColorDepthApplicationAction);
+			updateViewerOptionControls();
+			restoreViewerFocus();
+		}
+		else if (command == WALLPAPER_CONTROL_ID)
+		{
+			performApplicationAction(RDSApplicationAction::ToggleRemoteWallpaperApplicationAction);
+			updateViewerOptionControls();
+			restoreViewerFocus();
+		}
+		else if (command == CURSOR_CONTROL_ID)
+		{
+			performApplicationAction(RDSApplicationAction::ToggleDotCursorApplicationAction);
+			updateViewerOptionControls();
+			restoreViewerFocus();
+		}
+		else if (command == QUICK_FILE_CONTROL_ID)
+			offerFile();
+		else if (command == QUICK_DISPLAY_CONTROL_ID)
+		{
+			performApplicationAction(RDSApplicationAction::CycleSharedDisplayApplicationAction);
+			restoreViewerFocus();
+		}
+		else if (command == QUICK_TERMINAL_CONTROL_ID)
+		{
+			toggleDrawer(true);
+			performApplicationAction(RDSApplicationAction::ToggleTerminalApplicationAction);
+		}
+		else if (command == TOGGLE_DRAWER_CONTROL_ID)
+		{
+			toggleDrawer(false);
+			if (!m_drawerExpanded)
+				restoreViewerFocus();
 		}
 		else if (command == SEND_FILE_MENU_ID)
 			offerFile();
 		else if (command == REQUEST_DIAGNOSTICS_MENU_ID)
 		{
+			toggleDrawer(true);
 			performApplicationAction(
 				RDSApplicationAction::RequestDiagnosticsApplicationAction);
 		}
@@ -675,6 +767,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		{
 			performApplicationAction(
 				RDSApplicationAction::CycleSharedDisplayApplicationAction);
+			restoreViewerFocus();
 		}
 		else if (command == TOGGLE_RECORDING_MENU_ID)
 			toggleRecording();
@@ -696,6 +789,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			setStartupEnabled(false);
 		else if (command == TOGGLE_TERMINAL_MENU_ID)
 		{
+			toggleDrawer(true);
 			performApplicationAction(
 				RDSApplicationAction::ToggleTerminalApplicationAction);
 		}
@@ -713,11 +807,13 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			performApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction);
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
 		{
+			toggleDrawer(true);
 			performApplicationAction(
 				RDSApplicationAction::BrowseRemoteFilesApplicationAction);
 		}
 		else if (command == DOWNLOAD_REMOTE_FILE_MENU_ID)
 		{
+			toggleDrawer(true);
 			performApplicationAction(
 				RDSApplicationAction::DownloadRemoteFileApplicationAction,
 				WindowText(m_commandEdit));
@@ -730,8 +826,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		{
 			MessageBoxW(
 				m_window,
-				L"Native Win32 shell for the Remote Desktop course project.",
-				L"About",
+				L"远程桌面系统（纯 Win32 原生界面 + IRDPSRAPI* + Go 加密中转）。",
+				L"关于远程桌面",
 				MB_OK | MB_ICONINFORMATION);
 		}
 		return 0;
@@ -745,8 +841,14 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		}
 		return 0;
 	case WM_ACTIVATE:
-		updateFullscreenShortcut(LOWORD(wordParameter) != WA_INACTIVE && HIWORD(wordParameter) == 0);
-		return DefWindowProcW(m_window, message, wordParameter, longParameter);
+	{
+		const bool active = LOWORD(wordParameter) != WA_INACTIVE && HIWORD(wordParameter) == 0;
+		updateFullscreenShortcut(active);
+		const LRESULT result = DefWindowProcW(m_window, message, wordParameter, longParameter);
+		if (active && m_viewerStreaming && !m_drawerExpanded)
+			restoreViewerFocus();
+		return result;
+	}
 	case WM_HOTKEY:
 		if (wordParameter == FULLSCREEN_SHORTCUT_ID)
 			toggleFullscreen();
@@ -759,6 +861,28 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));
 		}
 		return DefWindowProcW(m_window, message, wordParameter, longParameter);
+	case WM_DPICHANGED:
+	{
+		const int updatedDpi = HIWORD(wordParameter);
+		if (updatedDpi > 0)
+			m_dpi = updatedDpi;
+		const RECT *suggested = reinterpret_cast<const RECT *>(longParameter);
+		if (suggested != nullptr && !m_fullscreen)
+		{
+			SetWindowPos(
+				m_window,
+				nullptr,
+				suggested->left,
+				suggested->top,
+				suggested->right - suggested->left,
+				suggested->bottom - suggested->top,
+				SWP_NOZORDER | SWP_NOACTIVATE);
+		}
+		RECT client{};
+		GetClientRect(m_window, &client);
+		layoutControls(client.right - client.left, client.bottom - client.top);
+		return 0;
+	}
 	case WM_DISPLAYCHANGE:
 		if (m_fullscreen)
 			resizeFullscreenToMonitor();
@@ -783,7 +907,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		std::unique_ptr<RDSRelayEvent> event(
 			reinterpret_cast<RDSRelayEvent *>(longParameter));
 		if (event && m_connectionActive)
+		{
+			++m_dispatchDepth;
 			handleRelayEvent(*event);
+			--m_dispatchDepth;
+		}
 		return 0;
 	}
 	case RELAY_DATA_OFFER_MESSAGE:
@@ -791,7 +919,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		std::unique_ptr<RDSRelayDataOfferEvent> offerEvent(
 			reinterpret_cast<RDSRelayDataOfferEvent *>(longParameter));
 		if (offerEvent && m_connectionActive)
+		{
+			++m_dispatchDepth;
 			handleDataOffer(offerEvent->sessionId, offerEvent->offer);
+			--m_dispatchDepth;
+		}
 		return 0;
 	}
 	case RELAY_INVITATION_MESSAGE:
@@ -799,7 +931,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		std::unique_ptr<RDSRelayInvitationEvent> invitation(
 			reinterpret_cast<RDSRelayInvitationEvent *>(longParameter));
 		if (invitation && m_connectionActive)
+		{
+			++m_dispatchDepth;
 			handleInvitation(invitation->sessionId, &invitation->invitation);
+			--m_dispatchDepth;
+		}
 		else if (invitation && !invitation->invitation.empty())
 			SecureZeroMemory(invitation->invitation.data(), invitation->invitation.size());
 		return 0;
@@ -809,9 +945,13 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		std::unique_ptr<RDSRelayControlEvent> controlEvent(
 			reinterpret_cast<RDSRelayControlEvent *>(longParameter));
 		if (controlEvent && m_connectionActive)
+		{
+			++m_dispatchDepth;
 			handleControlMessage(
 				controlEvent->messageType,
 				controlEvent->sessionId);
+			--m_dispatchDepth;
+		}
 		return 0;
 	}
 	case RELAY_TASK_MESSAGE:
@@ -820,16 +960,21 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			reinterpret_cast<RDSRelayTaskEvent *>(longParameter));
 		if (taskEvent && m_connectionActive)
 		{
+			++m_dispatchDepth;
 			handleTaskMessage(
 				taskEvent->messageType,
 				taskEvent->requestId,
 				taskEvent->sessionId,
 				taskEvent->payload);
+			--m_dispatchDepth;
 		}
 		return 0;
 	}
 	case WHITEBOARD_STATE_CHANGED_MESSAGE:
 		updateWhiteboardControls();
+		return 0;
+	case VIEWER_OPTIONS_CHANGED_MESSAGE:
+		updateViewerOptionControls();
 		return 0;
 	case WM_DROPFILES:
 		if (!m_remoteFiles)
@@ -877,21 +1022,21 @@ LRESULT RDSRelayAppWindow::handleMessage(
 bool RDSRelayAppWindow::createControls()
 {
 	m_addressLabel = CreateWindowExW(
-		0, L"STATIC", L"Relay address", WS_CHILD | WS_VISIBLE,
+		0, L"STATIC", L"中继地址", WS_CHILD | WS_VISIBLE,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_addressEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_portLabel = CreateWindowExW(
-		0, L"STATIC", L"Port", WS_CHILD | WS_VISIBLE,
+		0, L"STATIC", L"端口", WS_CHILD | WS_VISIBLE,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_portEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE, L"EDIT", L"39090",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_keyLabel = CreateWindowExW(
-		0, L"STATIC", L"One-time token", WS_CHILD | WS_VISIBLE,
+		0, L"STATIC", L"一次性令牌", WS_CHILD | WS_VISIBLE,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_keyEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -899,7 +1044,7 @@ bool RDSRelayAppWindow::createControls()
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_connectButton = CreateWindowExW(
 		0, L"BUTTON",
-		m_role == RDSRelayRole::ServerRelayRole ? L"Register" : L"Connect",
+		m_role == RDSRelayRole::ServerRelayRole ? L"注册上线" : L"连接",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
 		0, 0, 0, 0, m_window,
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(CONNECT_CONTROL_ID)),
@@ -916,7 +1061,7 @@ bool RDSRelayAppWindow::createControls()
 		nullptr);
 	setControlButtonLabel(m_role == RDSRelayRole::ServerRelayRole ? L"Approve request" : L"Request control");
 	m_commandLabel = CreateWindowExW(
-		0, L"STATIC", L"Approved command", WS_CHILD,
+		0, L"STATIC", L"远程指令", WS_CHILD,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_commandEdit = CreateWindowExW(
 		WS_EX_CLIENTEDGE, L"EDIT", L"ver",
@@ -926,17 +1071,17 @@ bool RDSRelayAppWindow::createControls()
 		m_instance,
 		nullptr);
 	m_commandButton = CreateWindowExW(
-		0, L"BUTTON", L"Submit / cancel",
+		0, L"BUTTON", L"执行／停止",
 		WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 		0, 0, 0, 0, m_window,
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(SUBMIT_COMMAND_ID)),
 		m_instance,
 		nullptr);
 	m_statusLabel = CreateWindowExW(
-		0, L"STATIC", L"Disconnected", WS_CHILD | WS_VISIBLE | SS_LEFT,
+		0, L"STATIC", L"正在准备会话…", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_sessionHost = CreateWindowExW(
-		WS_EX_CLIENTEDGE, L"STATIC", L"Waiting for a remote desktop session...",
+		WS_EX_CLIENTEDGE, L"STATIC", L"正在建立加密远程桌面通道，请稍候…",
 		WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_CENTER,
 		0, 0, 0, 0, m_window, nullptr, m_instance, nullptr);
 	m_logEdit = CreateWindowExW(
@@ -947,24 +1092,60 @@ bool RDSRelayAppWindow::createControls()
 	if (isManagedViewer())
 	{
 		m_fullscreenButton = CreateWindowExW(
-			0, L"BUTTON", SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"Full screen").c_str(),
+			0, L"BUTTON", SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"全屏").c_str(),
 			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window,
 			reinterpret_cast<HMENU>(static_cast<INT_PTR>(FULLSCREEN_CONTROL_ID)), m_instance, nullptr);
-		if (m_fullscreenButton == nullptr)
-			return false;
-		ApplyDefaultFont(m_fullscreenButton);
+		m_quickFileButton = CreateWindowExW(
+			0, L"BUTTON", L"传文件",
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(QUICK_FILE_CONTROL_ID)), m_instance, nullptr);
+		m_quickDisplayButton = CreateWindowExW(
+			0, L"BUTTON", L"切屏",
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(QUICK_DISPLAY_CONTROL_ID)), m_instance, nullptr);
+		m_quickTerminalButton = CreateWindowExW(
+			0, L"BUTTON", L"终端",
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(QUICK_TERMINAL_CONTROL_ID)), m_instance, nullptr);
+		m_qualityButton = CreateWindowExW(
+			0, L"BUTTON", L"模式:高刷",
+			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(QUALITY_CONTROL_ID)), m_instance, nullptr);
+		m_wallpaperButton = CreateWindowExW(
+			0, L"BUTTON", L"去壁纸",
+			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(WALLPAPER_CONTROL_ID)), m_instance, nullptr);
+		m_cursorButton = CreateWindowExW(
+			0, L"BUTTON", L"光标:丝滑",
+			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(CURSOR_CONTROL_ID)), m_instance, nullptr);
+		m_drawerButton = CreateWindowExW(
+			0, L"BUTTON", L"指令／日志",
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			0, 0, 0, 0, m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(TOGGLE_DRAWER_CONTROL_ID)), m_instance, nullptr);
 		m_whiteboardButton = CreateWindowExW(0, L"BUTTON",
-			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD, L"Whiteboard").c_str(), WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD, L"白板").c_str(), WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
 		m_clearWhiteboardButton = CreateWindowExW(0, L"BUTTON",
-			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_CLEAR, L"Clear whiteboard").c_str(),
+			SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_CLEAR, L"清空白板").c_str(),
 			WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CLEAR_WHITEBOARD_CONTROL_ID)), m_instance, nullptr);
-		if (m_whiteboardButton == nullptr || m_clearWhiteboardButton == nullptr)
-			return false;
-		ApplyDefaultFont(m_whiteboardButton);
-		ApplyDefaultFont(m_clearWhiteboardButton);
+		for (HWND btn : {m_fullscreenButton, m_quickFileButton, m_quickDisplayButton,
+			m_quickTerminalButton, m_qualityButton, m_wallpaperButton, m_cursorButton,
+			m_drawerButton, m_whiteboardButton, m_clearWhiteboardButton})
+		{
+			if (btn == nullptr)
+				return false;
+			ApplyFont(btn, m_uiFont);
+		}
 	}
 	if (m_ownerWindow != nullptr && !m_fileOnly)
 	{
@@ -975,7 +1156,7 @@ bool RDSRelayAppWindow::createControls()
 			m_instance, nullptr);
 		if (m_detailsButton == nullptr)
 			return false;
-		ApplyDefaultFont(m_detailsButton);
+		ApplyFont(m_detailsButton, m_uiFont);
 	}
 
 	const std::array<HWND, 14> controls = {
@@ -1000,10 +1181,15 @@ bool RDSRelayAppWindow::createControls()
 		return false;
 
 	for (HWND control : controls)
-		ApplyDefaultFont(control);
+		ApplyFont(control, m_uiFont);
 	if (m_controller != nullptr && m_controller->supportsControlToggle())
 		ShowWindow(m_controlButton, SW_SHOW);
-	if (m_controller != nullptr && m_controller->supportsCommandSubmission())
+	if (isManagedViewer())
+	{
+		m_drawerExpanded = false;
+		updateDrawerVisibility();
+	}
+	else if (m_controller != nullptr && m_controller->supportsCommandSubmission())
 	{
 		ShowWindow(m_commandLabel, SW_SHOW);
 		ShowWindow(m_commandEdit, SW_SHOW);
@@ -1054,9 +1240,9 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		|| helpMenu == nullptr)
 		return false;
 
-	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"E&xit");
-	InsertMenuW(fileMenu, 0, MF_BYPOSITION | MF_STRING, SEND_FILE_MENU_ID, L"&Send file...");
-	InsertMenuW(fileMenu, 1, MF_BYPOSITION | MF_STRING, CANCEL_FILE_TASKS_MENU_ID, L"&Cancel transfer / backup");
+	AppendMenuW(fileMenu, MF_STRING, EXIT_MENU_ID, L"关闭窗口(&X)");
+	InsertMenuW(fileMenu, 0, MF_BYPOSITION | MF_STRING, SEND_FILE_MENU_ID, L"发送文件(&S)...");
+	InsertMenuW(fileMenu, 1, MF_BYPOSITION | MF_STRING, CANCEL_FILE_TASKS_MENU_ID, L"取消文件／备份传输(&C)");
 	InsertMenuW(
 		fileMenu,
 		1,
@@ -1064,11 +1250,11 @@ bool RDSRelayAppWindow::createApplicationMenu()
 			| (m_controller != nullptr && m_controller->supportsApplicationAction(
 				RDSApplicationAction::OfferBackupApplicationAction) ? MF_STRING : MF_GRAYED),
 		OFFER_BACKUP_MENU_ID,
-		L"Create and send &backup...");
-	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"&Connect / Register");
-	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"&Disconnect");
+		L"创建并上传备份(&B)...");
+	AppendMenuW(sessionMenu, MF_STRING, CONNECT_MENU_ID, L"连接／重新注册(&C)");
+	AppendMenuW(sessionMenu, MF_STRING, DISCONNECT_MENU_ID, L"断开连接(&D)");
 	if (m_role == RDSRelayRole::ServerRelayRole)
-		AppendMenuW(sessionMenu, MF_STRING, REGISTRATION_RECOVERY_MENU_ID, L"Retry registration after Relay loss");
+		AppendMenuW(sessionMenu, MF_STRING, REGISTRATION_RECOVERY_MENU_ID, L"中继断线后自动重试注册");
 	AppendMenuW(sessionMenu, MF_SEPARATOR, 0, nullptr);
 	UINT selectedBackend = RDP_BACKEND_AUTO_MENU_ID;
 	for (const auto &item : RDP_BACKEND_MENU_ITEMS)
@@ -1081,15 +1267,16 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		selectedBackend, MF_BYCOMMAND);
 	AppendMenuW(
 		toolsMenu,
-		m_role == RDSRelayRole::ServerRelayRole && m_privilegeStatusKnown && !m_isElevated
+		m_role == RDSRelayRole::ServerRelayRole && m_ownerWindow == nullptr
+			&& m_privilegeStatusKnown && !m_isElevated
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		RESTART_ELEVATED_MENU_ID,
-		L"Restart Server as &administrator...");
+		L"以管理员身份重启被控端(&A)...");
 	AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
 	if (m_controller != nullptr
 		&& m_controller->supportsApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction))
 	{
-		AppendMenuW(toolsMenu, MF_STRING, CANCEL_EXECUTION_MENU_ID, L"Stop active command / terminal");
+		AppendMenuW(toolsMenu, MF_STRING, CANCEL_EXECUTION_MENU_ID, L"停止当前远程命令／终端");
 	}
 	AppendMenuW(
 		toolsMenu,
@@ -1097,94 +1284,94 @@ bool RDSRelayAppWindow::createApplicationMenu()
 			RDSApplicationAction::RequestDiagnosticsApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		REQUEST_DIAGNOSTICS_MENU_ID,
-		L"Request &diagnostics...");
+		L"采集诊断信息（远程 AI 辅助）(&D)...");
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::CycleSharedDisplayApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		CYCLE_DISPLAY_MENU_ID,
-		L"Next shared &display");
+		L"切换共享显示器（双屏）(&M)");
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::ToggleRecordingApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		TOGGLE_RECORDING_MENU_ID,
-		L"Start / stop &recording...");
+		L"开始／停止录屏(&R)...");
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::ToggleTerminalApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		TOGGLE_TERMINAL_MENU_ID,
-		L"Open / close interactive &terminal");
+		L"打开／关闭远程交互终端(&T)");
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::BrowseRemoteFilesApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		BROWSE_REMOTE_FILES_MENU_ID,
-		L"Browse approved remote &folder");
+		L"浏览对方授权目录(&F)");
 	AppendMenuW(
 		toolsMenu,
 		m_controller != nullptr && m_controller->supportsApplicationAction(
 			RDSApplicationAction::DownloadRemoteFileApplicationAction)
 			? MF_STRING : MF_STRING | MF_GRAYED,
 		DOWNLOAD_REMOTE_FILE_MENU_ID,
-		L"Download remote path in command box");
+		L"下载命令框中的远程路径");
 	AppendMenuW(
 		pairingMenu,
 		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
 		GENERATE_PAIRING_TOKEN_MENU_ID,
-		L"&Generate / rotate one-time token");
+		L"生成／轮换一次性令牌(&G)");
 	AppendMenuW(
 		pairingMenu,
 		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
 		COPY_PAIRING_TOKEN_MENU_ID,
-		L"&Copy one-time token");
-	AppendMenuW(pairingMenu, MF_STRING, SAVE_PAIRING_MENU_ID, L"&Save Relay endpoint securely...");
+		L"复制一次性令牌(&C)");
+	AppendMenuW(pairingMenu, MF_STRING, SAVE_PAIRING_MENU_ID, L"安全保存中继地址(&S)...");
 	AppendMenuW(pairingMenu, MF_SEPARATOR, 0, nullptr);
-	AppendMenuW(pairingMenu, MF_STRING, VIEW_TRUSTED_DEVICES_MENU_ID, L"&View trusted devices...");
-	AppendMenuW(pairingMenu, MF_STRING, REVOKE_TRUSTED_DEVICES_MENU_ID, L"&Revoke all trusted devices...");
+	AppendMenuW(pairingMenu, MF_STRING, VIEW_TRUSTED_DEVICES_MENU_ID, L"查看已信任设备(&V)...");
+	AppendMenuW(pairingMenu, MF_STRING, REVOKE_TRUSTED_DEVICES_MENU_ID, L"撤销全部信任设备(&R)...");
 	AppendMenuW(pairingMenu, MF_SEPARATOR, 0, nullptr);
-	AppendMenuW(pairingMenu, MF_STRING, FORGET_PAIRING_MENU_ID, L"&Forget and revoke pairing");
+	AppendMenuW(pairingMenu, MF_STRING, FORGET_PAIRING_MENU_ID, L"清除已保存配对(&F)");
 	AppendMenuW(
 		pairingMenu,
 		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
 		ENABLE_STARTUP_MENU_ID,
-		L"Enable visible &startup");
+		L"开启登录可见自启动(&E)");
 	AppendMenuW(
 		pairingMenu,
 		m_role == RDSRelayRole::ServerRelayRole ? MF_STRING : MF_STRING | MF_GRAYED,
 		DISABLE_STARTUP_MENU_ID,
-		L"Disable startup");
-	AppendMenuW(helpMenu, MF_STRING, ABOUT_MENU_ID, L"&About");
+		L"关闭自启动");
+	AppendMenuW(helpMenu, MF_STRING, ABOUT_MENU_ID, L"关于(&A)");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(fileMenu),
-		L"&File");
+		L"文件(&F)");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(sessionMenu),
-		L"&Session");
+		L"会话(&S)");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(toolsMenu),
-		L"&Tools");
+		L"工具(&T)");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(pairingMenu),
-		L"&Pairing");
+		L"配对(&P)");
 	AppendMenuW(
 		applicationMenu,
 		MF_POPUP,
 		reinterpret_cast<UINT_PTR>(helpMenu),
-		L"&Help");
+		L"帮助(&H)");
 	if (SetMenu(m_window, applicationMenu) == FALSE)
 	{
 		DestroyMenu(applicationMenu);
@@ -1263,6 +1450,110 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 	if (m_fullscreen)
 	{
 		layoutFullscreen(width, height);
+		return;
+	}
+
+	if (isManagedViewer())
+	{
+		const int pad = scaled(8);
+		const int gap = scaled(6);
+		const int barHeight = scaled(26);
+		const int topY = scaled(6);
+		const int statusHeight = scaled(20);
+		int leftX = pad;
+		if (m_controlButton != nullptr)
+		{
+			const int w = scaled(84);
+			MoveWindow(m_controlButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_quickFileButton != nullptr)
+		{
+			const int w = scaled(56);
+			MoveWindow(m_quickFileButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_quickDisplayButton != nullptr)
+		{
+			const int w = scaled(46);
+			MoveWindow(m_quickDisplayButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_quickTerminalButton != nullptr)
+		{
+			const int w = scaled(46);
+			MoveWindow(m_quickTerminalButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_qualityButton != nullptr)
+		{
+			const int w = scaled(76);
+			MoveWindow(m_qualityButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_wallpaperButton != nullptr)
+		{
+			const int w = scaled(66);
+			MoveWindow(m_wallpaperButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_cursorButton != nullptr)
+		{
+			const int w = scaled(78);
+			MoveWindow(m_cursorButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_whiteboardButton != nullptr)
+		{
+			const int w = scaled(62);
+			MoveWindow(m_whiteboardButton, leftX, topY, w, barHeight, TRUE);
+			leftX += w + gap;
+		}
+		if (m_clearWhiteboardButton != nullptr)
+		{
+			const int w = scaled(70);
+			MoveWindow(m_clearWhiteboardButton, leftX, topY, w, barHeight, TRUE);
+		}
+
+		int rightX = width - pad;
+		const auto placeRight = [&](HWND control, int w)
+		{
+			if (control == nullptr)
+				return;
+			rightX -= w;
+			MoveWindow(control, (std::max)(pad, rightX), topY, w, barHeight, TRUE);
+			rightX -= gap;
+		};
+		placeRight(m_connectButton, scaled(60));
+		if (m_fullscreenButton != nullptr && m_viewerStreaming)
+			placeRight(m_fullscreenButton, scaled(66));
+		placeRight(m_drawerButton, scaled(76));
+		placeRight(m_detailsButton, scaled(72));
+
+		const int canvasTop = topY + barHeight + scaled(6);
+		const int statusTop = (std::max)(canvasTop, height - scaled(4) - statusHeight);
+		int canvasBottom = statusTop - scaled(4);
+		if (m_drawerExpanded)
+		{
+			const int drawerHeight = (std::min)(scaled(170), (std::max)(scaled(116), height / 4));
+			const int drawerTop = (std::max)(canvasTop + scaled(80), canvasBottom - drawerHeight);
+			canvasBottom = drawerTop - scaled(6);
+			const int cmdTop = drawerTop;
+			const int cmdLabelW = scaled(66);
+			const int cmdBtnW = scaled(84);
+			MoveWindow(m_commandLabel, pad, cmdTop + scaled(4), cmdLabelW, statusHeight, TRUE);
+			MoveWindow(m_commandEdit, pad + cmdLabelW + gap, cmdTop,
+				(std::max)(scaled(80), width - 2 * pad - cmdLabelW - cmdBtnW - 2 * gap), barHeight, TRUE);
+			MoveWindow(m_commandButton, (std::max)(pad, width - pad - cmdBtnW), cmdTop, cmdBtnW, barHeight, TRUE);
+			const int logTop = cmdTop + barHeight + scaled(4);
+			MoveWindow(m_logEdit, pad, logTop, (std::max)(0, width - 2 * pad),
+				(std::max)(0, statusTop - scaled(4) - logTop), TRUE);
+		}
+		const int sessionHeight = (std::max)(0, canvasBottom - canvasTop);
+		MoveWindow(m_sessionHost, 0, canvasTop, width, sessionHeight, TRUE);
+		if (m_controller != nullptr)
+			m_controller->resize(width, sessionHeight);
+		MoveWindow(m_statusLabel, pad, statusTop, (std::max)(0, width - 2 * pad), statusHeight, TRUE);
 		return;
 	}
 
@@ -1374,25 +1665,82 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 
 void RDSRelayAppWindow::layoutFullscreen(int width, int height)
 {
-	const int stripHeight = scaled(32);
-	const int exitWidth = scaled(160);
-	MoveWindow(m_fullscreenButton, (std::max)(0, width - exitWidth - scaled(8)), scaled(3),
-		exitWidth, scaled(25), TRUE);
-	if (m_detailsButton != nullptr)
+	const int stripHeight = scaled(34);
+	const int gap = scaled(6);
+	const int btnH = scaled(25);
+	const int btnY = scaled(4);
+	int rightX = width - scaled(8);
+	const auto placeRight = [&](HWND control, int w)
 	{
-		MoveWindow(m_detailsButton, (std::max)(0, width - exitWidth - scaled(122)), scaled(3),
-			scaled(106), scaled(25), TRUE);
-	}
-	MoveWindow(m_whiteboardButton, (std::max)(0, width - exitWidth - scaled(292)), scaled(3), scaled(76), scaled(25), TRUE);
-	MoveWindow(m_clearWhiteboardButton, (std::max)(0, width - exitWidth - scaled(210)), scaled(3), scaled(82), scaled(25), TRUE);
+		if (control == nullptr)
+			return;
+		rightX -= w;
+		MoveWindow(control, (std::max)(0, rightX), btnY, w, btnH, TRUE);
+		rightX -= gap;
+	};
+	placeRight(m_fullscreenButton, scaled(128));
+	placeRight(m_detailsButton, scaled(76));
+	placeRight(m_cursorButton, scaled(78));
+	placeRight(m_wallpaperButton, scaled(66));
+	placeRight(m_qualityButton, scaled(76));
+	placeRight(m_clearWhiteboardButton, scaled(72));
+	placeRight(m_whiteboardButton, scaled(66));
+	placeRight(m_quickDisplayButton, scaled(50));
 	const int sessionHeight = (std::max)(0, height - stripHeight);
 	MoveWindow(m_sessionHost, 0, stripHeight, width, sessionHeight, TRUE);
 	if (m_controller != nullptr)
 		m_controller->resize(width, sessionHeight);
 }
 
+void RDSRelayAppWindow::toggleDrawer(bool forceExpand)
+{
+	if (!isManagedViewer() || m_fullscreen)
+		return;
+	const bool next = forceExpand ? true : !m_drawerExpanded;
+	if (next == m_drawerExpanded)
+		return;
+	m_drawerExpanded = next;
+	updateDrawerVisibility();
+	RECT clientArea{};
+	if (GetClientRect(m_window, &clientArea))
+		layoutControls(clientArea.right, clientArea.bottom);
+}
+
+void RDSRelayAppWindow::updateDrawerVisibility()
+{
+	if (!isManagedViewer())
+		return;
+	const bool show = m_drawerExpanded && !m_fullscreen;
+	const bool showCommand = show && m_controller != nullptr && m_controller->supportsCommandSubmission();
+	ShowWindow(m_commandLabel, showCommand ? SW_SHOW : SW_HIDE);
+	ShowWindow(m_commandEdit, showCommand ? SW_SHOW : SW_HIDE);
+	ShowWindow(m_commandButton, showCommand ? SW_SHOW : SW_HIDE);
+	ShowWindow(m_logEdit, show ? SW_SHOW : SW_HIDE);
+	if (m_drawerButton != nullptr)
+		SetWindowTextW(m_drawerButton, m_drawerExpanded ? L"收起日志" : L"指令／日志");
+}
+
+void RDSRelayAppWindow::restoreViewerFocus()
+{
+	if (!m_viewerStreaming || m_controller == nullptr)
+		return;
+	const HWND surface = m_controller->viewerSurface();
+	if (surface != nullptr && IsWindowVisible(surface))
+		SetFocus(surface);
+}
+
 void RDSRelayAppWindow::updateWhiteboardControls()
 {
+	auto setTextIfChanged = [](HWND control, const wchar_t *text)
+	{
+		if (control == nullptr || text == nullptr)
+			return;
+		wchar_t current[128] = {};
+		const int len = GetWindowTextW(control, current, static_cast<int>(std::size(current)));
+		if (len < 0 || std::wcscmp(current, text) != 0)
+			SetWindowTextW(control, text);
+	};
+	updateViewerOptionControls();
 	if (m_whiteboardButton == nullptr || m_controller == nullptr)
 		return;
 	const bool available = m_viewerStreaming
@@ -1406,7 +1754,52 @@ void RDSRelayAppWindow::updateWhiteboardControls()
 	const auto label = opening ? SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_OPENING, L"Opening...")
 		: SessionUiText(m_instance, drawing ? IDS_SESSION_WHITEBOARD_CLOSE : IDS_SESSION_WHITEBOARD,
 			drawing ? L"End whiteboard" : L"Whiteboard");
-	SetWindowTextW(m_whiteboardButton, label.c_str());
+	setTextIfChanged(m_whiteboardButton, label.c_str());
+}
+
+void RDSRelayAppWindow::updateViewerOptionControls()
+{
+	if (m_controller == nullptr)
+		return;
+	auto setTextIfChanged = [](HWND control, const wchar_t *text)
+	{
+		if (control == nullptr || text == nullptr)
+			return;
+		wchar_t current[128] = {};
+		const int len = GetWindowTextW(control, current, static_cast<int>(std::size(current)));
+		if (len < 0 || std::wcscmp(current, text) != 0)
+			SetWindowTextW(control, text);
+	};
+	if (m_qualityButton != nullptr)
+	{
+		const bool available = m_viewerStreaming
+			&& m_controller->supportsApplicationAction(RDSApplicationAction::CycleColorDepthApplicationAction);
+		ShowWindow(m_qualityButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
+		EnableWindow(m_qualityButton, available);
+		const long bpp = m_controller->viewerColorDepth();
+		const wchar_t *label = bpp <= 16 ? L"模式:流畅" : (bpp <= 24 ? L"模式:均衡" : L"模式:高刷");
+		setTextIfChanged(m_qualityButton, label);
+	}
+	if (m_wallpaperButton != nullptr)
+	{
+		const bool available = m_viewerStreaming
+			&& m_controller->supportsApplicationAction(RDSApplicationAction::ToggleRemoteWallpaperApplicationAction);
+		ShowWindow(m_wallpaperButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
+		EnableWindow(m_wallpaperButton, available);
+		setTextIfChanged(m_wallpaperButton, m_controller->isRemoteWallpaperHidden() ? L"恢复壁纸" : L"去壁纸");
+	}
+	if (m_cursorButton != nullptr)
+	{
+		const bool available = m_viewerStreaming
+			&& m_controller->supportsApplicationAction(RDSApplicationAction::ToggleDotCursorApplicationAction);
+		ShowWindow(m_cursorButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
+		EnableWindow(m_cursorButton, available);
+		const RDSViewerCursorMode mode = m_controller->cursorMode();
+		const wchar_t *label = mode == RDSViewerCursorMode::DotCursorMode
+			? L"光标:圆点"
+			: L"光标:丝滑";
+		setTextIfChanged(m_cursorButton, label);
+	}
 }
 
 void RDSRelayAppWindow::setControlButtonLabel(const wchar_t *label)
@@ -1464,12 +1857,15 @@ void RDSRelayAppWindow::setFullscreen(bool fullscreen)
 			return;
 		m_fullscreen = true;
 		for (HWND control : {m_connectButton, m_statusLabel, m_controlButton, m_commandLabel,
-			m_commandEdit, m_commandButton, m_logEdit})
+			m_commandEdit, m_commandButton, m_logEdit, m_quickFileButton, m_quickTerminalButton, m_drawerButton})
 		{
-			ShowWindow(control, SW_HIDE);
+			if (control != nullptr)
+				ShowWindow(control, SW_HIDE);
 		}
+		if (m_quickDisplayButton != nullptr)
+			ShowWindow(m_quickDisplayButton, SW_SHOW);
 		ShowWindow(m_fullscreenButton, SW_SHOW);
-		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_EXIT_FULLSCREEN, L"Exit full screen").c_str());
+		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_EXIT_FULLSCREEN, L"退出全屏").c_str());
 		SetWindowLongPtrW(m_window, GWL_STYLE,
 			(m_windowedStyle & ~(static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW) | WS_MAXIMIZE)) | WS_POPUP);
 		SetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE, m_sessionHostStyle & ~WS_EX_CLIENTEDGE);
@@ -1484,17 +1880,29 @@ void RDSRelayAppWindow::setFullscreen(bool fullscreen)
 		SetWindowLongPtrW(m_sessionHost, GWL_EXSTYLE, m_sessionHostStyle);
 		SetMenu(m_window, m_windowedMenu);
 		m_windowedMenu = nullptr;
-		for (HWND control : {m_connectButton, m_statusLabel, m_logEdit})
-			ShowWindow(control, SW_SHOW);
+		for (HWND control : {m_connectButton, m_statusLabel, m_quickFileButton, m_quickDisplayButton,
+			m_quickTerminalButton, m_drawerButton})
+		{
+			if (control != nullptr)
+				ShowWindow(control, SW_SHOW);
+		}
 		if (m_controller != nullptr && m_controller->supportsControlToggle())
 			ShowWindow(m_controlButton, SW_SHOW);
-		if (m_controller != nullptr && m_controller->supportsCommandSubmission())
+		if (isManagedViewer())
 		{
-			ShowWindow(m_commandLabel, SW_SHOW);
-			ShowWindow(m_commandEdit, SW_SHOW);
-			ShowWindow(m_commandButton, SW_SHOW);
+			updateDrawerVisibility();
 		}
-		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"Full screen").c_str());
+		else
+		{
+			ShowWindow(m_logEdit, SW_SHOW);
+			if (m_controller != nullptr && m_controller->supportsCommandSubmission())
+			{
+				ShowWindow(m_commandLabel, SW_SHOW);
+				ShowWindow(m_commandEdit, SW_SHOW);
+				ShowWindow(m_commandButton, SW_SHOW);
+			}
+		}
+		SetWindowTextW(m_fullscreenButton, SessionUiText(m_instance, IDS_SESSION_ENTER_FULLSCREEN, L"进入全屏").c_str());
 		SetWindowPlacement(m_window, &m_windowedPlacement);
 		SetWindowPos(m_window, nullptr, 0, 0, 0, 0,
 			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
@@ -1541,7 +1949,10 @@ void RDSRelayAppWindow::stopViewerPresentation()
 	setFullscreen(false);
 	ShowWindow(m_fullscreenButton, SW_HIDE);
 	updateWhiteboardControls();
-	SetWindowTextW(m_sessionHost, L"Waiting for a remote desktop session...");
+	SetWindowTextW(m_sessionHost, L"远程桌面会话已结束，可关闭窗口或重新连接。");
+	RECT clientArea{};
+	if (GetClientRect(m_window, &clientArea))
+		layoutControls(clientArea.right, clientArea.bottom);
 	InvalidateRect(m_sessionHost, nullptr, TRUE);
 }
 
@@ -1636,8 +2047,8 @@ void RDSRelayAppWindow::connectToRelay()
 	}
 
 	setConnectionControlsEnabled(false);
-	SetWindowTextW(m_connectButton, L"Disconnect");
-	appendLog(L"Background connection task started.");
+	SetWindowTextW(m_connectButton, L"断开");
+	appendLog(L"已启动后台连接任务。");
 }
 
 void RDSRelayAppWindow::disconnectFromRelay()
@@ -1678,6 +2089,9 @@ void RDSRelayAppWindow::stopRelaySession()
 		m_remoteFiles->setReady(false, false);
 	if (m_window != nullptr)
 		KillTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID);
+	// Abort blocking relay socket I/O before joining controller worker threads so
+	// in-flight sends unwind immediately instead of stalling the UI thread.
+	m_connection.abortIo();
 	if (m_controller != nullptr)
 		m_controller->stop();
 	m_connection.stop();
@@ -1721,8 +2135,10 @@ void RDSRelayAppWindow::toggleRegistrationRecovery()
 
 void RDSRelayAppWindow::scheduleRegistrationRetry()
 {
-	UINT delay = REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS
-		<< (std::min)(m_registrationRetry, MAXIMUM_REGISTRATION_RETRIES);
+	const unsigned int shift = (std::min)(m_registrationRetry, 3U);
+	UINT delay = (std::min)(
+		REGISTRATION_RETRY_BASE_DELAY_MILLISECONDS << shift,
+		REGISTRATION_RETRY_MAX_DELAY_MILLISECONDS);
 	if (!m_deviceAccessToken.empty() && !m_deviceAccessPersistent)
 	{
 		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1765,13 +2181,26 @@ void RDSRelayAppWindow::retryRegistration()
 
 bool RDSRelayAppWindow::isTemporaryAccessAvailable() const
 {
-	return !m_temporaryAccessConsumed
-		&& std::chrono::steady_clock::now() - m_deviceAccessEnabledAt < TEMPORARY_DEVICE_ACCESS_LIFETIME;
+	return !isTemporaryAccessConsumed() && !isTemporaryAccessExpired();
+}
+
+bool RDSRelayAppWindow::isTemporaryAccessExpired() const
+{
+	return !m_deviceAccessToken.empty() && !m_deviceAccessPersistent
+		&& m_deviceAccessEnabledAt != std::chrono::steady_clock::time_point()
+		&& std::chrono::steady_clock::now() - m_deviceAccessEnabledAt >= TEMPORARY_DEVICE_ACCESS_LIFETIME;
+}
+
+bool RDSRelayAppWindow::isDispatching() const
+{
+	return m_dispatchDepth > 0;
 }
 
 void RDSRelayAppWindow::renewDeviceAccess()
 {
-	if (!m_deviceAccessPersistent || !m_registered || !m_connectionActive)
+	if (m_deviceAccessToken.empty() || !m_registered || !m_connectionActive)
+		return;
+	if (!m_deviceAccessPersistent && !isTemporaryAccessAvailable())
 		return;
 	const int result = m_connection.rotatePairingToken(m_deviceAccessToken);
 	if (result != ERROR_SUCCESS)
@@ -1780,7 +2209,8 @@ void RDSRelayAppWindow::renewDeviceAccess()
 
 void RDSRelayAppWindow::restartWithElevation()
 {
-	if (m_role != RDSRelayRole::ServerRelayRole || !m_privilegeStatusKnown || m_isElevated)
+	if (m_role != RDSRelayRole::ServerRelayRole || m_ownerWindow != nullptr
+		|| !m_privilegeStatusKnown || m_isElevated)
 		return;
 	m_elevationPending = true;
 	if (MessageBoxW(m_window,
@@ -1832,10 +2262,22 @@ void RDSRelayAppWindow::restartWithElevation()
 void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 {
 	appendLog(FormatRelayEvent(event));
-	if (m_fileOnly && event.errorCode == WSAEPROTONOSUPPORT)
+	const bool isClosingStage = event.stage == RDSRelayConnectionStage::ClosingRelayConnectionStage
+		|| event.stage == RDSRelayConnectionStage::ClosedRelayConnectionStage;
+	const std::wstring currentStatus = status();
+	const bool preserveStickyError = isClosingStage
+		&& (currentStatus.find(L"需要更新") != std::wstring::npos
+			|| currentStatus.find(L"归属冲突") != std::wstring::npos
+			|| currentStatus.find(L"版本过旧") != std::wstring::npos);
+	if (event.type == RDSRelayEventType::ErrorRelayEventType
+		&& event.message.find(L"DEVICE_OWNERSHIP_MISMATCH") != std::wstring::npos)
+		setStatus(L"当前 9 位设备码已被其他设备绑定（存在归属冲突）；如需重新分配，请重置本机设备身份。");
+	else if (m_fileOnly && event.errorCode == WSAEPROTONOSUPPORT)
 		setStatus(L"中继或对方客户端需要更新后才能使用远程文件。");
-	else if (!m_fileOnly || (event.stage != RDSRelayConnectionStage::ClosingRelayConnectionStage
-		&& event.stage != RDSRelayConnectionStage::ClosedRelayConnectionStage))
+	else if (!m_deviceAccessToken.empty() && IsNumericDeviceCode(m_deviceAccessToken)
+		&& event.errorCode == WSAEPROTONOSUPPORT)
+		setStatus(L"中继需要更新后才能使用新版 9 位设备码路由。");
+	else if (!preserveStickyError && (!m_fileOnly || !isClosingStage))
 		setStatus(event.message);
 	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
 	{
@@ -1866,7 +2308,6 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 				setStatus(L"The temporary access password has expired or was already used.");
 				return;
 			}
-			m_temporaryAccessConsumed = true;
 		}
 		renewDeviceAccess();
 		const HRESULT result = m_controller->onPaired(
@@ -1878,7 +2319,9 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 			appendLog(HresultMessage(L"RDP session setup", result));
 			setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
-				: L"RDP session setup failed.");
+				: (result == HRESULT_FROM_WIN32(ERROR_ACCOUNT_LOCKED_OUT)
+					? L"多次验证失败，已暂时锁定连接。"
+					: L"RDP session setup failed."));
 		}
 		else if (result == S_FALSE)
 		{
@@ -2051,6 +2494,12 @@ void RDSRelayAppWindow::handleTaskMessage(
 		else
 			setStatus(status);
 	}
+	if (result == S_OK && messageType == RDSRelayMessageType::KeyConfirmationRelayMessageType
+		&& m_role == RDSRelayRole::ServerRelayRole && !m_deviceAccessToken.empty()
+		&& !m_deviceAccessPersistent && m_controller->hasAuthenticatedDeviceSession())
+	{
+		m_temporaryAccessConsumed = true;
+	}
 	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
 		&& m_role == RDSRelayRole::ClientRelayRole)
 	{
@@ -2087,11 +2536,11 @@ void RDSRelayAppWindow::handleTaskMessage(
 		SetWindowTextW(m_sessionHost, L"");
 		InvalidateRect(m_sessionHost, nullptr, TRUE);
 		ShowWindow(m_fullscreenButton, SW_SHOW);
-		m_enterFullscreenOnRestore = IsIconic(m_window) != FALSE;
-		if (!m_enterFullscreenOnRestore)
-			setFullscreen(true);
-		updateFullscreenShortcut(GetActiveWindow() == m_window && !IsIconic(m_window));
 		updateWhiteboardControls();
+		RECT clientArea{};
+		if (GetClientRect(m_window, &clientArea))
+			layoutControls(clientArea.right, clientArea.bottom);
+		updateFullscreenShortcut(GetActiveWindow() == m_window && !IsIconic(m_window));
 	}
 }
 
@@ -2167,6 +2616,7 @@ void RDSRelayAppWindow::offerFile()
 {
 	if (m_controller == nullptr)
 		return;
+	++m_dispatchDepth;
 	std::vector<wchar_t> path(32768, L'\0');
 	OPENFILENAMEW dialog = {};
 	dialog.lStructSize = sizeof(dialog);
@@ -2176,7 +2626,11 @@ void RDSRelayAppWindow::offerFile()
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
 	dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 	if (!GetOpenFileNameW(&dialog))
+	{
+		--m_dispatchDepth;
 		return;
+	}
+	--m_dispatchDepth;
 	std::wstring status;
 	const HRESULT result = m_controller->offerFile(path.data(), &status);
 	if (FAILED(result))
@@ -2193,9 +2647,13 @@ void RDSRelayAppWindow::offerBackup()
 	if (m_controller == nullptr || !m_controller->supportsApplicationAction(
 		RDSApplicationAction::OfferBackupApplicationAction))
 		return;
+	++m_dispatchDepth;
 	std::wstring sourceDirectory;
 	if (!ChooseFolder(m_window, &sourceDirectory))
+	{
+		--m_dispatchDepth;
 		return;
+	}
 	std::vector<wchar_t> archivePath(32768, L'\0');
 	OPENFILENAMEW dialog = {};
 	dialog.lStructSize = sizeof(dialog);
@@ -2206,7 +2664,11 @@ void RDSRelayAppWindow::offerBackup()
 	dialog.lpstrDefExt = L"rdsbackup";
 	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
 	if (!GetSaveFileNameW(&dialog))
+	{
+		--m_dispatchDepth;
 		return;
+	}
+	--m_dispatchDepth;
 	std::wstring status;
 	const HRESULT result = m_controller->performApplicationAction(
 		RDSApplicationAction::OfferBackupApplicationAction,
@@ -2239,7 +2701,9 @@ void RDSRelayAppWindow::performApplicationAction(
 		&status);
 	if (FAILED(result))
 	{
-		appendLog(HresultMessage(L"Application action", result));
+		const std::wstring failure = !status.empty() ? status : HresultMessage(L"操作失败", result);
+		appendLog(failure);
+		setStatus(failure);
 		return;
 	}
 	if (!status.empty())

@@ -58,12 +58,15 @@ private:
 	struct RDSFilePane
 	{
 		HWND title = nullptr;
+		HWND combo = nullptr;
 		HWND choose = nullptr;
 		HWND up = nullptr;
+		HWND refresh = nullptr;
 		HWND path = nullptr;
 		HWND list = nullptr;
 		std::wstring directory;
 		std::vector<RDSFileEntry> entries;
+		std::vector<std::wstring> comboPaths;
 	};
 
 	struct RDSQueuedFile
@@ -80,9 +83,17 @@ private:
 	bool createControls();
 	HWND createControl(const wchar_t *type, UINT resource, DWORD style, int identifier);
 	bool addColumns(HWND list, const std::vector<UINT> &headers);
-	void layoutPane(RDSFilePane &pane, int left, int top, int width, int height);
 	void layout(int width, int height);
+	void switchTab(int tabIndex);
+	void updateTabLabels();
+	void populateLocalCombo();
+	void populateRemoteCombo();
+	void handleLocalComboSelection();
+	void handleRemoteComboSelection();
+	void paintPanelBackground(HDC context) const;
+	void drawActionButton(const DRAWITEMSTRUCT &item) const;
 	void updateControls();
+	void updateProgressBar();
 	void chooseLocalFolder();
 	void refreshLocal(const std::wstring &path);
 	void browse(const std::wstring &path);
@@ -116,6 +127,15 @@ private:
 
 	HWND m_window = nullptr;
 	HINSTANCE m_instance = nullptr;
+	HFONT m_font = nullptr;
+	HFONT m_boldFont = nullptr;
+	HBRUSH m_canvasBrush = nullptr;
+	HBRUSH m_cardBrush = nullptr;
+	HWND m_tabControl = nullptr;
+	HWND m_targetTitle = nullptr;
+	HWND m_progressBar = nullptr;
+	int m_activeTab = 0;
+	bool m_updatingCombos = false;
 	RDSFilePane m_local{};
 	RDSFilePane m_remote{};
 	HWND m_nextPage = nullptr;

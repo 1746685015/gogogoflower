@@ -22,6 +22,8 @@
 #include <system_error>
 #include <thread>
 
+#include "remote/scoped_display_dpi.h"
+
 namespace
 {
 std::wstring ParentDirectory(const std::wstring &path)
@@ -86,6 +88,7 @@ void SignalStart(
 
 void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 {
+	const RDSScopedDisplayDpi displayDpi;
 	AVIFileInit();
 	PAVIFILE aviFile = nullptr;
 	PAVISTREAM aviStream = nullptr;
@@ -238,7 +241,12 @@ HRESULT RDSScreenRecorder::start(
 	if (frameBytes > static_cast<std::uint64_t>((std::numeric_limits<LONG>::max)()))
 		return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
 	if (m_data->worker.joinable())
-		return HRESULT_FROM_WIN32(ERROR_BUSY);
+	{
+		if (m_data->recording.load())
+			return HRESULT_FROM_WIN32(ERROR_BUSY);
+		// Reclaim a worker that stopped early (e.g. disk full) so recording can be restarted.
+		m_data->worker.join();
+	}
 
 	m_data->path = path;
 	m_data->bounds = captureBounds;

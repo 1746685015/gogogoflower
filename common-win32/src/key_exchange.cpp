@@ -18,11 +18,14 @@
 #include "remote/crypto_hash.h"
 #include "remote/device_identity.h"
 #include "remote/hkdf_sha256.h"
+#include "remote/spake2_p256.h"
 
 namespace
 {
 
 constexpr std::uint8_t KEY_EXCHANGE_VERSION = 2;
+constexpr std::uint8_t KEY_EXCHANGE_LEGACY_SPAKE2_VERSION = 3;
+constexpr std::uint8_t KEY_EXCHANGE_SPAKE2_VERSION = 4;
 constexpr std::size_t KEY_EXCHANGE_NONCE_SIZE = 32;
 constexpr std::size_t KEY_EXCHANGE_PUBLIC_KEY_SIZE = 65;
 constexpr std::size_t KEY_EXCHANGE_COMMIT_SIZE = 40;
@@ -38,6 +41,10 @@ constexpr std::size_t KEY_EXCHANGE_DERIVED_SIZE = 36;
 constexpr std::array<std::uint8_t, 4> KEY_COMMIT_MAGIC = {'R', 'K', 'C', '2'};
 constexpr std::array<std::uint8_t, 4> KEY_REVEAL_MAGIC = {'R', 'K', 'R', '2'};
 constexpr std::array<std::uint8_t, 4> KEY_CONFIRMATION_MAGIC = {'R', 'K', 'A', '2'};
+constexpr std::array<std::uint8_t, 4> KEY_LEGACY_SPAKE2_COMMIT_MAGIC = {'R', 'K', 'C', '3'};
+constexpr std::array<std::uint8_t, 4> KEY_SPAKE2_COMMIT_MAGIC = {'R', 'K', 'C', '4'};
+constexpr std::array<std::uint8_t, 4> KEY_SPAKE2_REVEAL_MAGIC = {'R', 'K', 'R', '4'};
+constexpr std::array<std::uint8_t, 4> KEY_SPAKE2_CONFIRMATION_MAGIC = {'R', 'K', 'A', '4'};
 constexpr std::array<std::uint8_t, 26> KEY_COMMIT_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
 	'k', 'e', 'y', '-', 'c', 'o', 'm', 'm', 'i', 't', '-', 'v', '2'
@@ -57,6 +64,10 @@ constexpr std::array<std::uint8_t, 27> KEY_CONFIRM_LABEL = {
 constexpr std::array<std::uint8_t, 28> KEY_IDENTITY_LABEL = {
 	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
 	'k', 'e', 'y', '-', 'i', 'd', 'e', 'n', 't', 'i', 't', 'y', '-', 'v', '2'
+};
+constexpr std::array<std::uint8_t, 29> KEY_SPAKE2_SECRET_LABEL = {
+	'g', 'o', 'g', 'o', 'g', 'o', 'f', 'l', 'o', 'w', 'e', 'r', '-',
+	's', 'p', 'a', 'k', 'e', '2', '-', 's', 'e', 'c', 'r', 'e', 't', '-', 'v', '4'
 };
 
 void WriteUint16(std::uint16_t value, std::uint8_t *destination)
@@ -160,15 +171,23 @@ remote::RDSDataEndpointRole PeerRole(remote::RDSDataEndpointRole role)
 bool HasMessageHeader(
 	const std::vector<std::uint8_t> &message,
 	const std::array<std::uint8_t, 4> &magic,
+	std::uint8_t expectedVersion,
 	std::size_t expectedSize,
 	remote::RDSDataEndpointRole expectedRole,
 	std::uint16_t expectedEpoch)
 {
 	return message.size() == expectedSize
 		&& std::equal(magic.begin(), magic.end(), message.begin())
-		&& message[4] == KEY_EXCHANGE_VERSION
+		&& message[4] == expectedVersion
 		&& message[5] == static_cast<std::uint8_t>(expectedRole)
 		&& ReadUint16(message.data() + 6) == expectedEpoch;
+}
+
+remote::RDSSpake2Role Spake2RoleForEndpoint(remote::RDSDataEndpointRole role)
+{
+	return role == remote::RDSDataEndpointRole::ServerDataEndpointRole
+		? remote::RDSSpake2Role::ServerSpake2Role
+		: remote::RDSSpake2Role::ClientSpake2Role;
 }
 
 std::vector<std::uint8_t> BuildProtocolContext(
@@ -280,6 +299,7 @@ private:
 		std::vector<std::uint8_t> *message) const;
 	RDSKeyExchangeResult verifyConfirmation(
 		const std::vector<std::uint8_t> &message) const;
+	std::uint8_t protocolVersion() const;
 	void fail();
 
 	RDSKeyExchangeState m_state;
@@ -288,11 +308,17 @@ private:
 	std::uint16_t m_keyEpoch;
 	RDSAlgorithmHandle m_algorithm;
 	RDSKeyHandle m_localKey;
+	bool m_useSpake2;
+	RDSSpake2Scalar m_spake2PasswordScalar;
+	RDSSpake2Scalar m_spake2EphemeralScalar;
+	RDSSpake2Point m_spake2LocalShare;
 	std::vector<std::uint8_t> m_localReveal;
 	RDSSha256Digest m_peerCommitment;
 	bool m_hasPeerCommitment;
 	RDSSha256Digest m_transcriptHash;
 	RDSSha256Digest m_confirmationKey;
+	RDSSha256Digest m_spake2ClientConfirmation;
+	RDSSha256Digest m_spake2ServerConfirmation;
 	RDSSha256Digest m_accessBinding;
 	RDSAeadKeyMaterial m_keyMaterial;
 	std::wstring m_peerIdentityFingerprint;
@@ -307,11 +333,17 @@ RDSKeyExchange::RDSKeyExchangeData::RDSKeyExchangeData()
 	, m_keyEpoch(0)
 	, m_algorithm()
 	, m_localKey()
+	, m_useSpake2(false)
+	, m_spake2PasswordScalar()
+	, m_spake2EphemeralScalar()
+	, m_spake2LocalShare()
 	, m_localReveal()
 	, m_peerCommitment()
 	, m_hasPeerCommitment(false)
 	, m_transcriptHash()
 	, m_confirmationKey()
+	, m_spake2ClientConfirmation()
+	, m_spake2ServerConfirmation()
 	, m_accessBinding()
 	, m_keyMaterial()
 	, m_peerIdentityFingerprint()
@@ -323,7 +355,16 @@ RDSKeyExchange::RDSKeyExchangeData::RDSKeyExchangeData()
 RDSKeyExchange::RDSKeyExchangeData::~RDSKeyExchangeData()
 {
 	ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
+	ClearSensitiveBytes(m_spake2ClientConfirmation.data(), m_spake2ClientConfirmation.size());
+	ClearSensitiveBytes(m_spake2ServerConfirmation.data(), m_spake2ServerConfirmation.size());
 	ClearSensitiveBytes(m_accessBinding.data(), m_accessBinding.size());
+	ClearSensitiveBytes(m_spake2PasswordScalar.data(), m_spake2PasswordScalar.size());
+	ClearSensitiveBytes(m_spake2EphemeralScalar.data(), m_spake2EphemeralScalar.size());
+}
+
+std::uint8_t RDSKeyExchange::RDSKeyExchangeData::protocolVersion() const
+{
+	return m_useSpake2 ? KEY_EXCHANGE_SPAKE2_VERSION : KEY_EXCHANGE_VERSION;
 }
 
 RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
@@ -344,8 +385,22 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
 	m_offer = offer;
 	m_keyEpoch = keyEpoch;
 	m_accessBinding = accessBinding;
+	m_useSpake2 = accessBinding != RDSSha256Digest{};
 
-	if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+	if (m_useSpake2)
+	{
+		if (!DeriveSpake2PasswordScalar(m_accessBinding, &m_spake2PasswordScalar)
+			|| !GenerateSpake2Share(
+				Spake2RoleForEndpoint(m_offer.role),
+				m_spake2PasswordScalar,
+				&m_spake2EphemeralScalar,
+				&m_spake2LocalShare))
+		{
+			fail();
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+	}
+	else if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
 		&m_algorithm.value,
 		BCRYPT_ECDH_P256_ALGORITHM,
 		nullptr,
@@ -375,9 +430,10 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::initialize(
 		fail();
 		return commitmentResult;
 	}
+	const auto &commitMagic = m_useSpake2 ? KEY_SPAKE2_COMMIT_MAGIC : KEY_COMMIT_MAGIC;
 	commitMessage->assign(KEY_EXCHANGE_COMMIT_SIZE, 0);
-	std::copy(KEY_COMMIT_MAGIC.begin(), KEY_COMMIT_MAGIC.end(), commitMessage->begin());
-	(*commitMessage)[4] = KEY_EXCHANGE_VERSION;
+	std::copy(commitMagic.begin(), commitMagic.end(), commitMessage->begin());
+	(*commitMessage)[4] = protocolVersion();
 	(*commitMessage)[5] = static_cast<std::uint8_t>(m_offer.role);
 	WriteUint16(m_keyEpoch, commitMessage->data() + 6);
 	std::copy(commitment.begin(), commitment.end(), commitMessage->begin() + 8);
@@ -396,44 +452,51 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::generateLocalReveal()
 	if (!GenerateNonce(&nonce))
 		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
 
-	ULONG blobSize = 0;
-	if (!BCRYPT_SUCCESS(BCryptExportKey(
-		m_localKey.value,
-		nullptr,
-		BCRYPT_ECCPUBLIC_BLOB,
-		nullptr,
-		0,
-		&blobSize,
-		0))
-		|| blobSize != sizeof(BCRYPT_ECCKEY_BLOB) + 64U)
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-	std::vector<std::uint8_t> publicBlob(blobSize);
-	if (!BCRYPT_SUCCESS(BCryptExportKey(
-		m_localKey.value,
-		nullptr,
-		BCRYPT_ECCPUBLIC_BLOB,
-		publicBlob.data(),
-		static_cast<ULONG>(publicBlob.size()),
-		&blobSize,
-		0)))
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-	BCRYPT_ECCKEY_BLOB blobHeader = {};
-	std::memcpy(&blobHeader, publicBlob.data(), sizeof(blobHeader));
-	if (blobHeader.dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC
-		|| blobHeader.cbKey != 32U)
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-
+	const auto &revealMagic = m_useSpake2 ? KEY_SPAKE2_REVEAL_MAGIC : KEY_REVEAL_MAGIC;
 	m_localReveal.assign(KEY_EXCHANGE_REVEAL_SIZE, 0);
-	std::copy(KEY_REVEAL_MAGIC.begin(), KEY_REVEAL_MAGIC.end(), m_localReveal.begin());
-	m_localReveal[4] = KEY_EXCHANGE_VERSION;
+	std::copy(revealMagic.begin(), revealMagic.end(), m_localReveal.begin());
+	m_localReveal[4] = protocolVersion();
 	m_localReveal[5] = static_cast<std::uint8_t>(m_offer.role);
 	WriteUint16(m_keyEpoch, m_localReveal.data() + 6);
 	std::copy(nonce.begin(), nonce.end(), m_localReveal.begin() + 8);
-	m_localReveal[40] = 0x04U;
-	std::copy(
-		publicBlob.begin() + sizeof(BCRYPT_ECCKEY_BLOB),
-		publicBlob.end(),
-		m_localReveal.begin() + 41);
+	if (m_useSpake2)
+	{
+		std::copy(m_spake2LocalShare.begin(), m_spake2LocalShare.end(), m_localReveal.begin() + 40);
+	}
+	else
+	{
+		ULONG blobSize = 0;
+		if (!BCRYPT_SUCCESS(BCryptExportKey(
+			m_localKey.value,
+			nullptr,
+			BCRYPT_ECCPUBLIC_BLOB,
+			nullptr,
+			0,
+			&blobSize,
+			0))
+			|| blobSize != sizeof(BCRYPT_ECCKEY_BLOB) + 64U)
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		std::vector<std::uint8_t> publicBlob(blobSize);
+		if (!BCRYPT_SUCCESS(BCryptExportKey(
+			m_localKey.value,
+			nullptr,
+			BCRYPT_ECCPUBLIC_BLOB,
+			publicBlob.data(),
+			static_cast<ULONG>(publicBlob.size()),
+			&blobSize,
+			0)))
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		BCRYPT_ECCKEY_BLOB blobHeader = {};
+		std::memcpy(&blobHeader, publicBlob.data(), sizeof(blobHeader));
+		if (blobHeader.dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC
+			|| blobHeader.cbKey != 32U)
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		m_localReveal[40] = 0x04U;
+		std::copy(
+			publicBlob.begin() + sizeof(BCRYPT_ECCKEY_BLOB),
+			publicBlob.end(),
+			m_localReveal.begin() + 41);
+	}
 	RDSDeviceIdentityPublicKey identityPublicKey{};
 	if (LoadDeviceIdentityPublicKey(&identityPublicKey)
 		!= RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
@@ -494,15 +557,45 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::receiveCommit(
 {
 	if (m_state != RDSKeyExchangeState::WaitingForCommitKeyExchangeState)
 		return RDSKeyExchangeResult::InvalidStateKeyExchangeResult;
-	if (revealMessage == nullptr || !HasMessageHeader(
+	if (revealMessage == nullptr)
+	{
+		fail();
+		return RDSKeyExchangeResult::InvalidMessageKeyExchangeResult;
+	}
+	if (!HasMessageHeader(
 		commitMessage,
-		KEY_COMMIT_MAGIC,
+		m_useSpake2 ? KEY_SPAKE2_COMMIT_MAGIC : KEY_COMMIT_MAGIC,
+		protocolVersion(),
 		KEY_EXCHANGE_COMMIT_SIZE,
 		PeerRole(m_offer.role),
 		m_keyEpoch))
 	{
+		const bool peerUsesLegacyV2 = HasMessageHeader(
+			commitMessage,
+			KEY_COMMIT_MAGIC,
+			KEY_EXCHANGE_VERSION,
+			KEY_EXCHANGE_COMMIT_SIZE,
+			PeerRole(m_offer.role),
+			m_keyEpoch);
+		const bool peerUsesLegacyV3 = HasMessageHeader(
+			commitMessage,
+			KEY_LEGACY_SPAKE2_COMMIT_MAGIC,
+			KEY_EXCHANGE_LEGACY_SPAKE2_VERSION,
+			KEY_EXCHANGE_COMMIT_SIZE,
+			PeerRole(m_offer.role),
+			m_keyEpoch);
+		const bool peerUsesSpake2V4 = HasMessageHeader(
+			commitMessage,
+			KEY_SPAKE2_COMMIT_MAGIC,
+			KEY_EXCHANGE_SPAKE2_VERSION,
+			KEY_EXCHANGE_COMMIT_SIZE,
+			PeerRole(m_offer.role),
+			m_keyEpoch);
+		const bool peerUsesOtherProtocolVersion = peerUsesLegacyV2 || peerUsesLegacyV3 || peerUsesSpake2V4;
 		fail();
-		return RDSKeyExchangeResult::InvalidMessageKeyExchangeResult;
+		return peerUsesOtherProtocolVersion
+			? RDSKeyExchangeResult::IncompatibleVersionKeyExchangeResult
+			: RDSKeyExchangeResult::InvalidMessageKeyExchangeResult;
 	}
 	std::copy(
 		commitMessage.begin() + 8,
@@ -523,7 +616,8 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::receiveReveal(
 	if (authenticationCode == nullptr || !m_hasPeerCommitment
 		|| !HasMessageHeader(
 			revealMessage,
-			KEY_REVEAL_MAGIC,
+			m_useSpake2 ? KEY_SPAKE2_REVEAL_MAGIC : KEY_REVEAL_MAGIC,
+			protocolVersion(),
 			KEY_EXCHANGE_REVEAL_SIZE,
 			PeerRole(m_offer.role),
 			m_keyEpoch)
@@ -598,76 +692,158 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::deriveSecrets(
 	const std::vector<std::uint8_t> &peerReveal,
 	std::wstring *authenticationCode)
 {
-	BCRYPT_ECCKEY_BLOB blobHeader = {};
-	blobHeader.dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
-	blobHeader.cbKey = 32U;
-	std::vector<std::uint8_t> publicBlob(sizeof(blobHeader) + 64U);
-	std::memcpy(publicBlob.data(), &blobHeader, sizeof(blobHeader));
-	std::copy(
-		peerReveal.begin() + 41,
-		peerReveal.begin() + KEY_EXCHANGE_EPHEMERAL_REVEAL_SIZE,
-		publicBlob.begin() + sizeof(blobHeader));
-	RDSKeyHandle peerKey;
-	if (!BCRYPT_SUCCESS(BCryptImportKeyPair(
-		m_algorithm.value,
-		nullptr,
-		BCRYPT_ECCPUBLIC_BLOB,
-		&peerKey.value,
-		publicBlob.data(),
-		static_cast<ULONG>(publicBlob.size()),
-		0)))
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-	RDSSecretHandle sharedSecretHandle;
-	if (!BCRYPT_SUCCESS(BCryptSecretAgreement(
-		m_localKey.value,
-		peerKey.value,
-		&sharedSecretHandle.value,
-		0)))
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-
-	wchar_t hashAlgorithm[] = BCRYPT_SHA256_ALGORITHM;
-	BCryptBuffer hashBuffer = {};
-	hashBuffer.cbBuffer = sizeof(hashAlgorithm);
-	hashBuffer.BufferType = KDF_HASH_ALGORITHM;
-	hashBuffer.pvBuffer = hashAlgorithm;
-	BCryptBufferDesc hashParameters = {};
-	hashParameters.ulVersion = BCRYPTBUFFER_VERSION;
-	hashParameters.cBuffers = 1;
-	hashParameters.pBuffers = &hashBuffer;
 	RDSSha256Digest sharedSecret{};
-	ULONG derivedSize = 0;
-	if (!BCRYPT_SUCCESS(BCryptDeriveKey(
-		sharedSecretHandle.value,
-		BCRYPT_KDF_HASH,
-		&hashParameters,
-		sharedSecret.data(),
-		static_cast<ULONG>(sharedSecret.size()),
-		&derivedSize,
-		0))
-		|| derivedSize != sharedSecret.size())
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-
 	std::vector<std::uint8_t> transcript = BuildProtocolContext(
 		KEY_TRANSCRIPT_LABEL.data(),
 		KEY_TRANSCRIPT_LABEL.size(),
 		m_sessionId,
 		m_offer,
 		m_keyEpoch);
-	if (m_offer.role == RDSDataEndpointRole::ServerDataEndpointRole)
+	const std::vector<std::uint8_t> &serverReveal =
+		m_offer.role == RDSDataEndpointRole::ServerDataEndpointRole ? m_localReveal : peerReveal;
+	const std::vector<std::uint8_t> &clientReveal =
+		m_offer.role == RDSDataEndpointRole::ServerDataEndpointRole ? peerReveal : m_localReveal;
+	transcript.insert(transcript.end(), serverReveal.begin(), serverReveal.end());
+	transcript.insert(transcript.end(), clientReveal.begin(), clientReveal.end());
+
+	if (m_useSpake2)
 	{
-		transcript.insert(transcript.end(), m_localReveal.begin(), m_localReveal.end());
-		transcript.insert(transcript.end(), peerReveal.begin(), peerReveal.end());
+		RDSSpake2Point peerBlindedShare{};
+		std::copy_n(peerReveal.begin() + 40, peerBlindedShare.size(), peerBlindedShare.begin());
+		RDSSpake2Point spake2SharedPoint{};
+		const bool computed = ComputeSpake2SharedPoint(
+			Spake2RoleForEndpoint(m_offer.role),
+			m_spake2EphemeralScalar,
+			m_spake2PasswordScalar,
+			peerBlindedShare,
+			&spake2SharedPoint);
+		ClearSensitiveBytes(m_spake2EphemeralScalar.data(), m_spake2EphemeralScalar.size());
+		if (!computed)
+		{
+			ClearSensitiveBytes(m_spake2PasswordScalar.data(), m_spake2PasswordScalar.size());
+			ClearSensitiveBytes(transcript.data(), transcript.size());
+			return RDSKeyExchangeResult::AuthenticationFailedKeyExchangeResult;
+		}
+		RDSSpake2Point shareA{};
+		RDSSpake2Point shareB{};
+		std::copy_n(clientReveal.begin() + 40, shareA.size(), shareA.begin());
+		std::copy_n(serverReveal.begin() + 40, shareB.size(), shareB.begin());
+
+		// RFC 9382 Section 3.3 / 3.4 / 4 key schedule with device identity public keys as A/B and full signed context as AAD.
+		RDSSpake2KeySchedule schedule{};
+		const bool scheduled = DeriveSpake2KeySchedule(
+			clientReveal.data() + KEY_EXCHANGE_IDENTITY_KEY_OFFSET,
+			DEVICE_IDENTITY_PUBLIC_KEY_SIZE,
+			serverReveal.data() + KEY_EXCHANGE_IDENTITY_KEY_OFFSET,
+			DEVICE_IDENTITY_PUBLIC_KEY_SIZE,
+			shareA,
+			shareB,
+			spake2SharedPoint,
+			m_spake2PasswordScalar,
+			transcript.data(),
+			transcript.size(),
+			&schedule);
+		ClearSensitiveBytes(spake2SharedPoint.data(), spake2SharedPoint.size());
+		ClearSensitiveBytes(m_spake2PasswordScalar.data(), m_spake2PasswordScalar.size());
+		if (!scheduled)
+		{
+			ClearSensitiveBytes(transcript.data(), transcript.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+		m_spake2ClientConfirmation = schedule.clientConfirmation;
+		m_spake2ServerConfirmation = schedule.serverConfirmation;
+		// RFC 9382 §3.4 / §4 key isolation: m_transcriptHash commits ONLY to public context + reveals,
+		// never to Ka (which is strictly confined to KcA/KcB confirmation key derivation).
+		const RDSCryptoHashResult transcriptHashResult = ComputeSha256(
+			transcript.data(), transcript.size(), &m_transcriptHash);
+		ClearSensitiveBytes(transcript.data(), transcript.size());
+		if (transcriptHashResult != RDSCryptoHashResult::SuccessCryptoHashResult)
+		{
+			schedule.clear();
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+		const RDSHkdfResult rootResult = DeriveHkdfSha256(
+			schedule.encryptionKey.data(),
+			schedule.encryptionKey.size(),
+			m_transcriptHash.data(),
+			m_transcriptHash.size(),
+			KEY_SPAKE2_SECRET_LABEL.data(),
+			KEY_SPAKE2_SECRET_LABEL.size(),
+			sharedSecret.data(),
+			sharedSecret.size());
+		schedule.clear();
+		if (rootResult != RDSHkdfResult::SuccessHkdfResult)
+		{
+			ClearSensitiveBytes(sharedSecret.data(), sharedSecret.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
 	}
 	else
 	{
-		transcript.insert(transcript.end(), peerReveal.begin(), peerReveal.end());
-		transcript.insert(transcript.end(), m_localReveal.begin(), m_localReveal.end());
-	}
-	if (ComputeSha256(transcript.data(), transcript.size(), &m_transcriptHash)
-		!= RDSCryptoHashResult::SuccessCryptoHashResult)
-	{
-		ClearSensitiveBytes(sharedSecret.data(), sharedSecret.size());
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		BCRYPT_ECCKEY_BLOB blobHeader = {};
+		blobHeader.dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
+		blobHeader.cbKey = 32U;
+		std::vector<std::uint8_t> publicBlob(sizeof(blobHeader) + 64U);
+		std::memcpy(publicBlob.data(), &blobHeader, sizeof(blobHeader));
+		std::copy(
+			peerReveal.begin() + 41,
+			peerReveal.begin() + KEY_EXCHANGE_EPHEMERAL_REVEAL_SIZE,
+			publicBlob.begin() + sizeof(blobHeader));
+		RDSKeyHandle peerKey;
+		if (!BCRYPT_SUCCESS(BCryptImportKeyPair(
+			m_algorithm.value,
+			nullptr,
+			BCRYPT_ECCPUBLIC_BLOB,
+			&peerKey.value,
+			publicBlob.data(),
+			static_cast<ULONG>(publicBlob.size()),
+			0)))
+		{
+			ClearSensitiveBytes(transcript.data(), transcript.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+		RDSSecretHandle sharedSecretHandle;
+		if (!BCRYPT_SUCCESS(BCryptSecretAgreement(
+			m_localKey.value,
+			peerKey.value,
+			&sharedSecretHandle.value,
+			0)))
+		{
+			ClearSensitiveBytes(transcript.data(), transcript.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+
+		wchar_t hashAlgorithm[] = BCRYPT_SHA256_ALGORITHM;
+		BCryptBuffer hashBuffer = {};
+		hashBuffer.cbBuffer = sizeof(hashAlgorithm);
+		hashBuffer.BufferType = KDF_HASH_ALGORITHM;
+		hashBuffer.pvBuffer = hashAlgorithm;
+		BCryptBufferDesc hashParameters = {};
+		hashParameters.ulVersion = BCRYPTBUFFER_VERSION;
+		hashParameters.cBuffers = 1;
+		hashParameters.pBuffers = &hashBuffer;
+		ULONG derivedSize = 0;
+		if (!BCRYPT_SUCCESS(BCryptDeriveKey(
+			sharedSecretHandle.value,
+			BCRYPT_KDF_HASH,
+			&hashParameters,
+			sharedSecret.data(),
+			static_cast<ULONG>(sharedSecret.size()),
+			&derivedSize,
+			0))
+			|| derivedSize != sharedSecret.size())
+		{
+			ClearSensitiveBytes(transcript.data(), transcript.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
+		const RDSCryptoHashResult transcriptHashResult = ComputeSha256(
+			transcript.data(), transcript.size(), &m_transcriptHash);
+		ClearSensitiveBytes(transcript.data(), transcript.size());
+		if (transcriptHashResult != RDSCryptoHashResult::SuccessCryptoHashResult)
+		{
+			ClearSensitiveBytes(sharedSecret.data(), sharedSecret.size());
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+		}
 	}
 
 	const RDSAeadResult keyResult = DeriveAeadKeyMaterial(
@@ -707,10 +883,13 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::deriveSecrets(
 	ClearSensitiveBytes(sharedSecret.data(), sharedSecret.size());
 	if (handshakeResult != RDSHkdfResult::SuccessHkdfResult)
 		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-	std::copy_n(
-		handshakeMaterial.data(),
-		m_confirmationKey.size(),
-		m_confirmationKey.data());
+	if (!m_useSpake2)
+	{
+		std::copy_n(
+			handshakeMaterial.data(),
+			m_confirmationKey.size(),
+			m_confirmationKey.data());
+	}
 	*authenticationCode = FormatAuthenticationCode(
 		handshakeMaterial.data() + m_confirmationKey.size());
 	ClearSensitiveBytes(handshakeMaterial.data(), handshakeMaterial.size());
@@ -724,42 +903,42 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::buildConfirmation(
 {
 	if (message == nullptr)
 		return RDSKeyExchangeResult::InvalidArgumentKeyExchangeResult;
-	std::vector<std::uint8_t> authenticatedData;
-	authenticatedData.reserve(
-		KEY_CONFIRM_LABEL.size() + m_transcriptHash.size() + 1U);
-	authenticatedData.insert(
-		authenticatedData.end(),
-		KEY_CONFIRM_LABEL.begin(),
-		KEY_CONFIRM_LABEL.end());
-	authenticatedData.insert(
-		authenticatedData.end(),
-		m_transcriptHash.begin(),
-		m_transcriptHash.end());
-	authenticatedData.push_back(static_cast<std::uint8_t>(role));
-	if (m_accessBinding != RDSSha256Digest{})
-	{
-		RDSSha256Digest accessProof{};
-		if (ComputeHmacSha256(m_accessBinding.data(), m_accessBinding.size(),
-			authenticatedData.data(), authenticatedData.size(), &accessProof)
-			!= RDSCryptoHashResult::SuccessCryptoHashResult)
-			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
-		authenticatedData.insert(authenticatedData.end(), accessProof.begin(), accessProof.end());
-		ClearSensitiveBytes(accessProof.data(), accessProof.size());
-	}
 	RDSSha256Digest mac{};
-	if (ComputeHmacSha256(
-		m_confirmationKey.data(),
-		m_confirmationKey.size(),
-		authenticatedData.data(),
-		authenticatedData.size(),
-		&mac) != RDSCryptoHashResult::SuccessCryptoHashResult)
-		return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+	if (m_useSpake2)
+	{
+		mac = role == RDSDataEndpointRole::ClientDataEndpointRole
+			? m_spake2ClientConfirmation
+			: m_spake2ServerConfirmation;
+	}
+	else
+	{
+		std::vector<std::uint8_t> authenticatedData;
+		authenticatedData.reserve(
+			KEY_CONFIRM_LABEL.size() + m_transcriptHash.size() + 1U);
+		authenticatedData.insert(
+			authenticatedData.end(),
+			KEY_CONFIRM_LABEL.begin(),
+			KEY_CONFIRM_LABEL.end());
+		authenticatedData.insert(
+			authenticatedData.end(),
+			m_transcriptHash.begin(),
+			m_transcriptHash.end());
+		authenticatedData.push_back(static_cast<std::uint8_t>(role));
+		if (ComputeHmacSha256(
+			m_confirmationKey.data(),
+			m_confirmationKey.size(),
+			authenticatedData.data(),
+			authenticatedData.size(),
+			&mac) != RDSCryptoHashResult::SuccessCryptoHashResult)
+			return RDSKeyExchangeResult::CryptoProviderErrorKeyExchangeResult;
+	}
+	const auto &confirmationMagic = m_useSpake2 ? KEY_SPAKE2_CONFIRMATION_MAGIC : KEY_CONFIRMATION_MAGIC;
 	message->assign(KEY_EXCHANGE_CONFIRMATION_SIZE, 0);
 	std::copy(
-		KEY_CONFIRMATION_MAGIC.begin(),
-		KEY_CONFIRMATION_MAGIC.end(),
+		confirmationMagic.begin(),
+		confirmationMagic.end(),
 		message->begin());
-	(*message)[4] = KEY_EXCHANGE_VERSION;
+	(*message)[4] = protocolVersion();
 	(*message)[5] = static_cast<std::uint8_t>(role);
 	WriteUint16(m_keyEpoch, message->data() + 6);
 	std::copy(mac.begin(), mac.end(), message->begin() + 8);
@@ -776,6 +955,8 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::confirmAuthenticationCo
 	{
 		m_keyMaterial.clear();
 		ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
+		ClearSensitiveBytes(m_spake2ClientConfirmation.data(), m_spake2ClientConfirmation.size());
+		ClearSensitiveBytes(m_spake2ServerConfirmation.data(), m_spake2ServerConfirmation.size());
 		m_state = RDSKeyExchangeState::RejectedKeyExchangeState;
 		return RDSKeyExchangeResult::SuccessKeyExchangeResult;
 	}
@@ -799,7 +980,8 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::verifyConfirmation(
 {
 	if (!HasMessageHeader(
 		message,
-		KEY_CONFIRMATION_MAGIC,
+		m_useSpake2 ? KEY_SPAKE2_CONFIRMATION_MAGIC : KEY_CONFIRMATION_MAGIC,
+		protocolVersion(),
 		KEY_EXCHANGE_CONFIRMATION_SIZE,
 		PeerRole(m_offer.role),
 		m_keyEpoch))
@@ -856,6 +1038,8 @@ RDSKeyExchangeResult RDSKeyExchange::RDSKeyExchangeData::takeKeyMaterial(
 		return RDSKeyExchangeResult::InvalidStateKeyExchangeResult;
 	*keyMaterial = std::move(m_keyMaterial);
 	ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
+	ClearSensitiveBytes(m_spake2ClientConfirmation.data(), m_spake2ClientConfirmation.size());
+	ClearSensitiveBytes(m_spake2ServerConfirmation.data(), m_spake2ServerConfirmation.size());
 	m_state = RDSKeyExchangeState::KeyMaterialTakenKeyExchangeState;
 	return RDSKeyExchangeResult::SuccessKeyExchangeResult;
 }
@@ -866,6 +1050,10 @@ void RDSKeyExchange::RDSKeyExchangeData::fail()
 	m_keyMaterial.clear();
 	m_peerIdentityFingerprint.clear();
 	ClearSensitiveBytes(m_confirmationKey.data(), m_confirmationKey.size());
+	ClearSensitiveBytes(m_spake2ClientConfirmation.data(), m_spake2ClientConfirmation.size());
+	ClearSensitiveBytes(m_spake2ServerConfirmation.data(), m_spake2ServerConfirmation.size());
+	ClearSensitiveBytes(m_spake2PasswordScalar.data(), m_spake2PasswordScalar.size());
+	ClearSensitiveBytes(m_spake2EphemeralScalar.data(), m_spake2EphemeralScalar.size());
 	m_state = RDSKeyExchangeState::FailedKeyExchangeState;
 }
 

@@ -87,6 +87,10 @@ public:
 	virtual RDSConnectionCounters kcpCounters() const override;
 	virtual HWND viewerSurface() const override;
 	virtual bool isWhiteboardOpening() const override;
+	virtual long viewerColorDepth() const override;
+	virtual bool isRemoteWallpaperHidden() const override;
+	virtual RDSViewerCursorMode cursorMode() const override;
+	virtual bool isDotCursorEnabled() const override;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
@@ -108,9 +112,13 @@ private:
 	HRESULT completeKeyExchange(std::wstring *status);
 	HRESULT recoverTransport(RDSTransportFailureReason reason, std::wstring *status);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
+	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
 	HRESULT performWhiteboardAction(RDSApplicationAction action, std::wstring *status);
 	void closeWhiteboard();
+	void resetDisplayOptionState();
+	void syncHostCursorVisibility(bool resetAttempts);
 	void notifyWhiteboardState();
+	void notifyViewerOptionsState();
 
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
@@ -129,6 +137,15 @@ private:
 	RDSWhiteboardOverlay m_whiteboard;
 	std::chrono::steady_clock::time_point m_whiteboardDeadline{};
 	bool m_whiteboardChannelReady = false;
+	bool m_displayOptionsChannelReady = false;
+	bool m_remoteWallpaperHidden = false;
+	bool m_remoteWallpaperPending = false;
+	std::chrono::steady_clock::time_point m_remoteWallpaperDeadline{};
+	long m_displayQualityLevel = 32;
+	bool m_displayQualityPending = false;
+	std::chrono::steady_clock::time_point m_displayQualityDeadline{};
+	std::chrono::steady_clock::time_point m_hostCursorSyncRetryAt{};
+	unsigned int m_hostCursorSyncAttempts = 0;
 	bool m_loopback;
 	std::unique_ptr<RDSLoopbackBridge> m_bridge;
 	std::unique_ptr<RDSKcpUdpSession> m_kcpSession;

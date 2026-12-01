@@ -17,10 +17,18 @@
 #include <cstdint>
 #include <string>
 
+#include "remote/rdp_display_options_channel.h"
 #include "remote/rdp_whiteboard_channel.h"
 
 namespace remote
 {
+enum class RDSDisplayQualityMode
+{
+	Fast = 0,
+	Balanced = 1,
+	Crisp = 2
+};
+
 class RDSSharingProbe
 {
 public:
@@ -49,22 +57,55 @@ public:
 	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
 	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
 	bool isWhiteboardAttendee(long attendee) const;
+	void resetWhiteboardAttendee();
+	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive);
+	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
+	bool isDisplayOptionsAttendee(long attendee) const;
+	void resetDisplayOptionsAttendee();
+	HRESULT setWallpaperHidden(bool hidden);
+	bool isWallpaperHidden() const;
+	HRESULT setHostCursorHidden(bool hidden);
+	bool isHostCursorHidden() const;
+	HRESULT setDisplayQualityMode(RDSDisplayQualityMode mode);
+	RDSDisplayQualityMode displayQualityMode() const;
 	HRESULT updateCapturePacing(std::uint64_t queuedMilliseconds);
+	void syncHostCursorShape();
 	void close();
 	bool isOpen() const;
 
 private:
 	RDSSharingProbe(const RDSSharingProbe &) = delete;
 	RDSSharingProbe &operator=(const RDSSharingProbe &) = delete;
+	void suppressWindowAnimations();
+	void restoreWindowAnimations();
+	void restoreDesktopEffects();
 
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
+	RDSDisplayQualityMode m_qualityMode;
 	long m_captureIntervalMs;
 	bool m_capturePacingSupported;
 	std::chrono::steady_clock::time_point m_lastCapturePressure;
 	RDSRdpWhiteboardChannel m_whiteboardChannel;
 	long m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
+	RDSRdpDisplayOptionsChannel m_displayOptionsChannel;
+	long m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+	bool m_hasSentHostCursor = false;
+	RDSDisplayOptionOperation m_lastSentHostCursor = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
+	ANIMATIONINFO m_savedAnimation{};
+	bool m_savedAnimationValid = false;
+	BOOL m_savedClientAreaAnimation = FALSE;
+	bool m_savedClientAreaAnimationValid = false;
+	BOOL m_savedDragFullWindows = FALSE;
+	bool m_savedDragFullWindowsValid = false;
+	BOOL m_savedMenuAnimation = FALSE;
+	bool m_savedMenuAnimationValid = false;
+	std::wstring m_savedWallpaper;
+	bool m_savedWallpaperWasSolid = false;
+	bool m_wallpaperUsedCom = false;
+	bool m_wallpaperHidden = false;
+	bool m_hostCursorHidden = false;
 };
 }
 

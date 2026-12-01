@@ -4,9 +4,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"net"
 	"time"
 )
+
+var ErrRebindRateLimited = errors.New("rebind rate limited")
 
 const rebindWindow = 5 * time.Second
 
@@ -71,6 +74,16 @@ func buildRebindPacket(credential BindingCredential, kind PacketType, nonce [hel
 // CompleteRebind accepts one proof from the challenged address within five seconds.
 // Revocation and expiry invalidate pending proofs together with their owning route.
 func (registry *Registry) CompleteRebind(proof Envelope, address *net.UDPAddr) error {
+	return registry.CompleteRebindWithGate(proof, address, nil)
+}
+
+// CompleteRebindWithGate verifies route membership, cryptographic proof, and the pending
+// challenge before invoking allow (e.g. a per-route rate limiter) and committing the binding.
+func (registry *Registry) CompleteRebindWithGate(
+	proof Envelope,
+	address *net.UDPAddr,
+	allow func() bool,
+) error {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()
 	current := registry.routes[proof.RouteID]
@@ -91,6 +104,9 @@ func (registry *Registry) CompleteRebind(proof Envelope, address *net.UDPAddr) e
 	if !now.Before(pending.expires) || !sameUDPAddress(pending.address, address) ||
 		proof.Sequence != pending.sequence || !hmac.Equal(proof.Payload[1:1+helloNonceSize], pending.nonce[:]) {
 		return ErrInvalidCredential
+	}
+	if allow != nil && !allow() {
+		return ErrRebindRateLimited
 	}
 	binding.address = cloneUDPAddress(address)
 	binding.rebind = rebindChallenge{next: pending.next}

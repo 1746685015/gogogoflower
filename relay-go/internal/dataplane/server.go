@@ -7,6 +7,12 @@ import (
 	"log"
 	"net"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	udpReceiveBufferSize    = 4096
+	expiredRouteSweepPeriod = 30 * time.Second
 )
 
 type Statistics struct {
@@ -29,6 +35,7 @@ type Server struct {
 	dropped           atomic.Uint64
 	rateLimited       atomic.Uint64
 	rateLimiter       *routeRateLimiter
+	rebindLimiter     *routeRateLimiter
 	globalRateLimited atomic.Uint64
 	globalLimiter     *globalRateLimiter
 }
@@ -48,12 +55,26 @@ func NewServerWithConfig(registry *Registry, logger *log.Logger, config ServerCo
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	return &Server{
+	rebindConfig := ServerConfig{
+		MaximumPacketsPerSecond: 4,
+		MaximumBytesPerSecond:   8192,
+		PacketBurst:             8,
+		ByteBurst:               8192,
+		MaximumTrackedRoutes:    normalizedConfig.MaximumTrackedRoutes,
+		LimiterIdleTime:         normalizedConfig.LimiterIdleTime,
+	}
+	server := &Server{
 		registry:      registry,
 		logger:        logger,
 		rateLimiter:   newRouteRateLimiter(normalizedConfig),
+		rebindLimiter: newRouteRateLimiter(rebindConfig),
 		globalLimiter: newGlobalRateLimiter(normalizedConfig),
-	}, nil
+	}
+	registry.setOnRemove(func(routeID [16]byte) {
+		server.rateLimiter.delete(routeID)
+		server.rebindLimiter.delete(routeID)
+	})
+	return server, nil
 }
 
 func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error {
@@ -63,32 +84,63 @@ func (server *Server) Serve(ctx context.Context, connection *net.UDPConn) error 
 	stopContextClose := context.AfterFunc(ctx, func() {
 		_ = connection.Close()
 	})
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		ticker := time.NewTicker(expiredRouteSweepPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				server.registry.RemoveExpired()
+			}
+		}
+	}()
 	server.serving.Store(true)
 	defer func() {
 		server.serving.Store(false)
 		if stopContextClose() {
 			_ = connection.Close()
 		}
+		<-sweepDone
 	}()
 
 	server.logger.Printf("data plane listening on %s", connection.LocalAddr())
-	buffer := make([]byte, MaximumDatagramSize+1)
+	buffer := make([]byte, udpReceiveBufferSize)
+	consecutiveErrors := 0
 	for {
 		read, source, err := connection.ReadFromUDP(buffer)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			return err
+			// Transient UDP errors (ICMP Port Unreachable / oversized datagrams) must
+			// never terminate the shared dataplane for all active sessions.
+			server.dropped.Add(1)
+			consecutiveErrors++
+			if consecutiveErrors == 1 || consecutiveErrors%100 == 0 {
+				server.logger.Printf("transient UDP read error (continuing): %v", err)
+			}
+			if consecutiveErrors >= 100 {
+				timer := time.NewTimer(5 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+			}
+			continue
 		}
+		consecutiveErrors = 0
 		server.received.Add(1)
 		if read > MaximumDatagramSize {
 			server.dropped.Add(1)
 			continue
 		}
-		packet := make([]byte, read)
-		copy(packet, buffer[:read])
-		server.handlePacket(connection, source, packet)
+		server.handlePacket(connection, source, buffer[:read])
 	}
 }
 
@@ -112,7 +164,7 @@ func (server *Server) Statistics() Statistics {
 }
 
 func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr, packet []byte) {
-	envelope, err := Decode(packet)
+	envelope, err := DecodeHeader(packet)
 	if err != nil {
 		server.dropped.Add(1)
 		return
@@ -121,7 +173,7 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 	case TypeDataHello:
 		state, err := server.registry.Bind(envelope, source)
 		if errors.Is(err, ErrAddressMismatch) {
-			if server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+			if server.rebindLimiter.allow(envelope.RouteID, len(packet)) {
 				if challenge, challengeErr := server.registry.BeginRebind(envelope, source); challengeErr == nil {
 					_, _ = connection.WriteToUDP(challenge, source)
 				}
@@ -143,8 +195,13 @@ func (server *Server) handlePacket(connection *net.UDPConn, source *net.UDPAddr,
 			server.sendReady(connection, envelope.RouteID, envelope.Sequence)
 		}
 	case TypeRebindProof:
-		if server.registry.CompleteRebind(envelope, source) != nil ||
-			!server.rateLimiter.allow(envelope.RouteID, len(packet)) {
+		err := server.registry.CompleteRebindWithGate(envelope, source, func() bool {
+			return server.rebindLimiter.allow(envelope.RouteID, len(packet))
+		})
+		if err != nil {
+			if errors.Is(err, ErrRebindRateLimited) {
+				server.rateLimited.Add(1)
+			}
 			server.dropped.Add(1)
 			return
 		}

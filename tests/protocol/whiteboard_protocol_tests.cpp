@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "remote/rdp_display_options_channel.h"
 #include "remote/rdp_whiteboard_channel.h"
 
 #include <iostream>
@@ -45,13 +46,41 @@ bool CheckProtocol()
 		&& DecodeWhiteboardMessage(L"1D", &decoded) && decoded.operation == RDSWhiteboardOperation::ClearWhiteboardOperation
 		&& DecodeWhiteboardMessage(L"1C", &decoded) && decoded.operation == RDSWhiteboardOperation::CloseWhiteboardOperation;
 }
+
+bool CheckDisplayOptionsProtocol()
+{
+	using namespace remote;
+	std::wstring encoded;
+	RDSDisplayOptionOperation decoded = RDSDisplayOptionOperation::RestoreWallpaperDisplayOption;
+	for (const auto op : {
+		RDSDisplayOptionOperation::RestoreWallpaperDisplayOption,
+		RDSDisplayOptionOperation::HideWallpaperDisplayOption,
+		RDSDisplayOptionOperation::WallpaperFailedDisplayOption,
+		RDSDisplayOptionOperation::QualityFastDisplayOption,
+		RDSDisplayOptionOperation::QualityBalancedDisplayOption,
+		RDSDisplayOptionOperation::QualityCrispDisplayOption})
+	{
+		if (!EncodeDisplayOptionMessage(op, &encoded)
+			|| !DecodeDisplayOptionMessage(encoded, &decoded)
+			|| decoded != op)
+		{
+			return false;
+		}
+	}
+	for (const auto *invalid : {L"", L"1W", L"2W1", L"1W2", L"1W10", L"1Q", L"1Q3", L"1Q01"})
+	{
+		if (DecodeDisplayOptionMessage(invalid, &decoded))
+			return false;
+	}
+	return true;
+}
 }
 
 int main()
 {
-	if (!CheckProtocol())
+	if (!CheckProtocol() || !CheckDisplayOptionsProtocol())
 	{
-		std::cerr << "Whiteboard message validation failed.\n";
+		std::cerr << "Whiteboard / display option message validation failed.\n";
 		return 1;
 	}
 	return 0;

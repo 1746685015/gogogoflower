@@ -1,5 +1,6 @@
 add_library(remote_common STATIC
 	src/com_apartment.cpp
+	src/rdp_display_options_channel.cpp
 	src/rdp_whiteboard_channel.cpp
 	src/scoped_bstr.cpp
 )
@@ -36,6 +37,7 @@ add_library(remote_relay STATIC
 	src/remote_file_browser.cpp
 	src/relay_connection.cpp
 	src/relay_protocol.cpp
+	src/spake2_p256.cpp
 	src/task_audit.cpp
 	src/task_protocol.cpp
 	src/tls_client_stream.cpp

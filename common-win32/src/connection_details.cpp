@@ -22,7 +22,7 @@ namespace
 constexpr int SAMPLE_WIDTH = 64;
 constexpr int SAMPLE_HEIGHT = 36;
 constexpr UINT_PTR DETAILS_TIMER = 1;
-constexpr UINT FRAME_SAMPLE_MS = 50;
+constexpr UINT FRAME_SAMPLE_MS = 16;
 constexpr UINT METRIC_PERIOD_MS = 1000;
 
 std::wstring LoadDetailsText(HINSTANCE instance, UINT id)

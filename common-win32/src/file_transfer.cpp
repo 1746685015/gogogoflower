@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,173 @@ bool FileExists(const std::wstring &path)
 		&& (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+bool RenameOpenHandleOnce(HANDLE handle, const std::wstring &destination, bool allowOverwrite)
+{
+	struct RDSFileRenameInfoEx
+	{
+		DWORD flags;
+		HANDLE rootDirectory;
+		DWORD fileNameLength;
+		wchar_t fileName[1];
+	};
+	constexpr auto FILE_RENAME_INFO_EX_CLASS = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+	constexpr DWORD RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001UL;
+	constexpr DWORD RENAME_FLAG_POSIX_SEMANTICS = 0x00000002UL;
+
+	if (handle == INVALID_HANDLE_VALUE || handle == nullptr || destination.empty()
+		|| destination.size() > (static_cast<std::size_t>((std::numeric_limits<DWORD>::max)()) / sizeof(wchar_t)) - 2U)
+	{
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return false;
+	}
+	const std::size_t nameBytes = destination.size() * sizeof(wchar_t);
+	const std::size_t infoBytes = offsetof(RDSFileRenameInfoEx, fileName) + nameBytes + sizeof(wchar_t);
+	std::vector<std::uint8_t> buffer(infoBytes, 0);
+	auto *info = reinterpret_cast<RDSFileRenameInfoEx *>(buffer.data());
+	info->flags = RENAME_FLAG_POSIX_SEMANTICS | (allowOverwrite ? RENAME_FLAG_REPLACE_IF_EXISTS : 0UL);
+	info->rootDirectory = nullptr;
+	info->fileNameLength = static_cast<DWORD>(nameBytes);
+	std::copy_n(destination.c_str(), destination.size() + 1U, info->fileName);
+	if (SetFileInformationByHandle(
+		handle,
+		FILE_RENAME_INFO_EX_CLASS,
+		info,
+		static_cast<DWORD>(buffer.size())) != FALSE)
+	{
+		return true;
+	}
+	const DWORD exError = GetLastError();
+	if (exError != ERROR_INVALID_PARAMETER
+		&& exError != ERROR_NOT_SUPPORTED
+		&& exError != ERROR_INVALID_FUNCTION)
+	{
+		SetLastError(exError);
+		return false;
+	}
+	// Fallback for Windows 7/8/early-10 or non-NTFS volumes: standard FileRenameInfo on the same open handle.
+	info->flags = allowOverwrite ? 1UL : 0UL;
+	return SetFileInformationByHandle(
+		handle,
+		FileRenameInfo,
+		info,
+		static_cast<DWORD>(buffer.size())) != FALSE;
+}
+
+bool RenameOpenHandleWithRetry(HANDLE handle, const std::wstring &destination, bool allowOverwrite)
+{
+	for (int attempt = 0; attempt < 5; ++attempt)
+	{
+		if (RenameOpenHandleOnce(handle, destination, allowOverwrite))
+			return true;
+		const DWORD error = GetLastError();
+		if (error != ERROR_SHARING_VIOLATION
+			&& (!allowOverwrite || error != ERROR_ACCESS_DENIED))
+		{
+			SetLastError(error);
+			return false;
+		}
+		Sleep(50);
+	}
+	return RenameOpenHandleOnce(handle, destination, allowOverwrite);
+}
+
+bool MarkOpenHandleForDelete(HANDLE handle, DWORD *errorCode)
+{
+	if (errorCode != nullptr)
+		*errorCode = ERROR_SUCCESS;
+	if (handle == INVALID_HANDLE_VALUE || handle == nullptr)
+	{
+		if (errorCode != nullptr)
+			*errorCode = ERROR_INVALID_HANDLE;
+		return false;
+	}
+	struct RDSFileDispositionInfoEx
+	{
+		DWORD flags;
+	};
+	constexpr auto FILE_DISPOSITION_INFO_EX_CLASS = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+	constexpr DWORD DISPOSITION_FLAG_DELETE = 0x00000001UL;
+	constexpr DWORD DISPOSITION_FLAG_POSIX_SEMANTICS = 0x00000002UL;
+	RDSFileDispositionInfoEx dispositionEx = { DISPOSITION_FLAG_DELETE | DISPOSITION_FLAG_POSIX_SEMANTICS };
+	if (SetFileInformationByHandle(
+		handle,
+		FILE_DISPOSITION_INFO_EX_CLASS,
+		&dispositionEx,
+		sizeof(dispositionEx)) != FALSE)
+	{
+		return true;
+	}
+	const DWORD exError = GetLastError();
+	if (exError == ERROR_INVALID_PARAMETER
+		|| exError == ERROR_NOT_SUPPORTED
+		|| exError == ERROR_INVALID_FUNCTION)
+	{
+		FILE_DISPOSITION_INFO disposition = {};
+		disposition.DeleteFile = TRUE;
+		if (SetFileInformationByHandle(
+			handle,
+			FileDispositionInfo,
+			&disposition,
+			sizeof(disposition)) != FALSE)
+		{
+			return true;
+		}
+		if (errorCode != nullptr)
+			*errorCode = GetLastError();
+		return false;
+	}
+	if (errorCode != nullptr)
+		*errorCode = exError;
+	return false;
+}
+
+bool TryPosixReplaceRename(const std::wstring &source, const std::wstring &destination)
+{
+	RDSScopedHandle sourceHandle(CreateFileW(
+		source.c_str(),
+		DELETE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_FLAG_OPEN_REPARSE_POINT,
+		nullptr));
+	if (sourceHandle.get() == INVALID_HANDLE_VALUE)
+		return false;
+	return RenameOpenHandleOnce(sourceHandle.get(), destination, true);
+}
+
+bool MoveFileWithRetry(const std::wstring &source, const std::wstring &destination, DWORD flags)
+{
+	for (int attempt = 0; attempt < 5; ++attempt)
+	{
+		if (MoveFileExW(source.c_str(), destination.c_str(), flags))
+			return true;
+		const DWORD error = GetLastError();
+		if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)
+		{
+			SetLastError(error);
+			return false;
+		}
+		if ((flags & MOVEFILE_REPLACE_EXISTING) != 0
+			&& TryPosixReplaceRename(source, destination))
+		{
+			return true;
+		}
+		Sleep(50);
+	}
+	if (MoveFileExW(source.c_str(), destination.c_str(), flags) != FALSE)
+		return true;
+	const DWORD error = GetLastError();
+	if ((flags & MOVEFILE_REPLACE_EXISTING) != 0
+		&& (error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED)
+		&& TryPosixReplaceRename(source, destination))
+	{
+		return true;
+	}
+	SetLastError(error);
+	return false;
+}
+
 bool WriteOfferMetadata(
 	const std::wstring &path,
 	const remote::RDSFileOffer &offer,
@@ -164,18 +332,19 @@ bool WriteOfferMetadata(
 	if (remote::EncodeFileOffer(offer, &payload)
 		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
 		return false;
+	const std::wstring tempPath = path + L".tmp";
 	RDSScopedHandle file(CreateFileW(
-		path.c_str(),
+		tempPath.c_str(),
 		GENERIC_WRITE,
 		0,
 		nullptr,
-		creation,
+		CREATE_ALWAYS,
 		FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
 		return false;
 	DWORD bytesWritten = 0;
-	return WriteFile(
+	const bool written = WriteFile(
 		file.get(),
 		payload.data(),
 		static_cast<DWORD>(payload.size()),
@@ -183,6 +352,22 @@ bool WriteOfferMetadata(
 		nullptr) != FALSE
 		&& bytesWritten == payload.size()
 		&& FlushFileBuffers(file.get()) != FALSE;
+	file.reset();
+	if (!written)
+	{
+		DeleteFileW(tempPath.c_str());
+		return false;
+	}
+	const DWORD moveFlags = MOVEFILE_WRITE_THROUGH
+		| (creation == CREATE_NEW ? 0U : MOVEFILE_REPLACE_EXISTING);
+	if (!MoveFileWithRetry(tempPath, path, moveFlags))
+	{
+		const DWORD error = GetLastError();
+		DeleteFileW(tempPath.c_str());
+		SetLastError(error);
+		return false;
+	}
+	return true;
 }
 
 bool OfferMetadataMatches(
@@ -407,11 +592,15 @@ public:
 	RDSFileSourceData()
 		: path()
 		, fileOffer()
+		, file()
+		, readMutex()
 	{
 	}
 
 	std::wstring path;
 	RDSFileOffer fileOffer;
+	RDSScopedHandle file;
+	mutable std::mutex readMutex;
 };
 
 RDSFileSource::RDSFileSource()
@@ -434,16 +623,41 @@ HRESULT RDSFileSource::open(const std::wstring &path, const std::atomic<bool> *c
 	offer.fileName = BaseName(path);
 	if (!IsSafeTransferFileName(offer.fileName))
 		return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
-	HRESULT result = ComputeFileSha256(path, cancelRequested, &offer.sha256, &offer.fileSize);
+	RDSScopedHandle handle(CreateFileW(
+		path.c_str(),
+		GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+		nullptr));
+	if (handle.get() == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+	LARGE_INTEGER size = {};
+	if (!GetFileSizeEx(handle.get(), &size))
+		return HRESULT_FROM_WIN32(GetLastError());
+	if (size.QuadPart < 0)
+		return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+	offer.fileSize = static_cast<std::uint64_t>(size.QuadPart);
+	HRESULT result = CopyAndHashFileRange(
+		handle.get(),
+		INVALID_HANDLE_VALUE,
+		offer.fileSize,
+		cancelRequested,
+		&offer.sha256);
 	if (FAILED(result))
 		return result;
+	std::lock_guard<std::mutex> lock(m_data->readMutex);
 	m_data->path = path;
 	m_data->fileOffer = offer;
+	m_data->file.reset(handle.release());
 	return S_OK;
 }
 
 void RDSFileSource::close()
 {
+	std::lock_guard<std::mutex> lock(m_data->readMutex);
+	m_data->file.reset();
 	m_data->path.clear();
 	m_data->fileOffer = RDSFileOffer();
 }
@@ -458,8 +672,11 @@ HRESULT RDSFileSource::readChunk(
 	std::size_t maximumBytes,
 	RDSFileChunk *chunk) const
 {
-	if (chunk == nullptr || m_data->path.empty() || maximumBytes == 0
+	if (chunk == nullptr || maximumBytes == 0
 		|| maximumBytes > TASK_MAXIMUM_FILE_CHUNK_BYTES)
+		return E_INVALIDARG;
+	std::lock_guard<std::mutex> lock(m_data->readMutex);
+	if (m_data->path.empty() || m_data->file.get() == INVALID_HANDLE_VALUE)
 		return E_INVALIDARG;
 	if (offset > m_data->fileOffer.fileSize)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -468,17 +685,7 @@ HRESULT RDSFileSource::readChunk(
 	if (offset == m_data->fileOffer.fileSize)
 		return S_FALSE;
 
-	RDSScopedHandle file(CreateFileW(
-		m_data->path.c_str(),
-		GENERIC_READ,
-		FILE_SHARE_READ,
-		nullptr,
-		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-		nullptr));
-	if (file.get() == INVALID_HANDLE_VALUE)
-		return HRESULT_FROM_WIN32(GetLastError());
-	HRESULT result = SeekFile(file.get(), offset);
+	HRESULT result = SeekFile(m_data->file.get(), offset);
 	if (FAILED(result))
 		return result;
 	const std::uint64_t remaining = m_data->fileOffer.fileSize - offset;
@@ -487,7 +694,7 @@ HRESULT RDSFileSource::readChunk(
 		maximumBytes));
 	chunk->data.resize(requested);
 	DWORD bytesRead = 0;
-	if (!ReadFile(file.get(), chunk->data.data(), requested, &bytesRead, nullptr))
+	if (!ReadFile(m_data->file.get(), chunk->data.data(), requested, &bytesRead, nullptr))
 		return HRESULT_FROM_WIN32(GetLastError());
 	chunk->data.resize(bytesRead);
 	return bytesRead == 0 ? HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) : S_OK;
@@ -504,6 +711,8 @@ public:
 		, confirmed(0)
 		, file(INVALID_HANDLE_VALUE)
 		, allowOverwrite(false)
+		, lastCleanupResult(S_OK)
+		, lastCleanupWarning()
 	{
 	}
 
@@ -520,6 +729,8 @@ public:
 	std::uint64_t confirmed;
 	HANDLE file;
 	bool allowOverwrite;
+	HRESULT lastCleanupResult;
+	std::wstring lastCleanupWarning;
 };
 
 RDSFileSink::RDSFileSink()
@@ -539,6 +750,8 @@ HRESULT RDSFileSink::prepare(
 		return E_INVALIDARG;
 	if (m_data->file != INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(ERROR_BUSY);
+	m_data->lastCleanupResult = S_OK;
+	m_data->lastCleanupWarning.clear();
 	const bool managed = offer.kind != RDSFileOfferKind::LegacyFileOfferKind;
 	if (managed && (!HasSafePathComponents(targetPath, true)
 		|| _wcsicmp(offer.fileName.c_str(), L".rds-transfer") == 0))
@@ -557,17 +770,18 @@ HRESULT RDSFileSink::prepare(
 	const bool hasPartial = FileExists(stagingPath);
 	const bool metadataMatches = allowResume && OfferMetadataMatches(metadataPath, offer);
 	const bool resumeExisting = hasPartial && metadataMatches;
-	if (managed && !metadataMatches)
+	if (managed && !resumeExisting)
 	{
-		if (hasPartial || FileExists(metadataPath))
-			return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
-		if (!WriteOfferMetadata(metadataPath, offer, CREATE_NEW))
+		// Clean up orphaned or corrupt staging files left by a prior crash so resume never wedges.
+		DeleteFileW(stagingPath.c_str());
+		DeleteFileW(metadataPath.c_str());
+		if (!WriteOfferMetadata(metadataPath, offer, CREATE_ALWAYS))
 			return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
 	}
-	const DWORD creation = resumeExisting ? OPEN_EXISTING : (managed ? CREATE_NEW : CREATE_ALWAYS);
+	const DWORD creation = resumeExisting ? OPEN_EXISTING : CREATE_ALWAYS;
 	RDSScopedHandle file(CreateFileW(
 		stagingPath.c_str(),
-		GENERIC_READ | GENERIC_WRITE,
+		GENERIC_READ | GENERIC_WRITE | DELETE,
 		0,
 		nullptr,
 		creation,
@@ -585,7 +799,19 @@ HRESULT RDSFileSink::prepare(
 	if (!GetFileSizeEx(file.get(), &size))
 		return HRESULT_FROM_WIN32(GetLastError());
 	if (size.QuadPart < 0 || static_cast<std::uint64_t>(size.QuadPart) > offer.fileSize)
-		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	{
+		if (managed)
+		{
+			// Truncate corrupted oversized managed staging file and restart cleanly from offset 0.
+			if (FAILED(SeekFile(file.get(), 0)) || !SetEndOfFile(file.get()))
+				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+			size.QuadPart = 0;
+		}
+		else
+		{
+			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
+	}
 	HRESULT result = SeekFile(file.get(), static_cast<std::uint64_t>(size.QuadPart));
 	if (FAILED(result))
 		return result;
@@ -648,33 +874,99 @@ HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
 		return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
 	if (!FlushFileBuffers(m_data->file))
 		return HRESULT_FROM_WIN32(GetLastError());
-	CloseHandle(m_data->file);
-	m_data->file = INVALID_HANDLE_VALUE;
 
+	// Verify SHA-256 and commit/restore directly through the same exclusively held handle.
 	RDSSha256Digest digest = {};
-	std::uint64_t size = 0;
-	HRESULT result = ComputeFileSha256(m_data->stagingPath, cancelRequested, &digest, &size);
+	LARGE_INTEGER actualSize = {};
+	HRESULT result = GetFileSizeEx(m_data->file, &actualSize)
+		? SeekFile(m_data->file, 0)
+		: HRESULT_FROM_WIN32(GetLastError());
+	if (SUCCEEDED(result) && (actualSize.QuadPart < 0
+		|| static_cast<std::uint64_t>(actualSize.QuadPart) != m_data->fileOffer.fileSize))
+		result = HRESULT_FROM_WIN32(ERROR_CRC);
+	if (SUCCEEDED(result))
+	{
+		result = CopyAndHashFileRange(
+			m_data->file,
+			INVALID_HANDLE_VALUE,
+			m_data->fileOffer.fileSize,
+			cancelRequested,
+			&digest);
+	}
 	if (FAILED(result))
+	{
+		CloseHandle(m_data->file);
+		m_data->file = INVALID_HANDLE_VALUE;
 		return result;
-	if (size != m_data->fileOffer.fileSize || digest != m_data->fileOffer.sha256)
+	}
+	if (digest != m_data->fileOffer.sha256)
+	{
+		CloseHandle(m_data->file);
+		m_data->file = INVALID_HANDLE_VALUE;
 		return HRESULT_FROM_WIN32(ERROR_CRC);
+	}
 	if (m_data->fileOffer.kind != RDSFileOfferKind::LegacyFileOfferKind
 		&& !HasSafePathComponents(m_data->targetPath, true))
 	{
+		CloseHandle(m_data->file);
+		m_data->file = INVALID_HANDLE_VALUE;
 		return E_ACCESSDENIED;
 	}
+	m_data->lastCleanupResult = S_OK;
+	m_data->lastCleanupWarning.clear();
 	if (m_data->fileOffer.kind == RDSFileOfferKind::FolderFileOfferKind)
 	{
-		result = RestoreFolderArchive(m_data->stagingPath, m_data->targetPath, cancelRequested);
-		if (FAILED(result))
+		result = RestoreFolderArchive(m_data->file, m_data->targetPath, cancelRequested);
+		if (SUCCEEDED(result))
+		{
+			// Remove the verified staging archive strictly through the already-open handle.
+			// Never fall back to a path-based DeleteFileW after closing the handle; if handle
+			// deletion fails, keep the committed target directory and record the cleanup warning.
+			DWORD cleanupError = ERROR_SUCCESS;
+			const bool markedForDelete = MarkOpenHandleForDelete(m_data->file, &cleanupError);
+			CloseHandle(m_data->file);
+			m_data->file = INVALID_HANDLE_VALUE;
+			if (!markedForDelete)
+			{
+				const DWORD recordedError = cleanupError == ERROR_SUCCESS ? ERROR_GEN_FAILURE : cleanupError;
+				m_data->lastCleanupResult = HRESULT_FROM_WIN32(recordedError);
+				m_data->lastCleanupWarning =
+					L"Folder archive committed, but handle-based staging cleanup failed (error "
+					+ std::to_wstring(recordedError) + L"): " + m_data->stagingPath;
+				OutputDebugStringW((m_data->lastCleanupWarning + L"\n").c_str());
+			}
+		}
+		else
+		{
+			CloseHandle(m_data->file);
+			m_data->file = INVALID_HANDLE_VALUE;
 			return result;
-		DeleteFileW(m_data->stagingPath.c_str());
+		}
 	}
-	else if (!MoveFileExW(
-		m_data->stagingPath.c_str(),
-		m_data->targetPath.c_str(),
-		MOVEFILE_WRITE_THROUGH | (m_data->allowOverwrite ? MOVEFILE_REPLACE_EXISTING : 0U)))
-		return HRESULT_FROM_WIN32(GetLastError());
+	else
+	{
+		if (m_data->allowOverwrite)
+		{
+			const DWORD targetAttributes = GetFileAttributesW(m_data->targetPath.c_str());
+			if (targetAttributes != INVALID_FILE_ATTRIBUTES
+				&& (targetAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+				&& (targetAttributes & FILE_ATTRIBUTE_READONLY) != 0)
+			{
+				SetFileAttributesW(
+					m_data->targetPath.c_str(),
+					targetAttributes & ~FILE_ATTRIBUTE_READONLY);
+			}
+		}
+		const bool renamed = RenameOpenHandleWithRetry(
+			m_data->file,
+			m_data->targetPath,
+			m_data->allowOverwrite);
+		const DWORD renameError = renamed ? ERROR_SUCCESS : GetLastError();
+		CloseHandle(m_data->file);
+		m_data->file = INVALID_HANDLE_VALUE;
+		if (!renamed)
+			return HRESULT_FROM_WIN32(renameError == ERROR_SUCCESS ? ERROR_GEN_FAILURE : renameError);
+	}
 	DeleteFileW(m_data->metadataPath.c_str());
 	m_data->stagingPath.clear();
 	m_data->metadataPath.clear();
@@ -710,5 +1002,15 @@ std::uint64_t RDSFileSink::confirmedOffset() const
 const std::wstring &RDSFileSink::partialPath() const
 {
 	return m_data->stagingPath;
+}
+
+HRESULT RDSFileSink::lastStagingCleanupResult() const
+{
+	return m_data->lastCleanupResult;
+}
+
+const std::wstring &RDSFileSink::lastCleanupWarning() const
+{
+	return m_data->lastCleanupWarning;
 }
 }

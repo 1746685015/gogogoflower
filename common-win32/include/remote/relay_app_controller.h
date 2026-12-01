@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,14 @@
 namespace remote
 {
 constexpr UINT WHITEBOARD_STATE_CHANGED_MESSAGE = WM_APP + 0x53U;
+constexpr UINT VIEWER_OPTIONS_CHANGED_MESSAGE = WM_APP + 0x54U;
+
+enum class RDSViewerCursorMode
+{
+	StandardCursorMode = 0,
+	DotCursorMode = 1,
+	HiddenLocalCursorMode = 2
+};
 
 enum class RDSApplicationAction
 {
@@ -35,7 +44,10 @@ enum class RDSApplicationAction
 	CancelFileTasksApplicationAction,
 	CancelExecutionApplicationAction,
 	ToggleWhiteboardApplicationAction,
-	ClearWhiteboardApplicationAction
+	ClearWhiteboardApplicationAction,
+	CycleColorDepthApplicationAction,
+	ToggleRemoteWallpaperApplicationAction,
+	ToggleDotCursorApplicationAction
 };
 
 class IRDSRelayApplicationController
@@ -46,6 +58,8 @@ public:
 	virtual HRESULT initialize(HWND sessionHost) = 0;
 	virtual void setDeviceAccess(
 		const RDSSha256Digest &binding, const std::wstring &expectedId) = 0;
+	virtual void setDeviceAccessPolicy(
+		bool persistent, std::chrono::steady_clock::time_point expiresAt);
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -96,6 +110,13 @@ public:
 	virtual RDSConnectionCounters kcpCounters() const;
 	virtual HWND viewerSurface() const;
 	virtual bool isWhiteboardOpening() const;
+	virtual long viewerColorDepth() const;
+	virtual bool isRemoteWallpaperHidden() const;
+	virtual RDSViewerCursorMode cursorMode() const;
+	virtual bool isDotCursorEnabled() const;
+	virtual unsigned int authLockoutRemainingSeconds() const;
+	virtual bool hasAuthenticatedDeviceSession() const;
+	virtual bool isTemporaryAccessConsumed() const;
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const = 0;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,

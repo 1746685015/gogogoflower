@@ -73,7 +73,9 @@ public:
 		std::size_t capacity,
 		std::size_t *bytesRead);
 	RDSKcpChannelResult update(std::uint32_t currentMilliseconds);
+	RDSKcpChannelResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
+	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
 	RDSKcpMetrics metrics() const;

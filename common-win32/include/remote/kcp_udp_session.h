@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -86,6 +87,7 @@ public:
 		std::uint32_t timeoutMilliseconds);
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
+	void setActivityCallback(std::function<void()> callback);
 	RDSKcpUdpSessionMetrics metrics() const;
 	RDSConnectionCounters connectionCounters() const;
 

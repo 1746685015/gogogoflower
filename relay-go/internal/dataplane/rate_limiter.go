@@ -155,6 +155,12 @@ func (limiter *routeRateLimiter) allow(routeID [16]byte, byteCount int) bool {
 	return limiter.budget.allow(&bucket.tokenBucket, now, byteCount)
 }
 
+func (limiter *routeRateLimiter) delete(routeID [16]byte) {
+	limiter.mutex.Lock()
+	defer limiter.mutex.Unlock()
+	delete(limiter.buckets, routeID)
+}
+
 func (limiter *globalRateLimiter) allow(byteCount int) bool {
 	limiter.mutex.Lock()
 	defer limiter.mutex.Unlock()

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "remote/aead_codec.h"
 #include "remote/data_offer.h"
 #include "remote/rdp_backend.h"
 #include "remote/connection_counters.h"
@@ -144,8 +145,10 @@ public:
 		const std::wstring &token,
 		RDSRdpBackendPolicy backendPolicy,
 		bool monitorLiveness = false);
+	void abortIo();
 	void stop();
 	bool isRunning() const;
+	std::uint32_t maximumPayload() const;
 	RDSConnectionCounters tcpCounters() const;
 	void setDataObserver(
 		const RDSRelaySessionId &sessionId,
@@ -174,6 +177,10 @@ public:
 		std::uint64_t requestId,
 		const RDSRelaySessionId &sessionId,
 		const std::vector<std::uint8_t> &payload);
+	int setSessionTaskCipher(
+		const RDSRelaySessionId &sessionId,
+		const RDSAeadKeyMaterial &keyMaterial);
+	void clearSessionTaskCipher(const RDSRelaySessionId &sessionId);
 
 private:
 	class RDSRelayConnectionData;
@@ -183,6 +190,8 @@ private:
 
 	std::unique_ptr<RDSRelayConnectionData> m_data;
 };
+
+bool IsRetryableRelayNetworkError(int errorCode);
 }
 
 #endif // REMOTE_RELAY_CONNECTION_H_

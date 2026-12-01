@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <winsock2.h>
 #include <windows.h>
 
 #include <cstdint>
 #include <iostream>
 #include <string>
 
+#include "remote/relay_connection.h"
 #include "remote/tls_client_stream.h"
 
 namespace
@@ -57,6 +59,38 @@ int wmain()
 	}
 	if (remote::ParseTlsCertificateSha256(compact, nullptr))
 		return Fail("a null output pointer was accepted");
+
+	const int retryableErrors[] = {
+		WSAECONNRESET,
+		WSAECONNABORTED,
+		WSAECONNREFUSED,
+		WSAENETDOWN,
+		WSAENETRESET,
+		WSAENETUNREACH,
+		WSAEHOSTUNREACH,
+		WSAETIMEDOUT,
+		WSATRY_AGAIN,
+		WSAHOST_NOT_FOUND,
+		WSANO_DATA,
+		WSANO_RECOVERY,
+		WSAEADDRNOTAVAIL,
+	};
+	for (const int code : retryableErrors)
+	{
+		if (!remote::IsRetryableRelayNetworkError(code))
+			return Fail("retryable network error was rejected: " + std::to_string(code));
+	}
+	const int nonRetryableErrors[] = {
+		ERROR_SUCCESS,
+		ERROR_ACCESS_DENIED,
+		WSAEINVAL,
+		WSAEPROTONOSUPPORT,
+	};
+	for (const int code : nonRetryableErrors)
+	{
+		if (remote::IsRetryableRelayNetworkError(code))
+			return Fail("non-retryable error was marked retryable: " + std::to_string(code));
+	}
 
 	std::cout << "TLS client stream tests passed.\n";
 	return 0;

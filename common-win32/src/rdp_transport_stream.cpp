@@ -34,9 +34,10 @@ namespace
 constexpr long MAXIMUM_BUFFER_BYTES = 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_BYTES = 2 * 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_REQUESTS = 32;
-constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(5);
-constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(5);
-constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(5);
+constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(2);
+constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(20);
+constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(25);
+constexpr long MAXIMUM_DIRECT_TPKT_PREFIX_SCAN = 64;
 
 bool IsTpktPacket(const BYTE *storage, long start, long payloadSize)
 {
@@ -236,6 +237,7 @@ RDSRdpTransportStream::RDSRdpTransportStream(
 	, m_pendingCloseResult(S_OK)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
+	, m_kcpActivityEpoch(0)
 {
 	if (m_connection != nullptr)
 		m_connection->setDataObserver(m_sessionId, this);
@@ -262,7 +264,20 @@ RDSRdpTransportStream::RDSRdpTransportStream(RDSKcpUdpSession *kcpSession)
 	, m_pendingCloseResult(S_OK)
 	, m_bytesSent(0)
 	, m_bytesReceived(0)
+	, m_kcpActivityEpoch(0)
 {
+	if (m_kcpSession != nullptr)
+	{
+		m_kcpSession->setActivityCallback(
+			[this]()
+			{
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					m_kcpActivityEpoch.fetch_add(1, std::memory_order_release);
+				}
+				m_workAvailable.notify_one();
+			});
+	}
 }
 
 RDSRdpTransportStream::~RDSRdpTransportStream()
@@ -272,15 +287,17 @@ RDSRdpTransportStream::~RDSRdpTransportStream()
 
 void RDSRdpTransportStream::shutdown()
 {
+	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamEvents> releasedCallbacks;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_shutdown = true;
 		m_open = false;
 		m_acceptingData = false;
-		if (SUCCEEDED(m_pendingCloseResult))
-			m_callbacks.Reset();
+		m_pendingCloseResult = S_OK;
+		releasedCallbacks = std::move(m_callbacks);
 		clearBuffersLocked();
 	}
+	releasedCallbacks.Reset();
 	m_workAvailable.notify_all();
 	if (m_worker.joinable())
 		m_worker.join();
@@ -344,15 +361,21 @@ HRESULT RDSRdpTransportStream::WriteBuffer(IRDPSRAPITransportStreamBuffer *buffe
 	}
 	try
 	{
-		long payloadStart = 0;
-		result = resolvePayloadStart(
-			storage,
-			storageSize,
-			payloadOffset,
-			payloadSize,
-			&payloadStart);
-		if (FAILED(result))
-			return result;
+		long bufferFlags = 0;
+		const bool exactOffset = SUCCEEDED(buffer->get_Flags(&bufferFlags))
+			&& bufferFlags == RDS_TRANSPORT_BUFFER_FLAG_EXACT_OFFSET;
+		long payloadStart = payloadOffset;
+		if (!exactOffset)
+		{
+			result = resolvePayloadStart(
+				storage,
+				storageSize,
+				payloadOffset,
+				payloadSize,
+				&payloadStart);
+			if (FAILED(result))
+				return result;
+		}
 		request.data.assign(
 			storage + payloadStart,
 			storage + payloadStart + payloadSize);
@@ -493,8 +516,14 @@ void RDSRdpTransportStream::detachConnection()
 
 void RDSRdpTransportStream::detachKcpSession()
 {
-	std::lock_guard<std::mutex> lock(m_mutex);
-	m_kcpSession = nullptr;
+	RDSKcpUdpSession *kcpSession = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		kcpSession = m_kcpSession;
+		m_kcpSession = nullptr;
+	}
+	if (kcpSession != nullptr)
+		kcpSession->setActivityCallback(nullptr);
 }
 
 HRESULT RDSRdpTransportStream::completeRead(
@@ -563,10 +592,25 @@ HRESULT RDSRdpTransportStream::resolvePayloadStart(
 		return E_POINTER;
 	if (storageSize < 0 || payloadOffset < 0 || payloadSize < 0)
 		return E_INVALIDARG;
+	if (payloadOffset > storageSize || payloadSize > storageSize - payloadOffset)
+		return E_INVALIDARG;
 
-	const long lastStart = storageSize - payloadSize;
-	for (long candidate = 0; candidate <= lastStart; ++candidate)
+	if (payloadOffset > 0 || IsTpktPacket(storage, payloadOffset, payloadSize))
 	{
+		*payloadStart = payloadOffset;
+		return S_OK;
+	}
+
+	// Only accommodate Direct COM buffers with a small zero-filled leading header
+	// when PayloadOffset was left at 0; never scan past non-zero bytes into stale
+	// memory left behind by previous writes.
+	const long maxCandidate = (std::min)(
+		storageSize - payloadSize,
+		MAXIMUM_DIRECT_TPKT_PREFIX_SCAN);
+	for (long candidate = 1; candidate <= maxCandidate; ++candidate)
+	{
+		if (storage[candidate - 1] != 0)
+			break;
 		if (IsTpktPacket(storage, candidate, payloadSize))
 		{
 			*payloadStart = candidate;
@@ -574,9 +618,6 @@ HRESULT RDSRdpTransportStream::resolvePayloadStart(
 		}
 	}
 
-	if (lastStart < 0 || payloadOffset > storageSize
-		|| payloadSize > storageSize - payloadOffset)
-		return E_INVALIDARG;
 	*payloadStart = payloadOffset;
 	return S_OK;
 }
@@ -586,6 +627,7 @@ void RDSRdpTransportStream::runWorker()
 	RDSWriteRequest deferredWrite;
 	auto nextWriteAttempt = std::chrono::steady_clock::time_point::min();
 	auto writeDeadline = std::chrono::steady_clock::time_point::min();
+	std::uint64_t deferredWriteActivityEpoch = 0;
 	bool preferWrite = false;
 	while (true)
 	{
@@ -615,6 +657,7 @@ void RDSRdpTransportStream::runWorker()
 				if (deferredWrite.buffer)
 				{
 					return !m_open || deferredWrite.streamGeneration != m_streamGeneration
+						|| m_kcpActivityEpoch.load(std::memory_order_acquire) != deferredWriteActivityEpoch
 						|| std::chrono::steady_clock::now() >= nextWriteAttempt;
 				}
 				return !m_pendingWrites.empty();
@@ -719,6 +762,7 @@ void RDSRdpTransportStream::runWorker()
 		HRESULT result = S_OK;
 		if (writeRequest.kcpSession != nullptr)
 		{
+			const std::uint64_t activityBeforeWrite = m_kcpActivityEpoch.load(std::memory_order_acquire);
 			const int sendResult = writeRequest.kcpSession->write(
 				writeRequest.data.data(),
 				writeRequest.data.size());
@@ -729,6 +773,7 @@ void RDSRdpTransportStream::runWorker()
 				{
 					// Preserve the oldest write until it is accepted, but keep serving inbound buffers.
 					deferredWrite = std::move(writeRequest);
+					deferredWriteActivityEpoch = activityBeforeWrite;
 					nextWriteAttempt = (std::min)(now + KCP_RETRY_INTERVAL, writeDeadline);
 					continue;
 				}

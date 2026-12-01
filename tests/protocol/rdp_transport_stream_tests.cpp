@@ -242,6 +242,17 @@ bool TestQueueLimits()
 	stream->shutdown();
 	return completed && stream->Open(events.Get()) == HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 }
+
+bool TestAbortThenShutdownDoesNotFireLateClose()
+{
+	auto stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(nullptr, remote::RDSRelaySessionId());
+	auto events = Microsoft::WRL::Make<RDSStreamEvents>();
+	if (!stream || !events || FAILED(stream->Open(events.Get())))
+		return false;
+	stream->abort(HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED));
+	stream->shutdown();
+	return stream->Open(events.Get()) == HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+}
 }
 
 int main()
@@ -265,6 +276,11 @@ int main()
 	{
 		std::cerr << "RDP transport queue limit test failed.\n";
 		return 4;
+	}
+	if (!TestAbortThenShutdownDoesNotFireLateClose())
+	{
+		std::cerr << "RDP transport abort+shutdown test failed.\n";
+		return 5;
 	}
 	std::cout << "RDP transport stream tests passed.\n";
 	return 0;

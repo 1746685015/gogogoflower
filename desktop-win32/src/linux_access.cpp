@@ -31,8 +31,8 @@ bool ValidateLinuxTarget(std::wstring *host, const std::wstring &user, bool *ipv
 	if (host->size() >= 2 && host->front() == L'[' && host->back() == L']')
 		*host = host->substr(1, host->size() - 2);
 	constexpr wchar_t ALPHANUMERIC[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-	if (host->empty() || user.empty() || user.size() > 64 || user.front() == L'-'
-		|| user.find_first_not_of(std::wstring(ALPHANUMERIC) + L"_-.$") != std::wstring::npos)
+	if (host->empty() || user.empty() || user.size() > 64 || user.front() == L'-' || user.front() == L'@'
+		|| user.find_first_not_of(std::wstring(ALPHANUMERIC) + L"_-.$@") != std::wstring::npos)
 	{
 		return false;
 	}
@@ -64,18 +64,34 @@ std::wstring InstalledOpenSsh(bool sftp)
 void ReportLinuxError(HWND dialog, UINT id, DWORD error)
 {
 	std::array<wchar_t, 256> buffer{};
+	std::array<wchar_t, 64> titleBuffer{};
 	const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE));
 	const int length = LoadStringW(instance, id, buffer.data(), static_cast<int>(buffer.size()));
+	const int titleLength = LoadStringW(instance, IDS_CONFIRM_TITLE, titleBuffer.data(), static_cast<int>(titleBuffer.size()));
 	std::wstring message(buffer.data(), static_cast<std::size_t>(length));
+	const std::wstring title(titleBuffer.data(), static_cast<std::size_t>(titleLength));
 	if (error != ERROR_SUCCESS)
 		message += L" " + std::to_wstring(error);
-	MessageBoxW(dialog, message.c_str(), nullptr, MB_ICONINFORMATION);
+	MessageBoxW(dialog, message.c_str(), title.empty() ? nullptr : title.c_str(), MB_ICONINFORMATION);
+}
+
+std::wstring TrimWhitespace(std::wstring value)
+{
+	const auto isSpace = [](wchar_t character)
+	{
+		return character == L' ' || character == L'\t' || character == L'\r' || character == L'\n';
+	};
+	while (!value.empty() && isSpace(value.front()))
+		value.erase(value.begin());
+	while (!value.empty() && isSpace(value.back()))
+		value.pop_back();
+	return value;
 }
 
 bool StartLinuxConnection(HWND dialog, bool sftp)
 {
-	std::wstring host = DialogInput(dialog, IDC_LINUX_HOST);
-	const std::wstring user = DialogInput(dialog, IDC_LINUX_USER);
+	std::wstring host = TrimWhitespace(DialogInput(dialog, IDC_LINUX_HOST));
+	const std::wstring user = TrimWhitespace(DialogInput(dialog, IDC_LINUX_USER));
 	BOOL portValid = FALSE;
 	const UINT port = GetDlgItemInt(dialog, IDC_LINUX_PORT, &portValid, FALSE);
 	bool ipv6 = false;

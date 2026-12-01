@@ -72,6 +72,12 @@ target_compile_options(device_access_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(device_access_tests PRIVATE remote_ui)
 add_test(NAME device_access_tests COMMAND device_access_tests)
 
+add_executable(server_auth_regression_tests tests/protocol/server_auth_regression_tests.cpp)
+target_compile_definitions(server_auth_regression_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(server_auth_regression_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(server_auth_regression_tests PRIVATE remote_client_controller remote_server_controller)
+add_test(NAME server_auth_regression_tests COMMAND server_auth_regression_tests)
+
 add_executable(trusted_device_store_tests
 	tests/protocol/trusted_device_store_tests.cpp
 )

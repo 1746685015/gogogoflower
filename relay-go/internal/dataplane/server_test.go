@@ -163,6 +163,146 @@ func TestGlobalUDPBudgetLimitsPeerPacketsAndPreservesBinding(t *testing.T) {
 	}
 }
 
+func TestUDPServerSurvivesOversizedDatagramAndCleansRevokedRouteBuckets(t *testing.T) {
+	registry := NewRegistry()
+	dataServer, err := NewServer(registry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayConnection := listenUDP(t)
+	defer relayConnection.Close()
+	relayAddress := relayConnection.LocalAddr().(*net.UDPAddr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- dataServer.Serve(ctx, relayConnection) }()
+	defer func() {
+		cancel()
+		if serveErr := <-done; serveErr != nil {
+			t.Errorf("Serve() returned error: %v", serveErr)
+		}
+	}()
+
+	serverCredential, clientCredential, err := registry.Create(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn := listenUDP(t)
+	defer serverConn.Close()
+	clientConn := listenUDP(t)
+	defer clientConn.Close()
+
+	// Send an oversized 2048-byte datagram first; Serve must drop it without exiting.
+	writeUDP(t, serverConn, relayAddress, make([]byte, 2048))
+
+	writeUDP(t, serverConn, relayAddress, mustHello(t, serverCredential, 1))
+	writeUDP(t, clientConn, relayAddress, mustHello(t, clientCredential, 1))
+	verifyReadyPacket(t, readUDP(t, serverConn), serverCredential)
+	verifyReadyPacket(t, readUDP(t, clientConn), clientCredential)
+
+	packet, err := Encode(Envelope{
+		Type:       TypeData,
+		RouteID:    serverCredential.RouteID,
+		Generation: serverCredential.Generation,
+		Sequence:   2,
+		Payload:    []byte("survived-oversized"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeUDP(t, serverConn, relayAddress, packet)
+	if got := readUDP(t, clientConn); string(got) != string(packet) {
+		t.Fatalf("UDP forward after oversized datagram mismatch: %x", got)
+	}
+
+	registry.Revoke(serverCredential.RouteID)
+	dataServer.rateLimiter.mutex.Lock()
+	_, stillTracked := dataServer.rateLimiter.buckets[serverCredential.RouteID]
+	dataServer.rateLimiter.mutex.Unlock()
+	if stillTracked {
+		t.Fatal("revoked route bucket was not removed from rateLimiter")
+	}
+}
+
+func TestUnauthenticatedRebindProofDoesNotConsumeRateLimiterSlots(t *testing.T) {
+	registry := NewRegistry()
+	dataServer, err := NewServer(registry, nil)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	relayConnection := listenUDP(t)
+	defer relayConnection.Close()
+	serverAddress := relayConnection.LocalAddr().(*net.UDPAddr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- dataServer.Serve(ctx, relayConnection) }()
+	defer func() {
+		cancel()
+		if serveErr := <-done; serveErr != nil {
+			t.Errorf("Serve() returned error: %v", serveErr)
+		}
+	}()
+
+	serverCredential, _, err := registry.Create(time.Minute)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	attacker := listenUDP(t)
+	defer attacker.Close()
+
+	// Flood bogus TypeRebindProof packets with random unknown RouteIDs and invalid HMACs
+	// for the real RouteID. None of them may allocate slots in rebindLimiter.
+	for i := 0; i < 64; i++ {
+		var bogusRoute [16]byte
+		bogusRoute[0] = byte(i + 1)
+		bogusRoute[15] = 0xEE
+		bogusPayload := make([]byte, helloPayloadSize)
+		bogusPayload[0] = byte(ServerEndpointRole)
+		bogusPayload[1] = 1
+		packet, err := Encode(Envelope{
+			Type:       TypeRebindProof,
+			RouteID:    bogusRoute,
+			Generation: 1,
+			Sequence:   uint64(i + 1),
+			Payload:    bogusPayload,
+		})
+		if err != nil {
+			t.Fatalf("Encode() error = %v", err)
+		}
+		writeUDP(t, attacker, serverAddress, packet)
+	}
+	// Also send an unauthenticated TypeRebindProof targeting the real RouteID.
+	badRealPayload := make([]byte, helloPayloadSize)
+	badRealPayload[0] = byte(ServerEndpointRole)
+	badRealPayload[1] = 9
+	badRealPacket, err := Encode(Envelope{
+		Type:       TypeRebindProof,
+		RouteID:    serverCredential.RouteID,
+		Generation: serverCredential.Generation,
+		Sequence:   99,
+		Payload:    badRealPayload,
+	})
+	if err != nil {
+		t.Fatalf("Encode() error = %v", err)
+	}
+	writeUDP(t, attacker, serverAddress, badRealPacket)
+
+	deadline := time.Now().Add(time.Second)
+	for dataServer.Statistics().Dropped < 65 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if dataServer.Statistics().Dropped < 65 {
+		t.Fatalf("Dropped = %d, want >= 65", dataServer.Statistics().Dropped)
+	}
+	dataServer.rebindLimiter.mutex.Lock()
+	rebindTracked := len(dataServer.rebindLimiter.buckets)
+	dataServer.rebindLimiter.mutex.Unlock()
+	if rebindTracked != 0 {
+		t.Fatalf("unauthenticated TypeRebindProof polluted rebindLimiter with %d tracked routes, want 0", rebindTracked)
+	}
+}
+
 func verifyReadyPacket(t *testing.T, packet []byte, credential BindingCredential) {
 	t.Helper()
 	envelope, err := Decode(packet)

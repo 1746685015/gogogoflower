@@ -35,6 +35,19 @@ bool IsDeviceCode(const std::wstring &code)
 		|| (code.size() == 20 && code.find_first_not_of(L"0123456789ABCDEF") == std::wstring::npos);
 }
 
+std::wstring FormatActivityDeviceCode(const std::wstring &code)
+{
+	std::wstring formatted;
+	const std::size_t groupSize = code.size() == 9 ? 3 : 4;
+	for (std::size_t index = 0; index < code.size(); ++index)
+	{
+		if (index != 0 && index % groupSize == 0)
+			formatted += groupSize == 3 ? L' ' : L'-';
+		formatted += code[index];
+	}
+	return formatted;
+}
+
 std::wstring CurrentLocalTime()
 {
 	SYSTEMTIME time{};
@@ -154,14 +167,16 @@ void RDSDesktopActivity::refreshLists(HWND dialog) const
 	SendDlgItemMessageW(dialog, IDC_CONNECTION_HISTORY, LB_RESETCONTENT, 0, 0);
 	for (const auto &target : m_favorites)
 	{
-		const auto item = target.code + L"   " + LoadActivityText(dialog, target.files ? IDS_ACTIVITY_FILES : IDS_ACTIVITY_DESKTOP);
+		const auto item = FormatActivityDeviceCode(target.code) + L"   ["
+			+ LoadActivityText(dialog, target.files ? IDS_ACTIVITY_FILES : IDS_ACTIVITY_DESKTOP) + L"]";
 		SendDlgItemMessageW(dialog, IDC_FAVORITES, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
 	}
 	for (const auto &entry : m_history)
 	{
 		const auto mode = LoadActivityText(dialog, entry.target.files ? IDS_ACTIVITY_FILES : IDS_ACTIVITY_DESKTOP);
 		const auto state = LoadActivityText(dialog, IDS_ACTIVITY_CONNECTING + static_cast<wchar_t>(entry.state) - L'0');
-		const auto item = entry.started + L"   " + entry.target.code + L"   " + mode + L"   " + state;
+		const auto item = entry.started + L"   " + FormatActivityDeviceCode(entry.target.code)
+			+ L"   [" + mode + L"]   " + state;
 		SendDlgItemMessageW(dialog, IDC_CONNECTION_HISTORY, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
 	}
 }
@@ -218,7 +233,7 @@ INT_PTR CALLBACK RDSDesktopActivity::dialogProcedure(HWND dialog, UINT message, 
 		auto &favorites = activity.m_favorites;
 		favorites.erase(std::remove_if(favorites.begin(), favorites.end(), [&](const RDSRecentTarget &saved)
 		{
-			return saved.code == target.code;
+			return saved.code == target.code && saved.files == target.files;
 		}), favorites.end());
 		favorites.insert(favorites.begin(), target);
 		if (favorites.size() > MAXIMUM_FAVORITES)
@@ -232,7 +247,8 @@ INT_PTR CALLBACK RDSDesktopActivity::dialogProcedure(HWND dialog, UINT message, 
 	{
 		activity.m_favorites = std::move(previous);
 		const auto error = LoadActivityText(dialog, IDS_ACTIVITY_SAVE_FAILED);
-		MessageBoxW(dialog, error.c_str(), nullptr, MB_OK | MB_ICONWARNING);
+		const auto title = LoadActivityText(dialog, IDS_CONFIRM_TITLE);
+		MessageBoxW(dialog, error.c_str(), title.empty() ? nullptr : title.c_str(), MB_OK | MB_ICONWARNING);
 	}
 	activity.refreshLists(dialog);
 	return TRUE;

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "remote/backup_archive.h"
 #include "remote/file_transfer.h"
 
 namespace
@@ -284,6 +285,171 @@ bool TestTargetAppearingBeforeCommit()
 	DeleteFileW(targetPath.c_str());
 	return true;
 }
+
+bool TestManagedRecoveryAndReadOnlyOverwrite()
+{
+	const std::wstring sourcePath = TemporaryPath(L"managed-source.bin");
+	const std::wstring dirPath = TemporaryPath(L"managed-dir");
+	const std::wstring targetPath = dirPath + L"\\sample.bin";
+	const std::wstring stagingDir = dirPath + L"\\.rds-transfer";
+	CreateDirectoryW(dirPath.c_str(), nullptr);
+	std::vector<std::uint8_t> bytes(24000);
+	for (std::size_t index = 0; index < bytes.size(); ++index)
+		bytes[index] = static_cast<std::uint8_t>((index * 13U + 7U) & 0xFFU);
+	if (!WriteBytes(sourcePath, bytes))
+		return false;
+
+	remote::RDSFileSource source;
+	if (FAILED(source.open(sourcePath)))
+		return false;
+	remote::RDSFileOffer offer = source.offer();
+	offer.kind = remote::RDSFileOfferKind::ManagedFileOfferKind;
+	offer.fileName = L"sample.bin";
+	offer.scope = std::wstring(64U, L'a');
+
+	std::wstring partialPath;
+	{
+		remote::RDSFileSink initial;
+		remote::RDSFileChunk chunk;
+		if (FAILED(initial.prepare(targetPath, offer, true, true))
+			|| FAILED(source.readChunk(0, 4096, &chunk))
+			|| FAILED(initial.writeChunk(chunk)))
+		{
+			return false;
+		}
+		partialPath = initial.partialPath();
+		initial.cancel(true);
+	}
+
+	// Case A: valid metadata paired with an oversized staging file must self-heal to offset 0.
+	const std::vector<std::uint8_t> oversizedPartial(bytes.size() + 4096U, 0xEEU);
+	if (!WriteBytes(partialPath, oversizedPartial))
+		return false;
+	{
+		remote::RDSFileSink truncated;
+		if (FAILED(truncated.prepare(targetPath, offer, true, true))
+			|| truncated.confirmedOffset() != 0)
+		{
+			return false;
+		}
+		truncated.cancel(true);
+	}
+
+	// Case B: corrupt metadata + oversized staging file + read-only existing target must recover and overwrite.
+	const std::vector<std::uint8_t> corruptMeta = {'b', 'a', 'd', '-', 'm', 'e', 't', 'a'};
+	DeleteFileW((partialPath + L".meta").c_str());
+	if (!WriteBytes(partialPath + L".meta", corruptMeta)
+		|| !WriteBytes(partialPath, oversizedPartial)
+		|| !WriteBytes(targetPath, std::vector<std::uint8_t>(64, 0x11))
+		|| SetFileAttributesW(targetPath.c_str(), FILE_ATTRIBUTE_READONLY) == FALSE)
+	{
+		return false;
+	}
+
+	remote::RDSFileSink recovered;
+	const bool success = SUCCEEDED(recovered.prepare(targetPath, offer, true, true))
+		&& recovered.confirmedOffset() == 0
+		&& TransferRemaining(&source, &recovered)
+		&& SUCCEEDED(recovered.finalize())
+		&& SameFileHash(sourcePath, targetPath);
+
+	SetFileAttributesW(targetPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+	DeleteFileW(sourcePath.c_str());
+	DeleteFileW(targetPath.c_str());
+	DeleteFileW(partialPath.c_str());
+	DeleteFileW((partialPath + L".meta").c_str());
+	RemoveDirectoryW(stagingDir.c_str());
+	RemoveDirectoryW(dirPath.c_str());
+	return success;
+}
+
+bool TestFolderArchiveHandleRestore()
+{
+	const std::wstring rootDir = TemporaryPath(L"folder-handle-test");
+	const std::wstring srcDir = rootDir + L"\\src";
+	const std::wstring srcNested = srcDir + L"\\sub";
+	const std::wstring srcFile = srcNested + L"\\payload.bin";
+	const std::wstring archivePath = rootDir + L"\\bundle.rds";
+	const std::wstring dstParent = rootDir + L"\\dst";
+	const std::wstring dstFolder = dstParent + L"\\restored";
+	CreateDirectoryW(rootDir.c_str(), nullptr);
+	CreateDirectoryW(srcDir.c_str(), nullptr);
+	CreateDirectoryW(srcNested.c_str(), nullptr);
+	CreateDirectoryW(dstParent.c_str(), nullptr);
+
+	std::vector<std::uint8_t> bytes(18000);
+	for (std::size_t index = 0; index < bytes.size(); ++index)
+		bytes[index] = static_cast<std::uint8_t>((index * 29U + 3U) & 0xFFU);
+	if (!WriteBytes(srcFile, bytes)
+		|| FAILED(remote::CreateFolderArchive(srcDir, archivePath, nullptr)))
+	{
+		return false;
+	}
+
+	remote::RDSFileSource source;
+	if (FAILED(source.open(archivePath)))
+		return false;
+	remote::RDSFileOffer offer = source.offer();
+	offer.kind = remote::RDSFileOfferKind::FolderFileOfferKind;
+	offer.fileName = L"restored";
+	offer.scope = std::wstring(64U, L'b');
+
+	remote::RDSFileSink sink;
+	std::wstring partialPath;
+	bool success = SUCCEEDED(sink.prepare(dstFolder, offer, false, false));
+	if (success)
+		partialPath = sink.partialPath();
+	success = success
+		&& TransferRemaining(&source, &sink)
+		&& SUCCEEDED(sink.finalize())
+		&& SUCCEEDED(sink.lastStagingCleanupResult())
+		&& sink.lastCleanupWarning().empty()
+		&& SameFileHash(srcFile, dstFolder + L"\\sub\\payload.bin")
+		&& GetFileAttributesW(partialPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+
+	// Case 2: If handle-based disposition fails (triggered by FILE_ATTRIBUTE_READONLY on the staging file),
+	// finalize() must keep the committed directory, skip path-based DeleteFileW, and record the cleanup failure.
+	const std::wstring dstFolder2 = dstParent + L"\\restored-ro";
+	remote::RDSFileOffer offer2 = offer;
+	offer2.fileName = L"restored-ro";
+	remote::RDSFileSink sink2;
+	std::wstring partialPath2;
+	if (success)
+	{
+		success = SUCCEEDED(sink2.prepare(dstFolder2, offer2, false, false));
+		if (success)
+			partialPath2 = sink2.partialPath();
+		success = success
+			&& TransferRemaining(&source, &sink2)
+			&& SetFileAttributesW(partialPath2.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE
+			&& SUCCEEDED(sink2.finalize())
+			&& FAILED(sink2.lastStagingCleanupResult())
+			&& !sink2.lastCleanupWarning().empty()
+			&& SameFileHash(srcFile, dstFolder2 + L"\\sub\\payload.bin")
+			&& GetFileAttributesW(partialPath2.c_str()) != INVALID_FILE_ATTRIBUTES;
+	}
+
+	source.close();
+	if (!partialPath2.empty())
+	{
+		SetFileAttributesW(partialPath2.c_str(), FILE_ATTRIBUTE_NORMAL);
+		DeleteFileW(partialPath2.c_str());
+	}
+	DeleteFileW((dstFolder2 + L"\\sub\\payload.bin").c_str());
+	RemoveDirectoryW((dstFolder2 + L"\\sub").c_str());
+	RemoveDirectoryW(dstFolder2.c_str());
+	DeleteFileW((dstFolder + L"\\sub\\payload.bin").c_str());
+	RemoveDirectoryW((dstFolder + L"\\sub").c_str());
+	RemoveDirectoryW(dstFolder.c_str());
+	RemoveDirectoryW((dstParent + L"\\.rds-transfer").c_str());
+	RemoveDirectoryW(dstParent.c_str());
+	DeleteFileW(archivePath.c_str());
+	DeleteFileW(srcFile.c_str());
+	RemoveDirectoryW(srcNested.c_str());
+	RemoveDirectoryW(srcDir.c_str());
+	RemoveDirectoryW(rootDir.c_str());
+	return success;
+}
 }
 
 int main()
@@ -337,6 +503,16 @@ int main()
 	{
 		std::cerr << "Concurrent target creation or approved overwrite test failed.\n";
 		return 7;
+	}
+	if (!TestManagedRecoveryAndReadOnlyOverwrite())
+	{
+		std::cerr << "Managed corrupt staging recovery or read-only overwrite test failed.\n";
+		return 8;
+	}
+	if (!TestFolderArchiveHandleRestore())
+	{
+		std::cerr << "Folder archive handle-based restore test failed.\n";
+		return 9;
 	}
 	std::cout << "File transfer tests passed.\n";
 	return 0;

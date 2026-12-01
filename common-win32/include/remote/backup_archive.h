@@ -44,6 +44,8 @@ HRESULT CreateFolderArchive(const std::wstring &sourceDirectory, const std::wstr
 	const std::atomic<bool> *cancelRequested);
 HRESULT RestoreFolderArchive(const std::wstring &archivePath, const std::wstring &destination,
 	const std::atomic<bool> *cancelRequested);
+HRESULT RestoreFolderArchive(HANDLE archiveHandle, const std::wstring &destination,
+	const std::atomic<bool> *cancelRequested);
 }
 
 #endif // REMOTE_BACKUP_ARCHIVE_H_

@@ -9,6 +9,8 @@ User=kturn
 Group=kturn
 EnvironmentFile=/etc/kturn/kturn.env
 ExecStart=/opt/kturn/current/kturn
+ExecReload=/bin/kill -HUP $MAINPID
+LimitNOFILE=65536
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=15s
@@ -17,6 +19,8 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
+StateDirectory=kturn
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

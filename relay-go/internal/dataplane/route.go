@@ -55,14 +55,16 @@ type BindingCredential struct {
 }
 
 type Registry struct {
-	mutex  sync.Mutex
-	routes map[[16]byte]*route
-	now    func() time.Time
+	mutex    sync.Mutex
+	routes   map[[16]byte]*route
+	now      func() time.Time
+	onRemove func([16]byte)
 }
 
 type route struct {
 	generation     uint64
 	conversationID uint32
+	ttl            time.Duration
 	expiresAt      time.Time
 	server         endpointBinding
 	client         endpointBinding
@@ -118,6 +120,7 @@ func (registry *Registry) Create(ttl time.Duration) (BindingCredential, BindingC
 	registry.routes[routeID] = &route{
 		generation:     generation,
 		conversationID: conversationID,
+		ttl:            ttl,
 		expiresAt:      registry.now().Add(ttl),
 		server:         endpointBinding{key: serverKey},
 		client:         endpointBinding{key: clientKey},
@@ -245,10 +248,16 @@ func (registry *Registry) Bind(envelope Envelope, address *net.UDPAddr) (RouteSt
 	if binding.address != nil && !sameUDPAddress(binding.address, address) {
 		return registry.routeState(currentRoute), ErrAddressMismatch
 	}
+	wasActive := registry.routeState(currentRoute) == ActiveRouteState
 	if binding.address == nil {
 		binding.address = cloneUDPAddress(address)
 	}
-	return registry.routeState(currentRoute), nil
+	state := registry.routeState(currentRoute)
+	if !wasActive && state == ActiveRouteState && currentRoute.ttl > 0 {
+		// Give newly activated routes a full lease window regardless of handshake delay.
+		currentRoute.expiresAt = registry.now().Add(currentRoute.ttl)
+	}
+	return state, nil
 }
 
 func (registry *Registry) Peer(envelope Envelope, source *net.UDPAddr) (*net.UDPAddr, error) {
@@ -337,14 +346,30 @@ func (registry *Registry) State(routeID [16]byte) (RouteState, bool) {
 	return registry.routeState(currentRoute), true
 }
 
-func (registry *Registry) Revoke(routeID [16]byte) bool {
+func (registry *Registry) Count() int {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()
+	return len(registry.routes)
+}
 
+func (registry *Registry) setOnRemove(callback func([16]byte)) {
+	registry.mutex.Lock()
+	defer registry.mutex.Unlock()
+	registry.onRemove = callback
+}
+
+func (registry *Registry) Revoke(routeID [16]byte) bool {
+	registry.mutex.Lock()
 	if _, exists := registry.routes[routeID]; !exists {
+		registry.mutex.Unlock()
 		return false
 	}
 	delete(registry.routes, routeID)
+	callback := registry.onRemove
+	registry.mutex.Unlock()
+	if callback != nil {
+		callback(routeID)
+	}
 	return true
 }
 
@@ -359,24 +384,30 @@ func (registry *Registry) Renew(routeID [16]byte, ttl time.Duration) (uint64, in
 		registry.routeState(currentRoute) != ActiveRouteState || currentRoute.expiresAt.Sub(now) > ttl/2 {
 		return 0, 0, false
 	}
+	currentRoute.ttl = ttl
 	currentRoute.expiresAt = now.Add(ttl)
 	return currentRoute.generation, currentRoute.expiresAt.Unix(), true
 }
 
 func (registry *Registry) RemoveExpired() int {
 	registry.mutex.Lock()
-	defer registry.mutex.Unlock()
-
 	now := registry.now()
-	removed := 0
+	var expired [][16]byte
 	for routeID, currentRoute := range registry.routes {
 		if now.Before(currentRoute.expiresAt) {
 			continue
 		}
 		delete(registry.routes, routeID)
-		removed++
+		expired = append(expired, routeID)
 	}
-	return removed
+	callback := registry.onRemove
+	registry.mutex.Unlock()
+	if callback != nil {
+		for _, routeID := range expired {
+			callback(routeID)
+		}
+	}
+	return len(expired)
 }
 
 func (registry *Registry) routeState(currentRoute *route) RouteState {

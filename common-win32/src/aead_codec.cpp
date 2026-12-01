@@ -721,4 +721,281 @@ RDSAeadResult RDSAeadCodec::decrypt(RDSUdpEnvelope *envelope)
 	return m_data->decrypt(envelope);
 }
 
+namespace
+{
+constexpr std::array<std::uint8_t, 4> CHANNEL_AEAD_MAGIC = {'R', 'F', 'E', '1'};
+constexpr std::size_t CHANNEL_AEAD_HEADER_SIZE = 4 + 8;
+
+std::uint64_t ReadUint64Be(const std::uint8_t *source)
+{
+	std::uint64_t value = 0;
+	for (std::size_t index = 0; index < sizeof(value); ++index)
+		value = (value << 8U) | static_cast<std::uint64_t>(source[index]);
+	return value;
+}
+
+std::array<std::uint8_t, 38> BuildChannelAad(
+	const RDSRelaySessionId &sessionId,
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	std::uint64_t sequence)
+{
+	std::array<std::uint8_t, 38> aad{};
+	std::size_t offset = 0;
+	std::copy(CHANNEL_AEAD_MAGIC.begin(), CHANNEL_AEAD_MAGIC.end(), aad.begin() + offset);
+	offset += CHANNEL_AEAD_MAGIC.size();
+	std::copy(sessionId.begin(), sessionId.end(), aad.begin() + offset);
+	offset += sessionId.size();
+	WriteUint16(static_cast<std::uint16_t>(messageType), aad.data() + offset);
+	offset += sizeof(std::uint16_t);
+	WriteUint64(requestId, aad.data() + offset);
+	offset += sizeof(requestId);
+	WriteUint64(sequence, aad.data() + offset);
+	return aad;
+}
+} // namespace
+
+class RDSChannelAead::RDSChannelAeadData
+{
+public:
+	RDSChannelAeadData()
+		: m_algorithm()
+		, m_transmitKey()
+		, m_receiveKey()
+		, m_transmitKeyObject()
+		, m_receiveKeyObject()
+		, m_transmitNoncePrefix()
+		, m_receiveNoncePrefix()
+		, m_transmitSequence(0)
+		, m_lastReceiveSequence(0)
+	{
+	}
+
+	~RDSChannelAeadData()
+	{
+		m_transmitKey.reset();
+		m_receiveKey.reset();
+		ClearSensitiveBytes(m_transmitKeyObject.data(), m_transmitKeyObject.size());
+		ClearSensitiveBytes(m_receiveKeyObject.data(), m_receiveKeyObject.size());
+		ClearSensitiveBytes(m_transmitNoncePrefix.data(), m_transmitNoncePrefix.size());
+		ClearSensitiveBytes(m_receiveNoncePrefix.data(), m_receiveNoncePrefix.size());
+		m_transmitSequence = 0;
+		m_lastReceiveSequence = 0;
+	}
+
+	RDSAeadResult init(const RDSAeadKeyMaterial &keyMaterial)
+	{
+		if (!keyMaterial.isConfigured() || isInitialized())
+			return RDSAeadResult::InvalidArgumentAeadResult;
+		if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+			&m_algorithm.value,
+			BCRYPT_AES_ALGORITHM,
+			nullptr,
+			0)))
+			return RDSAeadResult::CryptoProviderErrorAeadResult;
+		wchar_t chainingMode[] = BCRYPT_CHAIN_MODE_GCM;
+		if (!BCRYPT_SUCCESS(BCryptSetProperty(
+			m_algorithm.value,
+			BCRYPT_CHAINING_MODE,
+			reinterpret_cast<PUCHAR>(chainingMode),
+			sizeof(chainingMode),
+			0))
+			|| !SupportsRequiredTagLength(m_algorithm.value)
+			|| !InitializeAesKey(
+				m_algorithm.value,
+				keyMaterial.transmitKey(),
+				&m_transmitKeyObject,
+				&m_transmitKey)
+			|| !InitializeAesKey(
+				m_algorithm.value,
+				keyMaterial.receiveKey(),
+				&m_receiveKeyObject,
+				&m_receiveKey))
+		{
+			m_transmitKey.reset();
+			m_receiveKey.reset();
+			ClearSensitiveBytes(m_transmitKeyObject.data(), m_transmitKeyObject.size());
+			ClearSensitiveBytes(m_receiveKeyObject.data(), m_receiveKeyObject.size());
+			m_transmitKeyObject.clear();
+			m_receiveKeyObject.clear();
+			m_algorithm.reset();
+			return RDSAeadResult::CryptoProviderErrorAeadResult;
+		}
+		m_transmitNoncePrefix = keyMaterial.transmitNoncePrefix();
+		m_receiveNoncePrefix = keyMaterial.receiveNoncePrefix();
+		return RDSAeadResult::SuccessAeadResult;
+	}
+
+	bool isInitialized() const
+	{
+		return m_algorithm.value != nullptr && m_transmitKey.value != nullptr
+			&& m_receiveKey.value != nullptr;
+	}
+
+	RDSAeadResult encrypt(
+		const RDSRelaySessionId &sessionId,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const std::vector<std::uint8_t> &plaintext,
+		std::vector<std::uint8_t> *ciphertext)
+	{
+		if (!isInitialized())
+			return RDSAeadResult::NotInitializedAeadResult;
+		if (ciphertext == nullptr || sessionId == RDSRelaySessionId()
+			|| plaintext.size() > (std::numeric_limits<ULONG>::max)() - CHANNEL_AEAD_OVERHEAD_SIZE)
+			return RDSAeadResult::InvalidArgumentAeadResult;
+		if (m_transmitSequence == (std::numeric_limits<std::uint64_t>::max)())
+			return RDSAeadResult::NonceReuseRejectedAeadResult;
+
+		const std::uint64_t sequence = m_transmitSequence + 1U;
+		auto aad = BuildChannelAad(sessionId, messageType, requestId, sequence);
+		auto nonce = BuildNonce(m_transmitNoncePrefix, sequence);
+		std::array<std::uint8_t, AEAD_TAG_SIZE> tag{};
+		std::vector<std::uint8_t> output(CHANNEL_AEAD_HEADER_SIZE + plaintext.size() + AEAD_TAG_SIZE, 0);
+		std::copy(CHANNEL_AEAD_MAGIC.begin(), CHANNEL_AEAD_MAGIC.end(), output.begin());
+		WriteUint64(sequence, output.data() + CHANNEL_AEAD_MAGIC.size());
+
+		std::uint8_t dummy = 0;
+		PUCHAR inputPointer = plaintext.empty() ? &dummy : const_cast<PUCHAR>(plaintext.data());
+		PUCHAR outputPointer = plaintext.empty() ? &dummy : output.data() + CHANNEL_AEAD_HEADER_SIZE;
+		BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+		BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+		authInfo.pbNonce = nonce.data();
+		authInfo.cbNonce = static_cast<ULONG>(nonce.size());
+		authInfo.pbAuthData = aad.data();
+		authInfo.cbAuthData = static_cast<ULONG>(aad.size());
+		authInfo.pbTag = tag.data();
+		authInfo.cbTag = static_cast<ULONG>(tag.size());
+		ULONG encryptedLength = 0;
+		const NTSTATUS status = BCryptEncrypt(
+			m_transmitKey.value,
+			inputPointer,
+			static_cast<ULONG>(plaintext.size()),
+			&authInfo,
+			nullptr,
+			0,
+			outputPointer,
+			static_cast<ULONG>(plaintext.size()),
+			&encryptedLength,
+			0);
+		if (!BCRYPT_SUCCESS(status) || encryptedLength != plaintext.size())
+			return RDSAeadResult::CryptoProviderErrorAeadResult;
+
+		std::copy(tag.begin(), tag.end(), output.begin() + CHANNEL_AEAD_HEADER_SIZE + plaintext.size());
+		m_transmitSequence = sequence;
+		*ciphertext = std::move(output);
+		return RDSAeadResult::SuccessAeadResult;
+	}
+
+	RDSAeadResult decrypt(
+		const RDSRelaySessionId &sessionId,
+		RDSRelayMessageType messageType,
+		std::uint64_t requestId,
+		const std::vector<std::uint8_t> &ciphertext,
+		std::vector<std::uint8_t> *plaintext)
+	{
+		if (!isInitialized())
+			return RDSAeadResult::NotInitializedAeadResult;
+		if (plaintext == nullptr || sessionId == RDSRelaySessionId()
+			|| ciphertext.size() < CHANNEL_AEAD_OVERHEAD_SIZE
+			|| !std::equal(CHANNEL_AEAD_MAGIC.begin(), CHANNEL_AEAD_MAGIC.end(), ciphertext.begin()))
+			return RDSAeadResult::AuthenticationFailedAeadResult;
+		const std::uint64_t sequence = ReadUint64Be(ciphertext.data() + CHANNEL_AEAD_MAGIC.size());
+		if (sequence == 0 || sequence <= m_lastReceiveSequence)
+			return RDSAeadResult::ReplayRejectedAeadResult;
+
+		const std::size_t payloadLength = ciphertext.size() - CHANNEL_AEAD_OVERHEAD_SIZE;
+		if (payloadLength > (std::numeric_limits<ULONG>::max)())
+			return RDSAeadResult::InvalidArgumentAeadResult;
+
+		auto aad = BuildChannelAad(sessionId, messageType, requestId, sequence);
+		auto nonce = BuildNonce(m_receiveNoncePrefix, sequence);
+		std::array<std::uint8_t, AEAD_TAG_SIZE> tag{};
+		std::copy_n(ciphertext.data() + CHANNEL_AEAD_HEADER_SIZE + payloadLength, tag.size(), tag.data());
+		std::vector<std::uint8_t> output(payloadLength);
+		std::uint8_t dummy = 0;
+		PUCHAR inputPointer = payloadLength == 0 ? &dummy : const_cast<PUCHAR>(ciphertext.data() + CHANNEL_AEAD_HEADER_SIZE);
+		PUCHAR outputPointer = payloadLength == 0 ? &dummy : output.data();
+		BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+		BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+		authInfo.pbNonce = nonce.data();
+		authInfo.cbNonce = static_cast<ULONG>(nonce.size());
+		authInfo.pbAuthData = aad.data();
+		authInfo.cbAuthData = static_cast<ULONG>(aad.size());
+		authInfo.pbTag = tag.data();
+		authInfo.cbTag = static_cast<ULONG>(tag.size());
+		ULONG decryptedLength = 0;
+		const NTSTATUS status = BCryptDecrypt(
+			m_receiveKey.value,
+			inputPointer,
+			static_cast<ULONG>(payloadLength),
+			&authInfo,
+			nullptr,
+			0,
+			outputPointer,
+			static_cast<ULONG>(payloadLength),
+			&decryptedLength,
+			0);
+		if (!BCRYPT_SUCCESS(status) || decryptedLength != payloadLength)
+		{
+			ClearSensitiveBytes(output.data(), output.size());
+			return RDSAeadResult::AuthenticationFailedAeadResult;
+		}
+		m_lastReceiveSequence = sequence;
+		*plaintext = std::move(output);
+		return RDSAeadResult::SuccessAeadResult;
+	}
+
+private:
+	RDSChannelAeadData(const RDSChannelAeadData &) = delete;
+	RDSChannelAeadData &operator=(const RDSChannelAeadData &) = delete;
+
+	RDSAlgorithmHandle m_algorithm;
+	RDSKeyHandle m_transmitKey;
+	RDSKeyHandle m_receiveKey;
+	std::vector<std::uint8_t> m_transmitKeyObject;
+	std::vector<std::uint8_t> m_receiveKeyObject;
+	RDSAeadNoncePrefix m_transmitNoncePrefix;
+	RDSAeadNoncePrefix m_receiveNoncePrefix;
+	std::uint64_t m_transmitSequence;
+	std::uint64_t m_lastReceiveSequence;
+};
+
+RDSChannelAead::RDSChannelAead()
+	: m_data(std::make_unique<RDSChannelAeadData>())
+{
+}
+
+RDSChannelAead::~RDSChannelAead() = default;
+
+RDSAeadResult RDSChannelAead::init(const RDSAeadKeyMaterial &keyMaterial)
+{
+	return m_data->init(keyMaterial);
+}
+
+bool RDSChannelAead::isInitialized() const
+{
+	return m_data->isInitialized();
+}
+
+RDSAeadResult RDSChannelAead::encrypt(
+	const RDSRelaySessionId &sessionId,
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const std::vector<std::uint8_t> &plaintext,
+	std::vector<std::uint8_t> *ciphertext)
+{
+	return m_data->encrypt(sessionId, messageType, requestId, plaintext, ciphertext);
+}
+
+RDSAeadResult RDSChannelAead::decrypt(
+	const RDSRelaySessionId &sessionId,
+	RDSRelayMessageType messageType,
+	std::uint64_t requestId,
+	const std::vector<std::uint8_t> &ciphertext,
+	std::vector<std::uint8_t> *plaintext)
+{
+	return m_data->decrypt(sessionId, messageType, requestId, ciphertext, plaintext);
+}
+
 } // namespace remote

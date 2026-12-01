@@ -29,6 +29,8 @@ namespace remote
 {
 class RDSKcpUdpSession;
 
+constexpr long RDS_TRANSPORT_BUFFER_FLAG_EXACT_OFFSET = 0x45584143L;
+
 class RDSRdpTransportStream final
 	: public Microsoft::WRL::RuntimeClass<
 		Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
@@ -113,6 +115,7 @@ private:
 	HRESULT m_pendingCloseResult;
 	std::atomic<std::uint64_t> m_bytesSent;
 	std::atomic<std::uint64_t> m_bytesReceived;
+	std::atomic<std::uint64_t> m_kcpActivityEpoch;
 };
 }
 

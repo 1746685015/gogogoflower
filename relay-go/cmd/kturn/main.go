@@ -22,9 +22,10 @@ const (
 	defaultControlAddress                 = "127.0.0.1:50031"
 	defaultDataAddress                    = "127.0.0.1:50033"
 	defaultMaximumPayload                 = 64 * 1024
-	defaultPairTimeout                    = 5 * time.Minute
-	defaultIdleTimeout                    = 2 * time.Minute
+	defaultPairTimeout                    = 15 * time.Minute
+	defaultIdleTimeout                    = 45 * time.Second
 	defaultWriteTimeout                   = 10 * time.Second
+	defaultUDPSocketBufferBytes           = 4 * 1024 * 1024
 	defaultDataRouteTTL                   = 2 * time.Minute
 	defaultMaximumConnections             = 1024
 	defaultMaximumConnectionsPerIP        = 32
@@ -171,6 +172,11 @@ func main() {
 		envBool("KTURN_ALLOW_LEGACY_PAIRING", false),
 		"allow reusable legacy pairing keys only on an explicit loopback listener",
 	)
+	deviceOwnerStorePath := flag.String(
+		"device-owner-store",
+		envString("KTURN_DEVICE_OWNER_STORE", ""),
+		"optional JSON file path to persist 9-digit device code ownership bindings across restarts",
+	)
 	dataMaximumPacketsPerSecond := flag.Int(
 		"data-max-packets-per-second",
 		envInt("KTURN_DATA_MAX_PACKETS_PER_SECOND", defaultDataMaximumPacketsPerSecond),
@@ -222,7 +228,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("UDP address configuration error: %v", err)
 	}
-	tlsConfig, err := securetransport.LoadServerConfig(
+	tlsConfig, reloadCert, err := securetransport.LoadReloadableServerConfig(
 		*tlsCertificate,
 		*tlsPrivateKey,
 		*allowInsecurePlaintext,
@@ -273,6 +279,7 @@ func main() {
 		MaximumPairingTokenLifetime:    *maximumPairingTokenLifetime,
 		MaximumPairingTokenUses:        *maximumPairingTokenUses,
 		AllowLegacyPairing:             *allowLegacyPairing,
+		DeviceOwnerStorePath:           *deviceOwnerStorePath,
 	}, logger)
 	if err != nil {
 		logger.Fatalf("control plane configuration error: %v", err)
@@ -285,11 +292,15 @@ func main() {
 	if err != nil {
 		logger.Fatalf("listen on UDP %s: %v", *dataAddress, err)
 	}
+	configureUDPSocket(udpConnection, logger)
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if reloadCert != nil {
+		watchCertificateReload(ctx, reloadCert, logger)
+	}
 
 	if tlsConfig == nil {
 		logger.Print("test-only plaintext control listener enabled on loopback")

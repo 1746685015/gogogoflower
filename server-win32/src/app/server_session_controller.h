@@ -27,6 +27,7 @@
 #include "rdp/rdp_sharing_probe.h"
 #include "recording/screen_recorder.h"
 #include "remote/crypto_hash.h"
+#include "remote/device_access.h"
 #include "remote/file_task_controller.h"
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
@@ -45,10 +46,15 @@ public:
 	virtual ~RDSServerSessionController() override;
 	bool hasActiveSessions() const;
 	virtual bool canRevokeControl() const override;
+	virtual unsigned int authLockoutRemainingSeconds() const override;
+	virtual bool hasAuthenticatedDeviceSession() const override;
+	virtual bool isTemporaryAccessConsumed() const override;
 	virtual RDSConnectionCounters kcpCounters() const override;
 
 	virtual HRESULT initialize(HWND sessionHost) override;
 	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &) override;
+	virtual void setDeviceAccessPolicy(
+		bool persistent, std::chrono::steady_clock::time_point expiresAt) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -125,6 +131,7 @@ private:
 		bool loopback = false;
 		bool deviceAccess = false;
 		bool fileOnly = false;
+		bool authFailureRecorded = false;
 		std::chrono::steady_clock::time_point expires;
 	};
 	struct RDSPendingTransport
@@ -137,6 +144,7 @@ private:
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
+	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
 	void updateWhiteboard();
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
@@ -158,6 +166,19 @@ private:
 	HRESULT completeKeyExchange(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
+		std::wstring *status);
+	bool canAcceptDeviceAccessNow(
+		std::chrono::steady_clock::time_point now,
+		std::wstring *reason,
+		HRESULT *errorCode) const;
+	void rejectOtherPendingDeviceAccessSessions(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &acceptedSessionId);
+	HRESULT recordDeviceAuthFailureAndReject(
+		RDSRelayConnection *connection,
+		std::map<RDSRelaySessionId, RDSPendingSecureSession>::iterator pending,
+		std::uint64_t requestId,
+		std::chrono::steady_clock::time_point now,
 		std::wstring *status);
 	HRESULT approveManagedDestination(const RDSRelaySessionId &sessionId, const RDSFileOffer &offer,
 		std::wstring *destination);
@@ -188,6 +209,11 @@ private:
 	HWND m_sessionHost;
 	RDSRelayConnection *m_connection;
 	RDSSha256Digest m_deviceAccessBinding;
+	RDSDeviceAuthLockout m_deviceAuthLockout;
+	bool m_deviceAccessPersistent = true;
+	std::chrono::steady_clock::time_point m_deviceAccessExpiresAt{};
+	bool m_temporaryAccessConsumed = false;
+	bool m_didAuthenticateDeviceSession = false;
 	RDSSharingProbe m_sharing;
 	RDSWhiteboardOverlay m_whiteboard;
 	RECT m_whiteboardBounds{};

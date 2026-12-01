@@ -185,7 +185,15 @@ bool AppendFileTransferRecord(const std::wstring &deviceCode, const RDSFileJob &
 		return false;
 	}
 	FILETIME now{};
-	GetSystemTimePreciseAsFileTime(&now);
+	using PreciseFileTimeFn = VOID(WINAPI *)(LPFILETIME);
+	const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+	const auto preciseTime = kernel32 != nullptr
+		? reinterpret_cast<PreciseFileTimeFn>(GetProcAddress(kernel32, "GetSystemTimePreciseAsFileTime"))
+		: nullptr;
+	if (preciseTime != nullptr)
+		preciseTime(&now);
+	else
+		GetSystemTimeAsFileTime(&now);
 	const auto ticks = (static_cast<std::uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
 	const auto id = NewRecordId(ticks);
 	if (id.empty())

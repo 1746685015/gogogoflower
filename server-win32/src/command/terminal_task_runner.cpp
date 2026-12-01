@@ -23,7 +23,24 @@
 namespace
 {
 constexpr std::size_t MAXIMUM_TERMINAL_OUTPUT_BYTES = 16U * 1024U * 1024U;
+constexpr std::size_t MAXIMUM_PENDING_INPUT_BYTES = 256U * 1024U;
+constexpr std::size_t MAXIMUM_DRAIN_CHUNKS_PER_TICK = 16U;
 constexpr DWORD PROCESS_POLL_MILLISECONDS = 20;
+
+std::wstring SystemCmdExecutablePath()
+{
+	std::array<wchar_t, MAX_PATH> systemDirectory = {};
+	const UINT length = GetSystemDirectoryW(
+		systemDirectory.data(),
+		static_cast<UINT>(systemDirectory.size()));
+	if (length == 0 || length >= systemDirectory.size())
+		return std::wstring();
+	std::wstring path(systemDirectory.data(), length);
+	if (!path.empty() && path.back() != L'\\')
+		path.push_back(L'\\');
+	path += L"cmd.exe";
+	return path;
+}
 
 class RDSScopedHandle
 {
@@ -67,10 +84,20 @@ private:
 HRESULT DrainTerminalOutput(
 	HANDLE pipe,
 	std::size_t *totalOutput,
+	const std::atomic<bool> *cancelRequested,
+	std::chrono::steady_clock::time_point deadline,
+	bool boundedTick,
 	const remote::RDSTerminalTaskRunner::OutputCallback &callback)
 {
-	while (true)
+	std::size_t chunks = 0;
+	while (!boundedTick || chunks < MAXIMUM_DRAIN_CHUNKS_PER_TICK)
 	{
+		if (boundedTick
+			&& ((cancelRequested != nullptr && cancelRequested->load())
+				|| std::chrono::steady_clock::now() >= deadline))
+		{
+			return S_OK;
+		}
 		DWORD available = 0;
 		if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr))
 		{
@@ -95,9 +122,11 @@ HRESULT DrainTerminalOutput(
 		}
 		std::vector<std::uint8_t> output(buffer.begin(), buffer.begin() + bytesRead);
 		*totalOutput += bytesRead;
+		++chunks;
 		if (!callback(output))
 			return E_ABORT;
 	}
+	return S_OK;
 }
 }
 
@@ -105,16 +134,70 @@ namespace remote
 {
 RDSTerminalTaskRunner::RDSTerminalTaskRunner()
 	: m_inputMutex()
+	, m_inputAvailable()
 	, m_inputPipe(nullptr)
+	, m_pendingInput()
+	, m_pendingInputBytes(0)
+	, m_inputStopping(false)
+	, m_inputWriter()
 {
 }
 
 RDSTerminalTaskRunner::~RDSTerminalTaskRunner()
 {
-	std::lock_guard<std::mutex> lock(m_inputMutex);
-	if (m_inputPipe != nullptr)
-		CloseHandle(m_inputPipe);
-	m_inputPipe = nullptr;
+	stopInputWriter();
+}
+
+void RDSTerminalTaskRunner::inputWriterLoop(HANDLE pipe)
+{
+	while (true)
+	{
+		std::vector<char> chunk;
+		{
+			std::unique_lock<std::mutex> lock(m_inputMutex);
+			m_inputAvailable.wait(lock, [this]() {
+				return m_inputStopping || !m_pendingInput.empty();
+			});
+			if (m_inputStopping)
+				return;
+			chunk = std::move(m_pendingInput.front());
+			m_pendingInput.pop_front();
+			m_pendingInputBytes -= chunk.size();
+		}
+		std::size_t offset = 0;
+		while (offset < chunk.size())
+		{
+			DWORD written = 0;
+			if (!WriteFile(
+				pipe,
+				chunk.data() + offset,
+				static_cast<DWORD>(chunk.size() - offset),
+				&written,
+				nullptr) || written == 0)
+			{
+				return;
+			}
+			offset += written;
+		}
+	}
+}
+
+void RDSTerminalTaskRunner::stopInputWriter()
+{
+	HANDLE pipeToClose = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(m_inputMutex);
+		m_inputStopping = true;
+		m_pendingInput.clear();
+		m_pendingInputBytes = 0;
+		pipeToClose = m_inputPipe;
+		m_inputPipe = nullptr;
+	}
+	m_inputAvailable.notify_all();
+	if (m_inputWriter.joinable())
+		m_inputWriter.join();
+	if (pipeToClose != nullptr)
+		CloseHandle(pipeToClose);
 }
 
 HRESULT RDSTerminalTaskRunner::run(
@@ -149,7 +232,10 @@ HRESULT RDSTerminalTaskRunner::run(
 	if (!SetHandleInformation(inputWrite.get(), HANDLE_FLAG_INHERIT, 0))
 		return HRESULT_FROM_WIN32(GetLastError());
 
-	std::wstring commandLine = L"cmd.exe /D /Q";
+	const std::wstring cmdPath = SystemCmdExecutablePath();
+	if (cmdPath.empty())
+		return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+	std::wstring commandLine = L"\"" + cmdPath + L"\" /D /Q";
 	std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
 	mutableCommand.push_back(L'\0');
 	STARTUPINFOW startup = {};
@@ -171,7 +257,7 @@ HRESULT RDSTerminalTaskRunner::run(
 		sizeof(limits)))
 		return HRESULT_FROM_WIN32(GetLastError());
 	if (!CreateProcessW(
-		nullptr,
+		cmdPath.c_str(),
 		mutableCommand.data(),
 		nullptr,
 		nullptr,
@@ -198,10 +284,15 @@ HRESULT RDSTerminalTaskRunner::run(
 	}
 	inputRead.reset();
 	outputWrite.reset();
+	HANDLE activeInputPipe = inputWrite.release();
 	{
 		std::lock_guard<std::mutex> lock(m_inputMutex);
-		m_inputPipe = inputWrite.release();
+		m_pendingInput.clear();
+		m_pendingInputBytes = 0;
+		m_inputStopping = false;
+		m_inputPipe = activeInputPipe;
 	}
+	m_inputWriter = std::thread(&RDSTerminalTaskRunner::inputWriterLoop, this, activeInputPipe);
 
 	const auto deadline = std::chrono::steady_clock::now()
 		+ std::chrono::seconds(timeoutSeconds);
@@ -211,7 +302,13 @@ HRESULT RDSTerminalTaskRunner::run(
 	HRESULT drainResult = S_OK;
 	while (WaitForSingleObject(processHandle.get(), 0) == WAIT_TIMEOUT)
 	{
-		drainResult = DrainTerminalOutput(outputRead.get(), &totalOutput, outputCallback);
+		drainResult = DrainTerminalOutput(
+			outputRead.get(),
+			&totalOutput,
+			cancelRequested,
+			deadline,
+			true,
+			outputCallback);
 		if (FAILED(drainResult))
 		{
 			TerminateJobObject(job.get(), ERROR_BUFFER_OVERFLOW);
@@ -231,14 +328,11 @@ HRESULT RDSTerminalTaskRunner::run(
 		}
 		Sleep(PROCESS_POLL_MILLISECONDS);
 	}
+	// Terminate job before stopping the input writer so any blocked stdin WriteFile unblocks immediately.
+	TerminateJobObject(job.get(), ERROR_SUCCESS);
 	WaitForSingleObject(processHandle.get(), 5000);
-	DrainTerminalOutput(outputRead.get(), &totalOutput, outputCallback);
-	{
-		std::lock_guard<std::mutex> lock(m_inputMutex);
-		if (m_inputPipe != nullptr)
-			CloseHandle(m_inputPipe);
-		m_inputPipe = nullptr;
-	}
+	stopInputWriter();
+	DrainTerminalOutput(outputRead.get(), &totalOutput, nullptr, deadline, false, outputCallback);
 
 	DWORD exitCode = static_cast<DWORD>(-1);
 	if (!GetExitCodeProcess(processHandle.get(), &exitCode))
@@ -283,24 +377,16 @@ HRESULT RDSTerminalTaskRunner::writeInput(const std::wstring &input)
 		nullptr) != size)
 		return HRESULT_FROM_WIN32(GetLastError());
 
-	std::lock_guard<std::mutex> lock(m_inputMutex);
-	if (m_inputPipe == nullptr)
-		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
-	std::size_t offset = 0;
-	while (offset < bytes.size())
 	{
-		DWORD written = 0;
-		if (!WriteFile(
-			m_inputPipe,
-			bytes.data() + offset,
-			static_cast<DWORD>(bytes.size() - offset),
-			&written,
-			nullptr))
-			return HRESULT_FROM_WIN32(GetLastError());
-		if (written == 0)
-			return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-		offset += written;
+		std::lock_guard<std::mutex> lock(m_inputMutex);
+		if (m_inputPipe == nullptr || m_inputStopping)
+			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		if (bytes.size() > MAXIMUM_PENDING_INPUT_BYTES - m_pendingInputBytes)
+			return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+		m_pendingInputBytes += bytes.size();
+		m_pendingInput.push_back(std::move(bytes));
 	}
+	m_inputAvailable.notify_one();
 	return S_OK;
 }
 }

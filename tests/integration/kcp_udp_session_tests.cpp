@@ -9,6 +9,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <rdpencomapi.h>
+#include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +28,7 @@
 #include <vector>
 
 #include "remote/data_plane_auth.h"
+#include "remote/rdp_transport_stream.h"
 #include "remote/udp_envelope.h"
 
 namespace
@@ -616,6 +620,148 @@ bool TestIdleAndAcknowledgementTimeout()
 		&& client.state() == remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState;
 }
 
+class RDSNoopStreamEvents final
+	: public Microsoft::WRL::RuntimeClass<
+		Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+		IRDPSRAPITransportStreamEvents>
+{
+public:
+	void STDMETHODCALLTYPE OnWriteCompleted(IRDPSRAPITransportStreamBuffer *buffer) override
+	{
+		UNREFERENCED_PARAMETER(buffer);
+	}
+	void STDMETHODCALLTYPE OnReadCompleted(IRDPSRAPITransportStreamBuffer *buffer) override
+	{
+		UNREFERENCED_PARAMETER(buffer);
+	}
+	void STDMETHODCALLTYPE OnStreamClosed(HRESULT result) override
+	{
+		UNREFERENCED_PARAMETER(result);
+	}
+};
+
+bool TestClockSkewLeaseAndExactOffsetStream()
+{
+	auto serverOffer = TestOffer(remote::RDSDataEndpointRole::ServerDataEndpointRole);
+	auto clientOffer = TestOffer(remote::RDSDataEndpointRole::ClientDataEndpointRole);
+	const std::int64_t nowUnix = static_cast<std::int64_t>(std::time(nullptr));
+	const std::int64_t nowSteadyMs = static_cast<std::int64_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+	// Anchor both sides to HELLO_OK relay timestamps 2 hours ahead (server) and 2 hours behind (client)
+	// relative to local wall clock, proving both start() and renewLease() ignore local wall-clock jumps.
+	serverOffer.serverTimeBaseUnix = nowUnix + 7200;
+	serverOffer.serverTimeBaseSteadyMs = nowSteadyMs;
+	serverOffer.expiresAtUnix = serverOffer.serverTimeBaseUnix + 180;
+	clientOffer.serverTimeBaseUnix = nowUnix - 7200;
+	clientOffer.serverTimeBaseSteadyMs = nowSteadyMs;
+	clientOffer.expiresAtUnix = clientOffer.serverTimeBaseUnix + 180;
+
+	RDSFakeKturn relay;
+	if (relay.start(&serverOffer, &clientOffer) != ERROR_SUCCESS)
+		return false;
+
+	remote::RDSKcpUdpSession server;
+	remote::RDSKcpUdpSession client;
+	remote::RDSAeadKeyMaterial serverKeys;
+	remote::RDSAeadKeyMaterial clientKeys;
+	if (!BuildTestKeys(serverOffer, &serverKeys, &clientKeys)
+		|| server.start(serverOffer, std::move(serverKeys)) != ERROR_SUCCESS
+		|| client.start(clientOffer, std::move(clientKeys)) != ERROR_SUCCESS
+		|| !WaitForActive(&server, &client))
+	{
+		return false;
+	}
+	// clientOffer.expiresAtUnix is ~7020s behind local wall clock; monotonic anchor must keep it active
+	// AND accept a renewal whose relay timestamp is still ~6960s behind local wall clock!
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	if (server.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState
+		|| client.state() != remote::RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
+	{
+		return false;
+	}
+	const auto buildLeasePayload = [](const remote::RDSDataOffer &offer, std::int64_t expiresAtUnix)
+	{
+		std::vector<std::uint8_t> payload(32, 0);
+		std::copy(offer.routeId.begin(), offer.routeId.end(), payload.begin());
+		const std::uint64_t exp = static_cast<std::uint64_t>(expiresAtUnix);
+		for (std::size_t index = 0; index < 8; ++index)
+		{
+			payload[16U + index] = static_cast<std::uint8_t>((offer.generation >> ((7U - index) * 8U)) & 0xFFU);
+			payload[24U + index] = static_cast<std::uint8_t>((exp >> ((7U - index) * 8U)) & 0xFFU);
+		}
+		return payload;
+	};
+	if (client.renewLease(buildLeasePayload(clientOffer, clientOffer.serverTimeBaseUnix + 240)) != ERROR_SUCCESS
+		|| server.renewLease(buildLeasePayload(serverOffer, serverOffer.serverTimeBaseUnix + 240)) != ERROR_SUCCESS
+		|| client.renewLease(buildLeasePayload(clientOffer, clientOffer.serverTimeBaseUnix - 10)) != ERROR_INVALID_DATA)
+	{
+		return false;
+	}
+
+	auto stream = Microsoft::WRL::Make<remote::RDSRdpTransportStream>(&server);
+	auto events = Microsoft::WRL::Make<RDSNoopStreamEvents>();
+	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> buffer;
+	if (!stream || !events || FAILED(stream->Open(events.Get()))
+		|| FAILED(stream->AllocBuffer(256, buffer.GetAddressOf())) || !buffer)
+	{
+		return false;
+	}
+	BYTE *storage = nullptr;
+	if (FAILED(buffer->get_Storage(&storage)) || storage == nullptr)
+		return false;
+
+	// Put a stale 16-byte TPKT frame at offset 32, and a real 16-byte TLS record at offset 0.
+	std::fill(storage, storage + 256, static_cast<BYTE>(0xAA));
+	const std::vector<std::uint8_t> staleTpkt = {
+		0x03, 0x00, 0x00, 0x10, 0xDE, 0xAD, 0xBE, 0xEF,
+		0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF
+	};
+	std::copy(staleTpkt.begin(), staleTpkt.end(), storage + 32);
+	const std::vector<std::uint8_t> tlsRecord = {
+		0x17, 0x03, 0x03, 0x00, 0x0B, 'h', 'e', 'l', 'l', 'o', '-', 'r', 'd', 'p', '!', '1'
+	};
+	std::copy(tlsRecord.begin(), tlsRecord.end(), storage);
+
+	// Case 1: Loopback-bridge exact offset flag must deliver offset 0 verbatim.
+	if (FAILED(buffer->put_Flags(remote::RDS_TRANSPORT_BUFFER_FLAG_EXACT_OFFSET))
+		|| FAILED(buffer->put_PayloadOffset(0))
+		|| FAILED(buffer->put_PayloadSize(static_cast<long>(tlsRecord.size())))
+		|| FAILED(stream->WriteBuffer(buffer.Get()))
+		|| !ReceiveExact(&client, tlsRecord))
+	{
+		stream->shutdown();
+		return false;
+	}
+
+	// Case 2: Without the flag, non-zero byte at offset 0 must NOT scan past offset 0 into stale TPKT at offset 32.
+	if (FAILED(buffer->put_Flags(0))
+		|| FAILED(buffer->put_PayloadOffset(0))
+		|| FAILED(buffer->put_PayloadSize(static_cast<long>(tlsRecord.size())))
+		|| FAILED(stream->WriteBuffer(buffer.Get()))
+		|| !ReceiveExact(&client, tlsRecord))
+	{
+		stream->shutdown();
+		return false;
+	}
+
+	// Case 3: Direct COM leading zero-filled header (4 zero bytes) before a TPKT frame still resolves cleanly.
+	std::fill(storage, storage + 64, static_cast<BYTE>(0));
+	std::copy(staleTpkt.begin(), staleTpkt.end(), storage + 4);
+	if (FAILED(buffer->put_Flags(0))
+		|| FAILED(buffer->put_PayloadOffset(0))
+		|| FAILED(buffer->put_PayloadSize(static_cast<long>(staleTpkt.size())))
+		|| FAILED(stream->WriteBuffer(buffer.Get()))
+		|| !ReceiveExact(&client, staleTpkt))
+	{
+		stream->shutdown();
+		return false;
+	}
+
+	stream->shutdown();
+	return true;
+}
+
 } // namespace
 
 int main(int argumentCount, char *arguments[])
@@ -647,7 +793,8 @@ int main(int argumentCount, char *arguments[])
 	remote::RDSKcpUdpSessionConfiguration constrainedClient;
 	constrainedClient.maximumPendingReadBytes = 8191;
 	if (!TestRealUdpKcpStream(0, 9, constrainedClient, false) || !TestBlockedBindingTimesOut()
-		|| !TestIdleAndAcknowledgementTimeout() || !TestLeaseRenewal())
+		|| !TestIdleAndAcknowledgementTimeout() || !TestLeaseRenewal()
+		|| !TestClockSkewLeaseAndExactOffsetStream())
 	{
 		std::cerr << "Real UDP/KCP session test failed.\n";
 		return 1;

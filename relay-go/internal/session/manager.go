@@ -18,6 +18,7 @@ var (
 
 type record struct {
 	key            string
+	ownerKey       string
 	serverID       uint64
 	sessionID      [16]byte
 	server         bool
@@ -39,6 +40,7 @@ type Peer struct {
 type Manager struct {
 	mutex                    sync.Mutex
 	servers                  map[string]uint64
+	owners                   map[string]uint64
 	endpoints                map[uint64]*record
 	routes                   map[[16]byte]route
 	maximumSessions          int
@@ -53,6 +55,7 @@ func NewManager() *Manager {
 func NewManagerWithLimits(maximumSessions int, maximumSessionsPerServer int) *Manager {
 	return &Manager{
 		servers:                  make(map[string]uint64),
+		owners:                   make(map[string]uint64),
 		endpoints:                make(map[uint64]*record),
 		routes:                   make(map[[16]byte]route),
 		maximumSessions:          maximumSessions,
@@ -92,6 +95,71 @@ func (manager *Manager) RegisterToken(
 		remainingUses:  maximumUses,
 	}
 	return nil
+}
+
+// RegisterOrReplaceToken registers a cryptographically verified owner for token.
+// Prefer RegisterOrReplaceOwnerToken when a durable verified device identity is available.
+func (manager *Manager) RegisterOrReplaceToken(
+	token string,
+	endpointID uint64,
+	expiresAt time.Time,
+	maximumUses int,
+) (uint64, []Peer, error) {
+	return manager.RegisterOrReplaceOwnerToken("", token, endpointID, expiresAt, maximumUses)
+}
+
+// RegisterOrReplaceOwnerToken registers a cryptographically verified device identity.
+// Lookups use the durable ownerKey index first so stale endpoints and their active
+// sessions are still superseded even if their earlier pairing token already expired
+// or exhausted its remainingUses.
+func (manager *Manager) RegisterOrReplaceOwnerToken(
+	ownerKey string,
+	token string,
+	endpointID uint64,
+	expiresAt time.Time,
+	maximumUses int,
+) (uint64, []Peer, error) {
+	if token == "" || maximumUses < 0 {
+		return 0, nil, ErrInvalidToken
+	}
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+
+	if _, exists := manager.endpoints[endpointID]; exists {
+		return 0, nil, ErrAlreadyKnown
+	}
+
+	var replacedID uint64
+	var replacedPeers []Peer
+	if ownerKey != "" {
+		if existingID, exists := manager.owners[ownerKey]; exists && existingID != endpointID {
+			replacedID = existingID
+			replacedPeers = manager.removeLocked(existingID)
+		}
+	}
+	if existingID, exists := manager.servers[token]; exists && existingID != endpointID {
+		existingRecord := manager.endpoints[existingID]
+		if ownerKey != "" && existingRecord != nil && existingRecord.ownerKey != "" && existingRecord.ownerKey != ownerKey {
+			return 0, nil, ErrDuplicateKey
+		}
+		if replacedID == 0 {
+			replacedID = existingID
+		}
+		replacedPeers = append(replacedPeers, manager.removeLocked(existingID)...)
+	}
+
+	manager.servers[token] = endpointID
+	if ownerKey != "" {
+		manager.owners[ownerKey] = endpointID
+	}
+	manager.endpoints[endpointID] = &record{
+		key:            token,
+		ownerKey:       ownerKey,
+		server:         true,
+		tokenExpiresAt: expiresAt,
+		remainingUses:  maximumUses,
+	}
+	return replacedID, replacedPeers, nil
 }
 
 func (manager *Manager) RotateToken(
@@ -225,7 +293,10 @@ func (manager *Manager) Peer(endpointID uint64, sessionID [16]byte) (uint64, boo
 func (manager *Manager) Remove(endpointID uint64) []Peer {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
+	return manager.removeLocked(endpointID)
+}
 
+func (manager *Manager) removeLocked(endpointID uint64) []Peer {
 	endpointRecord := manager.endpoints[endpointID]
 	if endpointRecord == nil {
 		return nil
@@ -245,6 +316,9 @@ func (manager *Manager) Remove(endpointID uint64) []Peer {
 	}
 
 	manager.removeServerToken(endpointRecord, endpointID)
+	if endpointRecord.ownerKey != "" && manager.owners[endpointRecord.ownerKey] == endpointID {
+		delete(manager.owners, endpointRecord.ownerKey)
+	}
 	peers := make([]Peer, 0)
 	for sessionID, currentRoute := range manager.routes {
 		if currentRoute.serverID != endpointID {

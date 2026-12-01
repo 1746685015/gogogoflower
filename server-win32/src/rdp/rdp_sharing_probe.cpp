@@ -10,11 +10,16 @@
 
 #include <windows.h>
 #include <rdpencomapi.h>
+#include <shobjidl.h>
 #include <wrl/client.h>
 
 #include <oaidl.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -26,7 +31,289 @@ namespace remote
 {
 namespace
 {
-constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 33;
+constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 8;
+constexpr long DEFAULT_HOST_COLOR_DEPTH = 32;
+// Standard Win32 OCR_* cursor IDs (session-memory only; SPI_SETCURSORS restores all from user scheme).
+constexpr std::array<DWORD, 13> HOST_SYSTEM_CURSOR_IDS = {
+	32512U, // OCR_NORMAL      (IDC_ARROW)
+	32513U, // OCR_IBEAM       (IDC_IBEAM)
+	32514U, // OCR_WAIT        (IDC_WAIT)
+	32515U, // OCR_CROSS       (IDC_CROSS)
+	32516U, // OCR_UP          (IDC_UPARROW)
+	32642U, // OCR_SIZENWSE    (IDC_SIZENWSE)
+	32643U, // OCR_SIZENESW    (IDC_SIZENESW)
+	32644U, // OCR_SIZEWE      (IDC_SIZEWE)
+	32645U, // OCR_SIZENS      (IDC_SIZENS)
+	32646U, // OCR_SIZEALL     (IDC_SIZEALL)
+	32648U, // OCR_NO          (IDC_NO)
+	32649U, // OCR_HAND        (IDC_HAND)
+	32650U  // OCR_APPSTARTING (IDC_APPSTARTING)
+};
+
+std::atomic<bool> g_hostSystemCursorsHidden{false};
+std::atomic<bool> g_hostCursorRestoreRegistered{false};
+LPTOP_LEVEL_EXCEPTION_FILTER g_previousExceptionFilter = nullptr;
+
+void RestoreHostSystemCursorsIfHidden()
+{
+	if (g_hostSystemCursorsHidden.exchange(false, std::memory_order_acq_rel))
+		SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+}
+
+LONG WINAPI HostCursorCrashRestoreFilter(EXCEPTION_POINTERS *exceptionInfo)
+{
+	RestoreHostSystemCursorsIfHidden();
+	if (g_previousExceptionFilter != nullptr)
+		return g_previousExceptionFilter(exceptionInfo);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void EnsureHostCursorRestoreHooks()
+{
+	if (!g_hostCursorRestoreRegistered.exchange(true, std::memory_order_acq_rel))
+	{
+		std::atexit(&RestoreHostSystemCursorsIfHidden);
+		g_previousExceptionFilter = SetUnhandledExceptionFilter(&HostCursorCrashRestoreFilter);
+	}
+}
+
+HCURSOR CreateHostTransparentCursor()
+{
+	int size = GetSystemMetrics(SM_CXCURSOR);
+	if (size < 32 || size > 128)
+		size = 32;
+	BITMAPINFO info{};
+	info.bmiHeader.biSize = sizeof(info.bmiHeader);
+	info.bmiHeader.biWidth = size;
+	info.bmiHeader.biHeight = -size;
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	info.bmiHeader.biCompression = BI_RGB;
+
+	void *bits = nullptr;
+	const HDC screen = GetDC(nullptr);
+	const HBITMAP colorBitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+	if (screen != nullptr)
+		ReleaseDC(nullptr, screen);
+	if (colorBitmap == nullptr || bits == nullptr)
+	{
+		if (colorBitmap != nullptr)
+			DeleteObject(colorBitmap);
+		return nullptr;
+	}
+	std::memset(bits, 0, static_cast<std::size_t>(size) * static_cast<std::size_t>(size) * 4U);
+
+	const int maskStride = ((size + 15) / 16) * 2;
+	std::vector<std::uint8_t> maskBytes(static_cast<std::size_t>(maskStride * size), 0xFFU);
+	const HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, maskBytes.data());
+	HCURSOR cursor = nullptr;
+	if (maskBitmap != nullptr)
+	{
+		ICONINFO iconInfo{};
+		iconInfo.fIcon = FALSE;
+		iconInfo.xHotspot = 0;
+		iconInfo.yHotspot = 0;
+		iconInfo.hbmMask = maskBitmap;
+		iconInfo.hbmColor = colorBitmap;
+		cursor = reinterpret_cast<HCURSOR>(CreateIconIndirect(&iconInfo));
+		DeleteObject(maskBitmap);
+	}
+	DeleteObject(colorBitmap);
+	return cursor;
+}
+
+struct RDSCapturePacingProfile
+{
+	long baseMs;
+	long moderateMs;
+	long heavyMs;
+	long severeMs;
+};
+
+bool ClassifyHostCursorOperation(RDSDisplayOptionOperation *operation)
+{
+	if (operation == nullptr)
+		return false;
+	CURSORINFO cursorInfo{};
+	cursorInfo.cbSize = sizeof(cursorInfo);
+	if (!GetCursorInfo(&cursorInfo))
+		return false;
+	if ((cursorInfo.flags & CURSOR_SHOWING) == 0 || cursorInfo.hCursor == nullptr)
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
+		return true;
+	}
+
+	const HCURSOR active = cursorInfo.hCursor;
+	if (active == LoadCursorW(nullptr, IDC_ARROW)
+		|| active == LoadCursorW(nullptr, IDC_APPSTARTING))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_IBEAM))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorIBeamDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_HAND))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorHandDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_SIZEWE))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorSizeWEDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_SIZENS))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorSizeNSDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_SIZENWSE))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorSizeNWSEDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_SIZENESW))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorSizeNESWDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_WAIT))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorWaitDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_SIZEALL))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorSizeAllDisplayOption;
+		return true;
+	}
+	if (active == LoadCursorW(nullptr, IDC_CROSS))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorCrossDisplayOption;
+		return true;
+	}
+
+	ICONINFO iconInfo{};
+	if (!GetIconInfo(active, &iconInfo))
+	{
+		*operation = RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
+		return true;
+	}
+	bool isOpaqueArrow = false;
+	if (iconInfo.hbmColor != nullptr)
+	{
+		BITMAP bitmap{};
+		if (GetObjectW(iconInfo.hbmColor, sizeof(bitmap), &bitmap) == sizeof(bitmap)
+			&& bitmap.bmWidth > 0 && bitmap.bmHeight > 0)
+		{
+			const DWORD margin = (std::max)(4UL, static_cast<DWORD>(bitmap.bmWidth / 6));
+			isOpaqueArrow = iconInfo.xHotspot <= margin && iconInfo.yHotspot <= margin;
+		}
+	}
+	if (iconInfo.hbmMask != nullptr)
+		DeleteObject(iconInfo.hbmMask);
+	if (iconInfo.hbmColor != nullptr)
+		DeleteObject(iconInfo.hbmColor);
+	*operation = isOpaqueArrow
+		? RDSDisplayOptionOperation::HostCursorArrowDisplayOption
+		: RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
+	return true;
+}
+
+RDSCapturePacingProfile PacingProfileForMode(RDSDisplayQualityMode mode)
+{
+	switch (mode)
+	{
+	case RDSDisplayQualityMode::Fast:
+		return {50, 75, 110, 160};
+	case RDSDisplayQualityMode::Balanced:
+		return {33, 50, 75, 115};
+	case RDSDisplayQualityMode::Crisp:
+	default:
+		return {DEFAULT_CAPTURE_INTERVAL_MS, 16, 28, 50};
+	}
+}
+
+void ApplySessionBoolProperty(
+	IRDPSRAPISessionProperties *properties,
+	const wchar_t *name,
+	bool enabled)
+{
+	if (properties == nullptr || name == nullptr)
+		return;
+	RDSScopedBStr propertyName(name);
+	if (!propertyName.isValid())
+		return;
+	VARIANT value{};
+	value.vt = VT_BOOL;
+	value.boolVal = enabled ? VARIANT_TRUE : VARIANT_FALSE;
+	(void)properties->put_Property(propertyName.value(), value);
+}
+
+void ApplySessionIntProperty(
+	IRDPSRAPISessionProperties *properties,
+	const wchar_t *name,
+	long propertyValue)
+{
+	if (properties == nullptr || name == nullptr)
+		return;
+	RDSScopedBStr propertyName(name);
+	if (!propertyName.isValid())
+		return;
+	VARIANT value{};
+	value.vt = VT_I4;
+	value.lVal = propertyValue;
+	(void)properties->put_Property(propertyName.value(), value);
+}
+
+void ConfigureHighRefreshSessionProperties(IRDPSRAPISharingSession *session)
+{
+	if (session == nullptr)
+		return;
+	Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
+	if (FAILED(session->get_Properties(properties.GetAddressOf())) || !properties)
+		return;
+	// Enable Windows 10/11 RDP8 full-screen AVC/H.264 hardware-accelerated graphics pipeline
+	// and preserve native DWM composition for smooth minimize/maximize window animations.
+	// Older Windows versions (e.g. Win7) safely ignore unsupported properties.
+	ApplySessionBoolProperty(properties.Get(), L"EnableAvcCodecFullScreenMode", true);
+	ApplySessionIntProperty(properties.Get(), L"AvcHwEncodeMode", 1);
+	ApplySessionBoolProperty(properties.Get(), L"ForceScaleOptimization", true);
+	ApplySessionBoolProperty(properties.Get(), L"EnableOcclusionRemoval", true);
+	ApplySessionBoolProperty(properties.Get(), L"DisableDWMConfiguration", true);
+	ApplySessionIntProperty(properties.Get(), L"MaxCompressionLevel", 3);
+}
+
+bool IsCapturePacingUnsupportedResult(HRESULT result)
+{
+	return result == E_NOTIMPL
+		|| result == DISP_E_MEMBERNOTFOUND
+		|| result == DISP_E_UNKNOWNNAME
+		|| result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+}
+
+HRESULT ApplyFrameCaptureInterval(
+	IRDPSRAPISharingSession *session,
+	long intervalMs)
+{
+	if (session == nullptr)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
+	HRESULT result = session->get_Properties(properties.GetAddressOf());
+	if (FAILED(result))
+		return result;
+	RDSScopedBStr name(L"FrameCaptureIntervalInMs");
+	if (!name.isValid())
+		return E_OUTOFMEMORY;
+	VARIANT value{};
+	value.vt = VT_I4;
+	value.lVal = intervalMs;
+	return properties->put_Property(name.value(), value);
+}
 
 struct RDSDisplayInformation
 {
@@ -83,6 +370,7 @@ RDSSharingProbe::RDSSharingProbe()
 	: m_session()
 	, m_sharedDisplayDevice()
 	, m_isOpen(false)
+	, m_qualityMode(RDSDisplayQualityMode::Crisp)
 	, m_captureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
 	, m_capturePacingSupported(true)
 	, m_lastCapturePressure()
@@ -114,9 +402,25 @@ HRESULT RDSSharingProbe::open()
 		return S_OK;
 
 	const RDSScopedDisplayDpi displayDpi;
+	// Keep native 32-bit color depth so Windows 10/11 can engage modern RDP8 GFX / ClearCodec /
+	// AVC H.264 encoding instead of falling back to heavy legacy 16-bit RLE bitmaps.
+	(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
+	ConfigureHighRefreshSessionProperties(m_session.Get());
+	(void)ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
 	const HRESULT result = m_session->Open();
 	if (SUCCEEDED(result))
+	{
 		m_isOpen = true;
+		// Keep Windows native minimize/maximize/open/close DWM animations enabled in Balanced and Crisp
+		// modes; only suppress animations when the viewer explicitly selects Fast (weak-network) mode.
+		if (m_qualityMode == RDSDisplayQualityMode::Fast)
+			suppressWindowAnimations();
+		const HRESULT pacingResult = ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
+		if (SUCCEEDED(pacingResult))
+			m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
+		else if (IsCapturePacingUnsupportedResult(pacingResult))
+			m_capturePacingSupported = false;
+	}
 	return result;
 }
 
@@ -249,37 +553,60 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 			item.pdispVal->QueryInterface(IID_PPV_ARGS(attendee.GetAddressOf()));
 		else if (item.vt == VT_UNKNOWN && item.punkVal != nullptr)
 			item.punkVal->QueryInterface(IID_PPV_ARGS(attendee.GetAddressOf()));
+		HRESULT controlResult = S_OK;
 		if (attendee)
 		{
 			RDSScopedBStr remoteName;
-			result = attendee->get_RemoteName(remoteName.receive());
-			if (SUCCEEDED(result) && remoteName.string() == attendeeName)
+			if (SUCCEEDED(attendee->get_RemoteName(remoteName.receive()))
+				&& remoteName.string() == attendeeName)
 			{
-				result = attendee->put_ControlLevel(controlLevel);
-				if (SUCCEEDED(result))
+				controlResult = attendee->put_ControlLevel(controlLevel);
+				if (SUCCEEDED(controlResult))
 				{
 					++(*changedAttendees);
 					long id = CONST_ATTENDEE_ID_HOST;
-					if (m_whiteboardChannel.isOpen() && SUCCEEDED(attendee->get_Id(&id)) && id > CONST_ATTENDEE_ID_HOST)
+					if (SUCCEEDED(attendee->get_Id(&id)) && id > CONST_ATTENDEE_ID_HOST)
 					{
-						if (controlLevel == CTRL_LEVEL_INTERACTIVE)
+						if (m_whiteboardChannel.isOpen())
 						{
-							if (m_whiteboardAttendee > CONST_ATTENDEE_ID_HOST && m_whiteboardAttendee != id)
-								m_whiteboardChannel.setAccess(m_whiteboardAttendee, false);
-							m_whiteboardAttendee = SUCCEEDED(m_whiteboardChannel.setAccess(id, true)) ? id : CONST_ATTENDEE_ID_HOST;
+							if (controlLevel == CTRL_LEVEL_INTERACTIVE)
+							{
+								if (m_whiteboardAttendee > CONST_ATTENDEE_ID_HOST && m_whiteboardAttendee != id)
+									m_whiteboardChannel.setAccess(m_whiteboardAttendee, false);
+								m_whiteboardAttendee = SUCCEEDED(m_whiteboardChannel.setAccess(id, true)) ? id : CONST_ATTENDEE_ID_HOST;
+							}
+							else if (controlLevel == CTRL_LEVEL_VIEW && m_whiteboardAttendee == id)
+							{
+								m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
+								m_whiteboardChannel.setAccess(id, false);
+							}
 						}
-						else if (controlLevel == CTRL_LEVEL_VIEW && m_whiteboardAttendee == id)
+						if (m_displayOptionsChannel.isOpen())
 						{
-							m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
-							m_whiteboardChannel.setAccess(id, false);
+							if (controlLevel == CTRL_LEVEL_INTERACTIVE)
+							{
+								if (m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST && m_displayOptionsAttendee != id)
+									m_displayOptionsChannel.setAccess(m_displayOptionsAttendee, false);
+								m_displayOptionsAttendee = SUCCEEDED(m_displayOptionsChannel.setAccess(id, true))
+									? id : CONST_ATTENDEE_ID_HOST;
+								m_hasSentHostCursor = false;
+							}
+							else if (controlLevel == CTRL_LEVEL_VIEW && m_displayOptionsAttendee == id)
+							{
+								m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+								m_hasSentHostCursor = false;
+								m_displayOptionsChannel.setAccess(id, false);
+								(void)setHostCursorHidden(false);
+								(void)setWallpaperHidden(false);
+							}
 						}
 					}
 				}
 			}
 		}
 		VariantClear(&item);
-		if (FAILED(result))
-			return result;
+		if (FAILED(controlResult))
+			return controlResult;
 	}
 
 	if (*changedAttendees == 0)
@@ -390,13 +717,306 @@ bool RDSSharingProbe::isWhiteboardAttendee(long attendee) const
 	return attendee > CONST_ATTENDEE_ID_HOST && attendee == m_whiteboardAttendee;
 }
 
+void RDSSharingProbe::resetWhiteboardAttendee()
+{
+	if (m_whiteboardAttendee > CONST_ATTENDEE_ID_HOST && m_whiteboardChannel.isOpen())
+		m_whiteboardChannel.setAccess(m_whiteboardAttendee, false);
+	m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
+}
+
+HRESULT RDSSharingProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive)
+{
+	if (!m_session)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
+	const HRESULT result = m_session->get_VirtualChannelManager(manager.GetAddressOf());
+	return SUCCEEDED(result)
+		? m_displayOptionsChannel.open(m_session.Get(), manager.Get(), std::move(receive))
+		: result;
+}
+
+HRESULT RDSSharingProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
+{
+	return m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST
+		? m_displayOptionsChannel.send(m_displayOptionsAttendee, operation)
+		: E_ACCESSDENIED;
+}
+
+bool RDSSharingProbe::isDisplayOptionsAttendee(long attendee) const
+{
+	return attendee > CONST_ATTENDEE_ID_HOST && attendee == m_displayOptionsAttendee;
+}
+
+void RDSSharingProbe::resetDisplayOptionsAttendee()
+{
+	if (m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST && m_displayOptionsChannel.isOpen())
+		m_displayOptionsChannel.setAccess(m_displayOptionsAttendee, false);
+	m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+	m_hasSentHostCursor = false;
+	(void)setHostCursorHidden(false);
+	(void)setWallpaperHidden(false);
+	(void)setDisplayQualityMode(RDSDisplayQualityMode::Crisp);
+}
+
+void RDSSharingProbe::suppressWindowAnimations()
+{
+	// Update session memory only (flags=0) so user registry preferences are never modified.
+	if (!m_savedAnimationValid)
+	{
+		ANIMATIONINFO info{};
+		info.cbSize = sizeof(info);
+		if (SystemParametersInfoW(SPI_GETANIMATION, info.cbSize, &info, 0) && info.iMinAnimate != 0)
+		{
+			ANIMATIONINFO disabled = info;
+			disabled.iMinAnimate = 0;
+			if (SystemParametersInfoW(SPI_SETANIMATION, disabled.cbSize, &disabled, 0))
+			{
+				m_savedAnimation = info;
+				m_savedAnimationValid = true;
+			}
+		}
+	}
+	// Windows 10/11 DWM fade/zoom animations emit 10+ intermediate full-screen blended frames
+	// during window open/minimize; disabling client-area, menu, and full-window-drag effects
+	// in session memory cuts window-transition traffic dramatically.
+	if (!m_savedClientAreaAnimationValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, nullptr, 0))
+			{
+				m_savedClientAreaAnimation = enabled;
+				m_savedClientAreaAnimationValid = true;
+			}
+		}
+	}
+	if (!m_savedDragFullWindowsValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, FALSE, nullptr, 0))
+			{
+				m_savedDragFullWindows = enabled;
+				m_savedDragFullWindowsValid = true;
+			}
+		}
+	}
+	if (!m_savedMenuAnimationValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETMENUANIMATION, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETMENUANIMATION, 0, nullptr, 0))
+			{
+				m_savedMenuAnimation = enabled;
+				m_savedMenuAnimationValid = true;
+			}
+		}
+	}
+}
+
+HRESULT RDSSharingProbe::setWallpaperHidden(bool hidden)
+{
+	if (hidden == m_wallpaperHidden)
+		return S_OK;
+	if (hidden)
+	{
+		// Prefer IDesktopWallpaper::Enable(FALSE) on Windows 8/10/11: works cleanly with
+		// Windows Spotlight, slideshows, and multi-monitor setups without touching registry paths.
+		Microsoft::WRL::ComPtr<IDesktopWallpaper> desktopWallpaper;
+		if (SUCCEEDED(CoCreateInstance(
+			CLSID_DesktopWallpaper,
+			nullptr,
+			CLSCTX_LOCAL_SERVER,
+			IID_PPV_ARGS(desktopWallpaper.GetAddressOf())))
+			&& SUCCEEDED(desktopWallpaper->Enable(FALSE)))
+		{
+			m_wallpaperUsedCom = true;
+			m_wallpaperHidden = true;
+			return S_OK;
+		}
+		m_wallpaperUsedCom = false;
+		std::array<wchar_t, 4096> currentWallpaper{};
+		if (!SystemParametersInfoW(
+			SPI_GETDESKWALLPAPER,
+			static_cast<UINT>(currentWallpaper.size()),
+			currentWallpaper.data(),
+			0))
+		{
+			return HRESULT_FROM_WIN32(GetLastError());
+		}
+		m_savedWallpaper.assign(currentWallpaper.data());
+		m_savedWallpaperWasSolid = m_savedWallpaper.empty();
+		if (!m_savedWallpaperWasSolid)
+		{
+			wchar_t emptyPath[] = L"";
+			// Broadcast repaint without SPIF_UPDATEINIFILE so the original wallpaper path remains in registry.
+			if (!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, emptyPath, SPIF_SENDCHANGE))
+			{
+				const DWORD error = GetLastError();
+				m_savedWallpaper.clear();
+				return HRESULT_FROM_WIN32(error);
+			}
+		}
+		m_wallpaperHidden = true;
+		return S_OK;
+	}
+	m_wallpaperHidden = false;
+	HRESULT result = S_OK;
+	if (m_wallpaperUsedCom)
+	{
+		m_wallpaperUsedCom = false;
+		Microsoft::WRL::ComPtr<IDesktopWallpaper> desktopWallpaper;
+		result = CoCreateInstance(
+			CLSID_DesktopWallpaper,
+			nullptr,
+			CLSCTX_LOCAL_SERVER,
+			IID_PPV_ARGS(desktopWallpaper.GetAddressOf()));
+		if (SUCCEEDED(result))
+			result = desktopWallpaper->Enable(TRUE);
+		return result;
+	}
+	if (!m_savedWallpaperWasSolid && !m_savedWallpaper.empty())
+	{
+		if (!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, m_savedWallpaper.data(), SPIF_SENDCHANGE))
+			result = HRESULT_FROM_WIN32(GetLastError());
+	}
+	m_savedWallpaper.clear();
+	m_savedWallpaperWasSolid = false;
+	return result;
+}
+
+bool RDSSharingProbe::isWallpaperHidden() const
+{
+	return m_wallpaperHidden;
+}
+
+HRESULT RDSSharingProbe::setHostCursorHidden(bool hidden)
+{
+	if (hidden == m_hostCursorHidden)
+		return S_OK;
+	if (hidden)
+	{
+		EnsureHostCursorRestoreHooks();
+		const HCURSOR baseBlank = CreateHostTransparentCursor();
+		if (baseBlank == nullptr)
+			return HRESULT_FROM_WIN32(GetLastError());
+		bool anyReplaced = false;
+		for (const DWORD cursorId : HOST_SYSTEM_CURSOR_IDS)
+		{
+			const HCURSOR copy = reinterpret_cast<HCURSOR>(CopyIcon(baseBlank));
+			if (copy == nullptr)
+				continue;
+			if (SetSystemCursor(copy, cursorId))
+				anyReplaced = true;
+			else
+				DestroyIcon(copy);
+		}
+		DestroyIcon(baseBlank);
+		if (!anyReplaced)
+		{
+			SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+			return HRESULT_FROM_WIN32(GetLastError());
+		}
+		m_hostCursorHidden = true;
+		g_hostSystemCursorsHidden.store(true, std::memory_order_release);
+		return S_OK;
+	}
+	m_hostCursorHidden = false;
+	g_hostSystemCursorsHidden.store(false, std::memory_order_release);
+	return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)
+		? S_OK
+		: HRESULT_FROM_WIN32(GetLastError());
+}
+
+bool RDSSharingProbe::isHostCursorHidden() const
+{
+	return m_hostCursorHidden;
+}
+
+HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
+{
+	m_qualityMode = mode;
+	m_lastCapturePressure = {};
+	if (!m_isOpen || !m_session)
+		return S_OK;
+	if (mode == RDSDisplayQualityMode::Fast)
+		suppressWindowAnimations();
+	else
+		restoreWindowAnimations();
+	const long targetInterval = PacingProfileForMode(mode).baseMs;
+	if (!m_capturePacingSupported)
+		return S_FALSE;
+	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), targetInterval);
+	if (SUCCEEDED(result))
+		m_captureIntervalMs = targetInterval;
+	else if (IsCapturePacingUnsupportedResult(result))
+		m_capturePacingSupported = false;
+	return result;
+}
+
+RDSDisplayQualityMode RDSSharingProbe::displayQualityMode() const
+{
+	return m_qualityMode;
+}
+
+void RDSSharingProbe::restoreWindowAnimations()
+{
+	if (m_savedMenuAnimationValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETMENUANIMATION,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedMenuAnimation != FALSE ? 1U : 0U)),
+			0);
+		m_savedMenuAnimationValid = false;
+		m_savedMenuAnimation = FALSE;
+	}
+	if (m_savedDragFullWindowsValid)
+	{
+		SystemParametersInfoW(SPI_SETDRAGFULLWINDOWS, m_savedDragFullWindows != FALSE ? TRUE : FALSE, nullptr, 0);
+		m_savedDragFullWindowsValid = false;
+		m_savedDragFullWindows = FALSE;
+	}
+	if (m_savedClientAreaAnimationValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETCLIENTAREAANIMATION,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedClientAreaAnimation != FALSE ? 1U : 0U)),
+			0);
+		m_savedClientAreaAnimationValid = false;
+		m_savedClientAreaAnimation = FALSE;
+	}
+	if (m_savedAnimationValid)
+	{
+		SystemParametersInfoW(SPI_SETANIMATION, m_savedAnimation.cbSize, &m_savedAnimation, 0);
+		m_savedAnimationValid = false;
+		m_savedAnimation = {};
+	}
+}
+
+void RDSSharingProbe::restoreDesktopEffects()
+{
+	(void)setHostCursorHidden(false);
+	(void)setWallpaperHidden(false);
+	restoreWindowAnimations();
+}
+
 void RDSSharingProbe::close()
 {
 	m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
 	m_whiteboardChannel.close();
+	m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+	m_hasSentHostCursor = false;
+	m_displayOptionsChannel.close();
+	restoreDesktopEffects();
 	if (m_isOpen && m_session)
 		m_session->Close();
 	m_isOpen = false;
+	m_qualityMode = RDSDisplayQualityMode::Crisp;
 	m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
 	m_capturePacingSupported = true;
 	m_lastCapturePressure = {};
@@ -408,39 +1028,51 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 {
 	if (!m_isOpen || !m_capturePacingSupported)
 		return S_FALSE;
-	// Let RDP coalesce desktop changes before encoding when the link falls behind.
-	long interval = DEFAULT_CAPTURE_INTERVAL_MS;
-	if (queuedMilliseconds >= 350)
-		interval = 125;
-	else if (queuedMilliseconds >= 100)
-		interval = 66;
+	const RDSCapturePacingProfile profile = PacingProfileForMode(m_qualityMode);
+	// Keep Crisp mode capturing through full 200ms DWM window minimize/maximize animation bursts
+	// before gently stepping down only on sustained network backlog.
+	const std::uint64_t moderateThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 200U : 110U;
+	const std::uint64_t heavyThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 360U : 240U;
+	const std::uint64_t severeThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 550U : 420U;
+	long interval = profile.baseMs;
+	if (queuedMilliseconds >= severeThreshold)
+		interval = profile.severeMs;
+	else if (queuedMilliseconds >= heavyThreshold)
+		interval = profile.heavyMs;
+	else if (queuedMilliseconds >= moderateThreshold)
+		interval = profile.moderateMs;
 	const auto now = std::chrono::steady_clock::now();
 	if (interval >= m_captureIntervalMs)
 		m_lastCapturePressure = now;
 	if (interval == m_captureIntervalMs
-		|| (interval < m_captureIntervalMs && now - m_lastCapturePressure < std::chrono::seconds(2)))
+		|| (interval < m_captureIntervalMs && now - m_lastCapturePressure < std::chrono::milliseconds(200)))
 	{
 		return S_FALSE;
 	}
 
-	Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
-	HRESULT result = m_session->get_Properties(properties.GetAddressOf());
-	if (FAILED(result))
-		return result;
-	RDSScopedBStr name(L"FrameCaptureIntervalInMs");
-	if (!name.isValid())
-		return E_OUTOFMEMORY;
-	VARIANT value{};
-	value.vt = VT_I4;
-	value.lVal = interval;
-	result = properties->put_Property(name.value(), value);
+	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), interval);
 	if (SUCCEEDED(result))
 		m_captureIntervalMs = interval;
-	else if (m_captureIntervalMs == DEFAULT_CAPTURE_INTERVAL_MS
-		&& (result == E_NOTIMPL || result == DISP_E_MEMBERNOTFOUND || result == DISP_E_UNKNOWNNAME
-			|| result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)))
+	else if (m_captureIntervalMs == profile.baseMs
+		&& IsCapturePacingUnsupportedResult(result))
 		m_capturePacingSupported = false;
 	return result;
+}
+
+void RDSSharingProbe::syncHostCursorShape()
+{
+	if (!m_isOpen || m_displayOptionsAttendee <= CONST_ATTENDEE_ID_HOST || !m_displayOptionsChannel.isOpen())
+		return;
+	RDSDisplayOptionOperation current = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
+	if (!ClassifyHostCursorOperation(&current))
+		return;
+	if (m_hasSentHostCursor && current == m_lastSentHostCursor)
+		return;
+	if (SUCCEEDED(m_displayOptionsChannel.send(m_displayOptionsAttendee, current)))
+	{
+		m_lastSentHostCursor = current;
+		m_hasSentHostCursor = true;
+	}
 }
 
 bool RDSSharingProbe::isOpen() const

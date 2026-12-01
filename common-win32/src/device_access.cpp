@@ -25,9 +25,12 @@ constexpr std::size_t NUMERIC_DEVICE_CODE_LENGTH = 9;
 constexpr std::size_t LEGACY_DEVICE_CODE_LENGTH = 20;
 constexpr std::uint64_t FIRST_DEVICE_NUMBER = 100000000;
 constexpr std::uint64_t DEVICE_NUMBER_COUNT = 900000000;
-constexpr std::size_t TEMPORARY_PASSWORD_LENGTH = 13;
-constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 16;
+constexpr std::size_t TEMPORARY_PASSWORD_LENGTH = 6;
+constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 8;
+constexpr std::size_t LEGACY_TEMPORARY_PASSWORD_LENGTH = 13;
+constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH_V2 = 16;
 constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH = 24;
+constexpr ULONGLONG PAKE_PBKDF2_ITERATIONS = 10000;
 constexpr wchar_t PASSWORD_ALPHABET[] = L"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 static_assert(std::size(PASSWORD_ALPHABET) == 33);
 constexpr wchar_t HEX_ALPHABET[] = L"0123456789abcdef";
@@ -96,7 +99,9 @@ bool FormatNumericDeviceCode(const std::wstring &fingerprint, std::string *code)
 
 bool IsPersistentPasswordLength(std::size_t length)
 {
-	return length == PERSISTENT_PASSWORD_LENGTH || length == LEGACY_PERSISTENT_PASSWORD_LENGTH;
+	return length == PERSISTENT_PASSWORD_LENGTH
+		|| length == LEGACY_PERSISTENT_PASSWORD_LENGTH_V2
+		|| length == LEGACY_PERSISTENT_PASSWORD_LENGTH;
 }
 
 bool NormalizePassword(
@@ -116,8 +121,37 @@ bool NormalizePassword(
 			return false;
 		(*key)[(*length)++] = static_cast<std::uint8_t>(character);
 	}
-	// A v1 temporary password has the same length as a newly generated persistent password.
-	return *length == TEMPORARY_PASSWORD_LENGTH || IsPersistentPasswordLength(*length);
+	return *length == TEMPORARY_PASSWORD_LENGTH
+		|| *length == LEGACY_TEMPORARY_PASSWORD_LENGTH
+		|| IsPersistentPasswordLength(*length);
+}
+
+bool DerivePbkdf2Sha256(
+	const std::uint8_t *password,
+	std::size_t passwordLength,
+	const std::string &salt,
+	remote::RDSSha256Digest *digest)
+{
+	if (password == nullptr || passwordLength == 0 || salt.empty() || digest == nullptr)
+		return false;
+	BCRYPT_ALG_HANDLE algorithm = nullptr;
+	if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+		&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG)))
+	{
+		return false;
+	}
+	const NTSTATUS status = BCryptDeriveKeyPBKDF2(
+		algorithm,
+		const_cast<PUCHAR>(password),
+		static_cast<ULONG>(passwordLength),
+		reinterpret_cast<PUCHAR>(const_cast<char *>(salt.data())),
+		static_cast<ULONG>(salt.size()),
+		PAKE_PBKDF2_ITERATIONS,
+		digest->data(),
+		static_cast<ULONG>(digest->size()),
+		0);
+	BCryptCloseAlgorithmProvider(algorithm, 0);
+	return BCRYPT_SUCCESS(status);
 }
 
 void FormatDigest(const remote::RDSSha256Digest &digest, std::wstring *output)
@@ -133,6 +167,86 @@ void FormatDigest(const remote::RDSSha256Digest &digest, std::wstring *output)
 
 namespace remote
 {
+bool RDSDeviceAuthLockout::isLocked(
+	std::chrono::steady_clock::time_point now,
+	unsigned int *remainingSeconds) const
+{
+	if (remainingSeconds != nullptr)
+		*remainingSeconds = 0;
+	if (m_lockedUntil == std::chrono::steady_clock::time_point{} || now >= m_lockedUntil)
+		return false;
+	if (remainingSeconds != nullptr)
+	{
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(m_lockedUntil - now).count();
+		*remainingSeconds = static_cast<unsigned int>((remaining + 999) / 1000);
+	}
+	return true;
+}
+
+void RDSDeviceAuthLockout::recordFailure(std::chrono::steady_clock::time_point now)
+{
+	if (m_windowStart == std::chrono::steady_clock::time_point{} || now - m_windowStart > FAILURE_WINDOW)
+	{
+		m_windowStart = now;
+		m_failures = 0;
+	}
+	++m_failures;
+	if (m_failures >= SECOND_LOCKOUT_THRESHOLD)
+		m_lockedUntil = now + SECOND_LOCKOUT_DURATION;
+	else if (m_failures >= FIRST_LOCKOUT_THRESHOLD)
+		m_lockedUntil = now + FIRST_LOCKOUT_DURATION;
+}
+
+void RDSDeviceAuthLockout::recordSuccess()
+{
+	reset();
+}
+
+void RDSDeviceAuthLockout::reset()
+{
+	m_failures = 0;
+	m_windowStart = {};
+	m_lockedUntil = {};
+}
+
+unsigned int RDSDeviceAuthLockout::failureCount() const
+{
+	return m_failures;
+}
+
+bool IsNumericDeviceCode(const std::wstring &code)
+{
+	if (code.size() != NUMERIC_DEVICE_CODE_LENGTH || code.front() < L'1' || code.front() > L'9')
+		return false;
+	for (wchar_t character : code)
+	{
+		if (character < L'0' || character > L'9')
+			return false;
+	}
+	return true;
+}
+
+std::wstring FormatDeviceAccessPassword(const std::wstring &password)
+{
+	std::wstring compact;
+	compact.reserve(password.size());
+	for (wchar_t character : password)
+	{
+		if (!IsSeparator(character))
+			compact.push_back(character);
+	}
+	const std::size_t group = compact.size() == 6U ? 3U : 4U;
+	std::wstring formatted;
+	for (std::size_t index = 0; index < compact.size(); ++index)
+	{
+		if (index != 0 && index % group == 0)
+			formatted.push_back(L' ');
+		formatted.push_back(compact[index]);
+	}
+	SecureZeroMemory(compact.data(), compact.size() * sizeof(wchar_t));
+	return formatted;
+}
+
 int LoadLocalDeviceCode(std::wstring *code)
 {
 	if (code == nullptr)
@@ -249,8 +363,28 @@ int DeriveDeviceAccessCredentials(
 		return ERROR_INVALID_PARAMETER;
 	}
 	const bool legacy = format == RDSDeviceCodeFormat::LegacyDeviceCodeFormat;
-	const std::string routeContext = (legacy ? "rds/device-access/relay/v1/" : "rds/device-access/relay/v2/") + normalized;
-	const std::string bindingContext = (legacy ? "rds/device-access/peer/v1/" : "rds/device-access/peer/v2/") + normalized;
+	if (!legacy)
+	{
+		const std::string salt = "rds/device-access/pake/v3/" + normalized;
+		RDSSha256Digest binding{};
+		const bool derived = DerivePbkdf2Sha256(key.data(), length, salt, &binding);
+		SecureZeroMemory(key.data(), key.size());
+		if (derived)
+		{
+			relayToken->assign(normalized.begin(), normalized.end());
+			FormatDigest(binding, bindingKey);
+		}
+		SecureZeroMemory(binding.data(), binding.size());
+		return derived ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
+	}
+	// Legacy v1 hex routes expose a password-derived token to the Relay and must never accept short codes.
+	if (length != LEGACY_PERSISTENT_PASSWORD_LENGTH_V2 && length != LEGACY_PERSISTENT_PASSWORD_LENGTH)
+	{
+		SecureZeroMemory(key.data(), key.size());
+		return ERROR_INVALID_PARAMETER;
+	}
+	const std::string routeContext = "rds/device-access/relay/v1/" + normalized;
+	const std::string bindingContext = "rds/device-access/peer/v1/" + normalized;
 	RDSSha256Digest route{};
 	RDSSha256Digest binding{};
 	const bool derived = ComputeHmacSha256(key.data(), length,

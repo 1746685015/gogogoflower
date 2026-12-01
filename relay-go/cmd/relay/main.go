@@ -19,7 +19,7 @@ const (
 	defaultAddress                        = "127.0.0.1:39090"
 	defaultMaximumPayload                 = 64 * 1024
 	defaultPairTimeout                    = 5 * time.Minute
-	defaultIdleTimeout                    = 2 * time.Minute
+	defaultIdleTimeout                    = 45 * time.Second
 	defaultWriteTimeout                   = 10 * time.Second
 	defaultMaximumConnections             = 1024
 	defaultMaximumConnectionsPerIP        = 32
