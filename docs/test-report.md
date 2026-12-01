@@ -9,7 +9,7 @@
 | 本机图形联调 | x64、x86 各通过一次双主控 Loopback 联调，覆盖控制权交接、RDP 批处理取消、拒绝与批准，以及交互终端和诊断摘要 |
 | 文件任务与目录备份 | 两种架构均经本机 TLS Relay 完成 8 MiB 双向文件任务、后台归档及上传，独立 SHA-256 校验通过 |
 | KCP 弱网 | x64、x86 分别通过 24 项可复现 UDP/KCP 样本 |
-| 模拟链路画面更新 | x64，5 Mbps、单向附加延迟 40 ms，1152×900 源画面到 640×480 Viewer，4 次文档画面更新为 83 至 123 ms。样本记录于 `out/test-results/audit-visual-20261202/visual-latency.csv` |
+| 模拟链路画面更新 | 5 Mbps、单向附加延迟 40 ms，1152×900 源画面到 640×480 Viewer，每种架构各观测 4 次文档画面更新。x64 为 83 至 123 ms，x86 为 110 至 120 ms。样本分别在 `out/test-results/audit-visual-20261202` 和 `out/test-results/audit-visual-20261202-x86` |
 | VS 前置检查 | Windows PowerShell 5.1 验证了本机微软签名的 x64 Remote Debugger 17.14 的版本和架构 |
 
 系统镜像测试覆盖目标校验。镜像写入、Windows 恢复环境还原、Win7 SP1 启动、跨机 VS 调试、混合 DPI 与真实公网数据仍需对应环境。实机步骤见 [第三节验收路线](test-plan.md#第三节功能的实机验收路线)。
