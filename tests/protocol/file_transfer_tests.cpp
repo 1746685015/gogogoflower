@@ -239,6 +239,34 @@ bool TestEmptyFile()
 	return success;
 }
 
+bool TestUnrelatedLegacyStagingFileIsPreserved()
+{
+	const auto sourcePath = TemporaryPath(L"staging-source.bin");
+	const auto targetPath = TemporaryPath(L"staging-target.bin");
+	const auto existingPartial = targetPath + L".rds.part";
+	const auto existingMetadata = existingPartial + L".meta";
+	const auto originalPath = TemporaryPath(L"staging-original.bin");
+	const std::vector<std::uint8_t> original(1024, 0x22);
+	if (!WriteBytes(sourcePath, std::vector<std::uint8_t>(8192, 0x31)) || !WriteBytes(originalPath, original)
+		|| !WriteBytes(existingPartial, original) || !WriteBytes(existingMetadata, original))
+		return false;
+
+	remote::RDSFileSource source;
+	remote::RDSFileSink sink;
+	const bool success = SUCCEEDED(source.open(sourcePath))
+		&& SUCCEEDED(sink.prepare(targetPath, source.offer(), true, false))
+		&& sink.confirmedOffset() == 0 && TransferRemaining(&source, &sink)
+		&& SUCCEEDED(sink.finalize()) && SameFileHash(sourcePath, targetPath)
+		&& SameFileHash(existingPartial, originalPath) && SameFileHash(existingMetadata, originalPath);
+	source.close();
+	DeleteFileW(sourcePath.c_str());
+	DeleteFileW(targetPath.c_str());
+	DeleteFileW(existingPartial.c_str());
+	DeleteFileW(existingMetadata.c_str());
+	DeleteFileW(originalPath.c_str());
+	return success;
+}
+
 bool TestUnavailableTargetPath()
 {
 	const std::wstring sourcePath = TemporaryPath(L"unavailable-source.bin");
@@ -513,6 +541,11 @@ int main()
 	{
 		std::cerr << "Folder archive handle-based restore test failed.\n";
 		return 9;
+	}
+	if (!TestUnrelatedLegacyStagingFileIsPreserved())
+	{
+		std::cerr << "A local file matching the old staging name was changed.\n";
+		return 10;
 	}
 	std::cout << "File transfer tests passed.\n";
 	return 0;

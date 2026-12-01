@@ -65,9 +65,10 @@ public:
 	HWND surfaceWindow() const;
 	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
 	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
-	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive);
+	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
+		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch);
 	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
-	HRESULT sendBatch(const RDSRdpBatchRequest &request);
+	HRESULT sendBatch(const RDSRdpBatchMessage &message);
 	HRESULT requestColorDepth(long bitsPerPixel);
 	long colorDepth() const;
 	void setCursorMode(RDSViewerCursorMode mode);

@@ -112,7 +112,6 @@ RDSFileTaskController::RDSFileTaskController(
 	, m_reportedOffset(0)
 	, m_receiverRequestId(0)
 	, m_receiverOffer()
-	, m_receiverAwaitingApproval(false)
 	, m_preparationWorker()
 	, m_preparationDone(false)
 	, m_sourceReady(false)
@@ -120,7 +119,7 @@ RDSFileTaskController::RDSFileTaskController(
 	, m_preparationResult(S_OK)
 	, m_preparationPath()
 	, m_backupRoot()
-	, m_backupSummary()
+	, m_backupPlan()
 	, m_cancelledRequests()
 	, m_receiverWorker()
 	, m_receiverMutex()
@@ -175,15 +174,27 @@ void RDSFileTaskController::stop()
 	m_senderError.store(ERROR_SUCCESS);
 	m_receiverRequestId = 0;
 	m_receiverOffer = RDSFileOffer();
-	m_receiverAwaitingApproval = false;
 	m_preparationStage = RDSPreparationStage::IdlePreparationStage;
 	m_sourceReady.store(false);
 	m_preparationPath.clear();
 	m_backupRoot.clear();
+	m_backupPlan = {};
 	m_cancelledRequests.clear();
 	m_fileProgress = {};
 	m_senderPlacement = RDSFileOffer();
 	m_managedDestination = {};
+	m_localApproval = {};
+}
+
+void RDSFileTaskController::setLocalApproval(std::function<HRESULT(const std::function<HRESULT()> &)> approve)
+{
+	m_localApproval = std::move(approve);
+}
+
+HRESULT RDSFileTaskController::runLocalApproval(const std::function<HRESULT()> &action) const
+{
+	const auto approve = m_localApproval;
+	return approve ? approve(action) : action();
 }
 
 HRESULT RDSFileTaskController::offerFile(
@@ -225,6 +236,7 @@ HRESULT RDSFileTaskController::prepareOffer(const std::wstring &path, const RDSF
 	m_senderSubmittedOffset.store(0);
 	m_preparationPath = path;
 	m_backupRoot.clear();
+	m_backupPlan = {};
 	*status = L"Preparing file and computing SHA-256 in the background. File / Cancel transfer stops this task.";
 	const HRESULT result = startPreparation(false);
 	if (SUCCEEDED(result) && placement.kind != RDSFileOfferKind::LegacyFileOfferKind)
@@ -307,6 +319,7 @@ HRESULT RDSFileTaskController::offerBackup(
 		return HRESULT_FROM_WIN32(ERROR_BUSY);
 	m_preparationPath = archive;
 	m_backupRoot = source;
+	m_backupPlan = {};
 	m_senderRequestId = ++m_nextRequestId;
 	m_correlatedOffer = false;
 	m_senderPlacement = RDSFileOffer();
@@ -345,13 +358,17 @@ void RDSFileTaskController::prepareFileWorker(bool scan, std::uint64_t requestId
 		HRESULT result = S_OK;
 		if (scan)
 		{
-			result = InspectBackupScope(m_backupRoot, &m_stopRequested, &m_backupSummary);
+			result = PrepareBackupArchive(m_backupRoot, m_preparationPath, &m_stopRequested, &m_backupPlan);
 		}
 		else
 		{
 			std::wstring path = m_preparationPath;
 			if (!m_backupRoot.empty())
-				result = CreateBackupArchive(m_backupRoot, m_preparationPath, &m_stopRequested, &m_backupSummary);
+			{
+				path = m_backupPlan.archivePath;
+				result = CreateBackupArchive(m_backupPlan, &m_stopRequested);
+				m_backupPlan = {};
+			}
 			if (m_senderPlacement.kind != RDSFileOfferKind::LegacyFileOfferKind && !HasSafePathComponents(path, false))
 				result = E_ACCESSDENIED;
 			if (SUCCEEDED(result) && m_senderPlacement.kind == RDSFileOfferKind::FolderFileOfferKind)
@@ -449,15 +466,19 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 		const auto sessionId = m_sessionId;
 		const auto requestId = m_senderRequestId;
 		const std::wstring prompt = L"Create and upload a backup of this selected folder?\n\n"
-			+ m_backupRoot + L"\n\nFiles: " + std::to_wstring(m_backupSummary.fileCount)
-			+ L"\nContent bytes: " + std::to_wstring(m_backupSummary.contentBytes)
-			+ L"\n\nArchive: " + m_preparationPath;
+			+ m_backupPlan.sourceDirectory + L"\n\nFiles: " + std::to_wstring(m_backupPlan.summary.fileCount)
+			+ L"\nContent bytes: " + std::to_wstring(m_backupPlan.summary.contentBytes)
+			+ (m_backupPlan.replaceArchive ? L"\n\nReplace existing archive: " : L"\n\nArchive: ")
+			+ m_backupPlan.archivePath;
 		const bool approved =
 #if defined(RDS_FILE_TASK_TEST_FIXTURE)
 			AutoApproveTasks() ||
 #endif
-			ShowSessionMessageBox(m_owner, prompt.c_str(), L"Approve backup upload",
-				MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+			runLocalApproval([&]()
+			{
+				return ShowSessionMessageBox(m_owner, prompt.c_str(), L"Approve backup upload",
+					MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES ? S_OK : S_FALSE;
+			}) == S_OK;
 		if (m_connection != connection || m_sessionId != sessionId || m_senderRequestId != requestId
 			|| m_stopRequested.load())
 		{
@@ -465,6 +486,7 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 		}
 		if (!approved)
 		{
+			m_backupPlan = {};
 			m_senderRequestId = 0;
 			*status = L"Backup cancelled before packaging.";
 			return S_OK;
@@ -519,13 +541,13 @@ HRESULT RDSFileTaskController::cancel(std::wstring *status)
 		m_cancelledRequests.pop_front();
 	closeSource();
 	m_sink.cancel(true);
+	m_backupPlan = {};
 	m_senderRequestId = 0;
 	m_receiverRequestId = 0;
 	m_senderSubmittedOffset.store(0);
 	m_senderConfirmedOffset.store(0);
 	m_senderError.store(ERROR_SUCCESS);
 	m_preparationStage = RDSPreparationStage::IdlePreparationStage;
-	m_receiverAwaitingApproval = false;
 	m_sourceReady.store(false);
 	*status = L"File and backup tasks cancelled. Resumable incoming partial files were retained.";
 	return S_OK;
@@ -556,8 +578,12 @@ HRESULT RDSFileTaskController::handleMessage(
 			return sendCancel(requestId, L"invalid file offer");
 		if (m_receiverRequestId == requestId)
 		{
-			if (m_receiverAwaitingApproval)
+			if (!m_receiverReady.load())
 				return S_FALSE;
+			if (offer.fileName != m_receiverOffer.fileName || offer.fileSize != m_receiverOffer.fileSize
+				|| offer.sha256 != m_receiverOffer.sha256 || offer.kind != m_receiverOffer.kind
+				|| offer.folder != m_receiverOffer.folder || offer.scope != m_receiverOffer.scope)
+				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 			std::vector<std::uint8_t> offsetPayload;
 			EncodeTaskOffset(m_receiverConfirmedOffset.load(), &offsetPayload);
 			const int resendResult = m_connection->sendTaskMessage(
@@ -573,7 +599,6 @@ HRESULT RDSFileTaskController::handleMessage(
 		RDSRelayConnection *const connection = m_connection;
 		const auto sessionId = m_sessionId;
 		m_receiverRequestId = requestId;
-		m_receiverAwaitingApproval = true;
 		bool overwriteApproved = false;
 		std::wstring targetPath;
 		HRESULT approval = S_OK;
@@ -586,10 +611,15 @@ HRESULT RDSFileTaskController::handleMessage(
 			approval = choose ? choose(requestId, offer, &targetPath) : E_ACCESSDENIED;
 		}
 		else
-			targetPath = chooseTargetPath(offer, &overwriteApproved);
+		{
+			approval = runLocalApproval([&]()
+			{
+				targetPath = chooseTargetPath(offer, &overwriteApproved);
+				return targetPath.empty() ? S_FALSE : S_OK;
+			});
+		}
 		if (m_connection != connection || m_sessionId != sessionId || m_receiverRequestId != requestId)
 			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
-		m_receiverAwaitingApproval = false;
 		if (FAILED(approval) || targetPath.empty())
 		{
 			m_receiverRequestId = 0;
@@ -597,19 +627,9 @@ HRESULT RDSFileTaskController::handleMessage(
 			finishManagedFile(requestId, false, *status);
 			return sendCancel(requestId, L"receiver denied the file offer");
 		}
-		HRESULT result = m_sink.prepare(targetPath, offer, true, overwriteApproved);
-		if (FAILED(result))
-		{
-			m_receiverRequestId = 0;
-			*status = result == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)
-				? L"A file or folder already exists at the destination. Existing data was preserved."
-				: L"Receiver could not prepare the target file. Error " + std::to_wstring(static_cast<unsigned long>(result));
-			finishManagedFile(requestId, false, *status);
-			return sendCancel(requestId, *status);
-		}
-		m_receiverRequestId = requestId;
 		m_receiverOffer = offer;
-		m_receiverConfirmedOffset.store(m_sink.confirmedOffset());
+		m_receiverConfirmedOffset.store(0);
+		m_receiverReady.store(false);
 		m_receiverStopping.store(false);
 		m_receiverDone.store(false);
 		m_receiverResult = S_OK;
@@ -621,7 +641,8 @@ HRESULT RDSFileTaskController::handleMessage(
 		}
 		try
 		{
-			m_receiverWorker = std::thread(&RDSFileTaskController::receiveFileWorker, this, requestId, offer);
+			m_receiverWorker = std::thread(&RDSFileTaskController::receiveFileWorker, this,
+				requestId, offer, std::move(targetPath), overwriteApproved);
 		}
 		catch (const std::system_error &)
 		{
@@ -631,29 +652,12 @@ HRESULT RDSFileTaskController::handleMessage(
 			sendCancel(requestId, L"receiver could not start the file worker");
 			return E_OUTOFMEMORY;
 		}
-		std::vector<std::uint8_t> offsetPayload;
-		EncodeTaskOffset(m_receiverConfirmedOffset.load(), &offsetPayload);
-		const int sendResult = m_connection->sendTaskMessage(
-			RDSRelayMessageType::FileAcceptRelayMessageType,
-			requestId,
-			m_sessionId,
-			offsetPayload);
-		if (sendResult != ERROR_SUCCESS)
-		{
-			stopReceiver();
-			m_sink.cancel(true);
-			m_receiverRequestId = 0;
-			finishManagedFile(requestId, false, L"Could not deliver file acceptance.");
-			return HRESULT_FROM_WIN32(sendResult);
-		}
-		*status = L"Incoming file approved; transfer resumes at offset "
-			+ std::to_wstring(m_receiverConfirmedOffset.load()) + L".";
+		*status = L"Incoming file approved. Preparing the destination in the background.";
 		if (m_fileProgress.requestId == requestId)
 		{
 			m_fileProgress.state = RDSFileProgressState::TransferringFileProgressState;
 			m_fileProgress.totalBytes = offer.fileSize;
 		}
-		AppendTaskAuditRecord(m_auditRole, L"file-accepted", m_sessionId, requestId, L"running");
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::FileAcceptRelayMessageType)
@@ -702,7 +706,7 @@ HRESULT RDSFileTaskController::handleMessage(
 	if (messageType == RDSRelayMessageType::FileChunkRelayMessageType)
 	{
 		RDSFileChunk chunk;
-		if (requestId != m_receiverRequestId
+		if (requestId != m_receiverRequestId || !m_receiverReady.load()
 			|| DecodeFileChunk(payload, &chunk)
 				!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -741,7 +745,7 @@ HRESULT RDSFileTaskController::handleMessage(
 	}
 	if (messageType == RDSRelayMessageType::FileFinishRelayMessageType)
 	{
-		if (requestId != m_receiverRequestId)
+		if (requestId != m_receiverRequestId || !m_receiverReady.load())
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 		{
 			std::lock_guard<std::mutex> lock(m_receiverMutex);
@@ -801,6 +805,7 @@ HRESULT RDSFileTaskController::handleMessage(
 				m_senderWorker.join();
 			rememberPreparedFileSize();
 			m_preparationStage = RDSPreparationStage::IdlePreparationStage;
+			m_backupPlan = {};
 			m_sourceReady.store(false);
 			m_senderError.store(ERROR_SUCCESS);
 			m_senderRequestId = 0;
@@ -823,9 +828,14 @@ HRESULT RDSFileTaskController::handleMessage(
 void RDSFileTaskController::stopReceiver()
 {
 	m_receiverStopping.store(true);
+	m_receiverReady.store(false);
 	m_receiveAvailable.notify_all();
 	if (m_receiverWorker.joinable())
+	{
+		CancelSynchronousIo(m_receiverWorker.native_handle());
 		m_receiverWorker.join();
+	}
+	m_receiverReady.store(false);
 	std::lock_guard<std::mutex> lock(m_receiverMutex);
 	m_receiveQueue.clear();
 	m_receiveQueuedBytes = 0;
@@ -854,7 +864,9 @@ HRESULT RDSFileTaskController::pollReceiver(std::wstring *status)
 	}
 	else
 	{
-		*status = m_receiverVerified
+		*status = result == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)
+			? L"A file or folder already exists at the destination. Existing data was preserved."
+			: m_receiverVerified
 			? L"Incoming file committed after SHA-256 verification."
 			: L"Incoming file task failed. Error " + std::to_wstring(static_cast<unsigned long>(result))
 				+ L". Unfinished data is retained when valid.";
@@ -865,6 +877,7 @@ HRESULT RDSFileTaskController::pollReceiver(std::wstring *status)
 	m_receiverRequestId = 0;
 	m_receiverOffer = RDSFileOffer();
 	m_receiverDone.store(false);
+	m_receiverReady.store(false);
 	m_receiverFinalizing = false;
 	{
 		std::lock_guard<std::mutex> lock(m_receiverMutex);
@@ -874,10 +887,36 @@ HRESULT RDSFileTaskController::pollReceiver(std::wstring *status)
 	return result;
 }
 
-void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer)
+void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer,
+	std::wstring targetPath, bool overwriteApproved)
 {
 	try
 	{
+		m_receiverResult = m_sink.prepare(targetPath, offer, true, overwriteApproved);
+		if (m_receiverStopping.load())
+			return;
+		if (FAILED(m_receiverResult))
+		{
+			sendCancel(requestId, m_receiverResult == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)
+				? L"the destination already exists; existing data was preserved"
+				: L"the receiver could not prepare the selected destination");
+			m_receiverDone.store(true);
+			return;
+		}
+		m_receiverConfirmedOffset.store(m_sink.confirmedOffset());
+		m_receiverReady.store(true);
+		std::vector<std::uint8_t> offsetPayload;
+		EncodeTaskOffset(m_receiverConfirmedOffset.load(), &offsetPayload);
+		const int acceptResult = m_connection->sendTaskMessage(RDSRelayMessageType::FileAcceptRelayMessageType,
+			requestId, m_sessionId, offsetPayload);
+		if (acceptResult != ERROR_SUCCESS)
+		{
+			m_receiverReady.store(false);
+			m_receiverResult = HRESULT_FROM_WIN32(acceptResult);
+			m_receiverDone.store(true);
+			return;
+		}
+		AppendTaskAuditRecord(m_auditRole, L"file-accepted", m_sessionId, requestId, L"running");
 		while (!m_receiverStopping.load())
 		{
 			RDSFileChunk chunk;
@@ -919,11 +958,11 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 					return;
 				std::vector<std::uint8_t> payload;
 				EncodeFileVerification(m_receiverVerified, offer.sha256, &payload);
-				m_receiverDone.store(true);
 				const int sent = m_connection->sendTaskMessage(RDSRelayMessageType::FileVerifyRelayMessageType,
 					requestId, m_sessionId, payload);
 				if (sent != ERROR_SUCCESS)
 					m_receiverResult = HRESULT_FROM_WIN32(sent);
+				m_receiverDone.store(true);
 				return;
 			}
 			m_receiverResult = m_sink.writeChunk(chunk);
@@ -979,18 +1018,14 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	if (!backupDirectory.empty())
 	{
 		const auto configuredTarget = (std::filesystem::path(backupDirectory) / offer.fileName).wstring();
-		const DWORD attributes = GetFileAttributesW(backupDirectory.c_str());
-		if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-		{
-			const auto prompt = configuredTarget + L"\n\n"
-				+ SessionUiText(instance, IDS_SESSION_BACKUP_USE_STORAGE, L"Use this backup destination? Choose No to select another.");
-			const int decision = ShowSessionMessageBox(m_owner, prompt.c_str(), title.c_str(),
-				MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
-			if (decision == IDYES)
-				destination = configuredTarget;
-			else if (decision != IDNO)
-				return {};
-		}
+		const auto prompt = configuredTarget + L"\n\n" + SessionUiText(instance, IDS_SESSION_BACKUP_USE_STORAGE,
+			L"Use this backup destination? Existing files are preserved. Choose No to select a location manually.");
+		const int decision = ShowSessionMessageBox(m_owner, prompt.c_str(), title.c_str(),
+			MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+		if (decision == IDYES)
+			return configuredTarget;
+		if (decision != IDNO)
+			return {};
 	}
 	OPENFILENAMEW dialog = {};
 	dialog.lStructSize = sizeof(dialog);
@@ -1001,12 +1036,9 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
 	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 	dialog.lpstrTitle = title.c_str();
-	if (destination.empty())
-	{
-		if (!GetSaveFileNameW(&dialog))
-			return {};
-		destination = path.data();
-	}
+	if (!GetSaveFileNameW(&dialog))
+		return {};
+	destination = path.data();
 	const DWORD attributes = GetFileAttributesW(destination.c_str());
 	if (attributes != INVALID_FILE_ATTRIBUTES)
 	{

@@ -44,6 +44,7 @@ public:
 	HRESULT offerManagedFile(const std::wstring &path, const RDSFileOffer &placement, std::uint64_t pullRequestId,
 		std::uint64_t *requestId, std::wstring *status);
 	void setManagedDestination(std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> choose);
+	void setLocalApproval(std::function<HRESULT(const std::function<HRESULT()> &)> approve);
 	void expectManagedFile(std::uint64_t requestId);
 	HRESULT cancelManagedFile(std::wstring *status);
 	RDSFileProgress fileProgress() const;
@@ -70,13 +71,14 @@ private:
 	RDSFileTaskController &operator=(const RDSFileTaskController &) = delete;
 
 	std::wstring chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const;
+	HRESULT runLocalApproval(const std::function<HRESULT()> &action) const;
 	void sendFileWorker(std::uint64_t requestId, std::uint64_t offset);
 	HRESULT sendCancel(std::uint64_t requestId, const std::wstring &reason);
 	HRESULT startPreparation(bool scan);
 	HRESULT prepareOffer(const std::wstring &path, const RDSFileOffer &placement,
 		std::uint64_t pullRequestId, std::uint64_t *requestId, std::wstring *status);
 	void prepareFileWorker(bool scan, std::uint64_t requestId);
-	void receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer);
+	void receiveFileWorker(std::uint64_t requestId, RDSFileOffer offer, std::wstring targetPath, bool overwriteApproved);
 	void stopReceiver();
 	HRESULT pollReceiver(std::wstring *status);
 	void finishManagedFile(std::uint64_t requestId, bool success, const std::wstring &error);
@@ -98,6 +100,7 @@ private:
 	std::wstring m_senderArchive;
 	RDSFileProgress m_fileProgress;
 	std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> m_managedDestination;
+	std::function<HRESULT(const std::function<HRESULT()> &)> m_localApproval;
 	std::atomic<std::uint64_t> m_senderConfirmedOffset;
 	std::atomic<std::uint64_t> m_senderSubmittedOffset;
 	std::atomic<int> m_senderError;
@@ -106,7 +109,6 @@ private:
 	std::uint64_t m_reportedOffset;
 	std::uint64_t m_receiverRequestId;
 	RDSFileOffer m_receiverOffer;
-	bool m_receiverAwaitingApproval;
 	std::thread m_preparationWorker;
 	std::atomic<bool> m_preparationDone;
 	std::atomic<bool> m_sourceReady;
@@ -114,7 +116,7 @@ private:
 	HRESULT m_preparationResult;
 	std::wstring m_preparationPath;
 	std::wstring m_backupRoot;
-	RDSBackupSummary m_backupSummary;
+	RDSBackupPlan m_backupPlan;
 	std::deque<std::uint64_t> m_cancelledRequests;
 	std::thread m_receiverWorker;
 	std::mutex m_receiverMutex;
@@ -124,6 +126,7 @@ private:
 	bool m_receiveFinishRequested;
 	std::atomic<bool> m_receiverStopping;
 	std::atomic<bool> m_receiverDone;
+	std::atomic<bool> m_receiverReady{false};
 	std::atomic<std::uint64_t> m_receiverConfirmedOffset;
 	HRESULT m_receiverResult;
 	bool m_receiverVerified;

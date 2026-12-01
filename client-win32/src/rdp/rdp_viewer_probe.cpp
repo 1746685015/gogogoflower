@@ -1170,14 +1170,15 @@ HRESULT RDSViewerProbe::sendWhiteboard(const RDSWhiteboardMessage &message)
 	return m_whiteboardChannel.send(CONST_ATTENDEE_ID_HOST, message);
 }
 
-HRESULT RDSViewerProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive)
+HRESULT RDSViewerProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
+	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch)
 {
 	if (!m_viewer)
 		return CO_E_NOTINITIALIZED;
 	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
 	const HRESULT result = m_viewer->get_VirtualChannelManager(manager.GetAddressOf());
 	return SUCCEEDED(result)
-		? m_displayOptionsChannel.open(m_viewer.Get(), manager.Get(), std::move(receive))
+		? m_displayOptionsChannel.open(m_viewer.Get(), manager.Get(), std::move(receive), std::move(receiveBatch))
 		: result;
 }
 
@@ -1186,9 +1187,9 @@ HRESULT RDSViewerProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
 	return m_displayOptionsChannel.send(CONST_ATTENDEE_ID_HOST, operation);
 }
 
-HRESULT RDSViewerProbe::sendBatch(const RDSRdpBatchRequest &request)
+HRESULT RDSViewerProbe::sendBatch(const RDSRdpBatchMessage &message)
 {
-	return m_displayOptionsChannel.sendBatch(CONST_ATTENDEE_ID_HOST, request);
+	return m_displayOptionsChannel.sendBatch(CONST_ATTENDEE_ID_HOST, message);
 }
 
 HRESULT RDSViewerProbe::requestColorDepth(long bitsPerPixel)

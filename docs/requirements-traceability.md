@@ -20,7 +20,7 @@
 | B0 | 远程 AI 辅助 | Verified summary on this machine | consent diagnostics workflow | 正式版审批、摘要回传及复核提示通过；附件选择流程待验收 |
 | B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
 | B1 | 文件映射 | Implemented / boundary confirmation required | authorized remote browser / ADR-005 | 根目录授权、相对列表、穿越拒绝和校验下载；非盘符映射 |
-| B1 | 备份上传 | 归档与传输已验证 | 被控文件菜单、主控的备份接收目录 | 确认指定用户目录后后台归档并上传，按接收端配置保存在本机或网络目录。还需用正式 UI 验证目录记忆和收到的内容 |
+| B1 | 备份上传 | 目录归档与传输已验证，系统镜像目标校验已验证 | 被控文件菜单、主控的备份接收目录、本机工具的系统镜像备份 | 数据目录经确认后后台归档并上传。系统镜像由 Windows Backup 写入另一个本地卷或 SMB 共享，备份与恢复需在测试虚拟机验收 |
 | B1 | 权限切换 | UAC 入口已实现 | 统一程序的本机工具、独立被控端 | 标准用户先连，在本机批准或取消提权，核对退出、重注册、重连及系统权限边界 |
 | B2 | 录屏 | Implemented / core verified | `RDSScreenRecorder` | 显式确认、可见状态、AVI 生成/终止/磁盘检查；人工回放待验收 |
 | B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |

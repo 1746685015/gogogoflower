@@ -576,6 +576,9 @@ HRESULT RDSClientSessionController::onInvitation(
 		m_displayOptionsChannelReady = SUCCEEDED(m_viewer.enableDisplayOptions([this](long sender, RDSDisplayOptionOperation operation)
 		{
 			receiveDisplayOption(sender, operation);
+		}, [this](long sender, RDSRdpBatchMessage message)
+		{
+			receiveRdpBatchGrant(sender, std::move(message));
 		}));
 		resetDisplayOptionState();
 		if (m_loopback)
@@ -660,6 +663,8 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		if (m_rdpBatchAwaitingApproval)
+			(void)cancelCommandRequest(status);
 		resetDisplayOptionState();
 		closeWhiteboard();
 		notifyViewerOptionsState();
@@ -782,8 +787,7 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		if (DecodeTaskText(payload, &reason)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		m_activeCommandTaskId = 0;
-		m_rdpBatchAwaitingApproval = false;
+		clearCommandTask();
 		*status = L"Command task rejected: " + reason;
 		AppendTaskAuditRecord(L"client", L"command-rejected", sessionId, requestId, L"rejected");
 		return S_OK;
@@ -802,8 +806,7 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			|| DecodeCommandResult(payload, &commandResult)
 				!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		m_activeCommandTaskId = 0;
-		m_rdpBatchAwaitingApproval = false;
+		clearCommandTask();
 		*status = L"Command task finished with exit code "
 			+ std::to_wstring(commandResult.exitCode)
 			+ L" and status "
@@ -1004,8 +1007,7 @@ void RDSClientSessionController::stop()
 	m_sessionId = RDSRelaySessionId();
 	m_controlGranted = false;
 	m_controlPending = false;
-	m_activeCommandTaskId = 0;
-	m_rdpBatchAwaitingApproval = false;
+	clearCommandTask();
 	m_recovering = false;
 	m_recoveryDeadline = std::chrono::steady_clock::time_point();
 	m_activeDiagnosticTaskId = 0;
@@ -1060,6 +1062,8 @@ HRESULT RDSClientSessionController::toggleControl(
 	{
 		m_controlGranted = false;
 		m_controlPending = false;
+		if (m_rdpBatchAwaitingApproval)
+			(void)cancelCommandRequest(status);
 		resetDisplayOptionState();
 		closeWhiteboard();
 		notifyViewerOptionsState();
@@ -1248,12 +1252,21 @@ HRESULT RDSClientSessionController::updateControlLease(
 			return S_OK;
 		}
 	}
-	if (m_rdpBatchAwaitingApproval && m_rdpBatchNoticeAt != std::chrono::steady_clock::time_point{}
-		&& now >= m_rdpBatchNoticeAt)
+	if (m_commandCancellationDeadline != std::chrono::steady_clock::time_point{}
+		&& now >= m_commandCancellationDeadline)
 	{
-		m_rdpBatchNoticeAt = {};
+		clearCommandTask();
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
-		*status = L"仍在等待批处理确认。请在被控端确认或拒绝，避免重复执行。";
+		*status = L"未收到被控端的取消确认。请在被控端核对命令状态。";
+		return S_OK;
+	}
+	if (m_rdpBatchAwaitingApproval && now >= m_rdpBatchApprovalDeadline
+		&& m_commandCancellationDeadline == std::chrono::steady_clock::time_point{})
+	{
+		const HRESULT result = cancelCommandRequest(status);
+		if (FAILED(result))
+			*status = L"批处理审批超时，无法发送取消。";
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
 		return S_OK;
 	}
 	const HRESULT fileResult = m_fileTasks.pollPreparation(status);
@@ -1265,6 +1278,31 @@ HRESULT RDSClientSessionController::updateControlLease(
 bool RDSClientSessionController::supportsCommandSubmission() const
 {
 	return true;
+}
+
+void RDSClientSessionController::clearCommandTask()
+{
+	m_activeCommandTaskId = 0;
+	m_rdpBatchAwaitingApproval = false;
+	m_rdpBatchApprovalDeadline = {};
+	m_commandCancellationDeadline = {};
+}
+
+HRESULT RDSClientSessionController::cancelCommandRequest(std::wstring *status)
+{
+	if (m_commandCancellationDeadline != std::chrono::steady_clock::time_point{})
+	{
+		*status = L"正在等待被控端确认取消。";
+		return S_FALSE;
+	}
+	m_commandCancellationDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	const int result = m_connection->sendTaskMessage(RDSRelayMessageType::CommandCancelRelayMessageType,
+		m_activeCommandTaskId, m_sessionId, {});
+	if (result != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(result);
+	*status = L"Command cancellation requested; waiting for final task status.";
+	AppendTaskAuditRecord(L"client", L"command-cancel", m_sessionId, m_activeCommandTaskId, L"requested");
+	return S_OK;
 }
 
 HRESULT RDSClientSessionController::submitCommand(
@@ -1302,28 +1340,7 @@ HRESULT RDSClientSessionController::submitCommand(
 		return S_OK;
 	}
 	if (m_activeCommandTaskId != 0)
-	{
-		if (m_rdpBatchAwaitingApproval)
-		{
-			*status = L"批处理正在等待被控端确认。";
-			return S_FALSE;
-		}
-		const int cancelResult = m_connection->sendTaskMessage(
-			RDSRelayMessageType::CommandCancelRelayMessageType,
-			m_activeCommandTaskId,
-			m_sessionId,
-			{});
-		if (cancelResult != ERROR_SUCCESS)
-			return HRESULT_FROM_WIN32(cancelResult);
-		*status = L"Command cancellation requested; waiting for final task status.";
-		AppendTaskAuditRecord(
-			L"client",
-			L"command-cancel",
-			m_sessionId,
-			m_activeCommandTaskId,
-			L"requested");
-		return S_OK;
-	}
+		return cancelCommandRequest(status);
 
 	RDSCommandOffer offer;
 	offer.command = command;
@@ -1463,7 +1480,7 @@ bool RDSClientSessionController::supportsApplicationAction(
 
 void RDSClientSessionController::resetDisplayOptionState()
 {
-	m_rdpBatchSupported = false;
+	m_rdpBatchGeneration = 0;
 	m_remoteWallpaperHidden = false;
 	m_remoteWallpaperPending = false;
 	m_remoteWallpaperDeadline = {};
@@ -1498,14 +1515,7 @@ void RDSClientSessionController::syncHostCursorVisibility(bool resetAttempts)
 
 void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
 {
-	if (sender != CONST_ATTENDEE_ID_HOST)
-		return;
-	if (operation == RDSDisplayOptionOperation::BatchSupportedDisplayOption)
-	{
-		m_rdpBatchSupported = true;
-		return;
-	}
-	if (!m_transportReadiness.isStreaming())
+	if (sender != CONST_ATTENDEE_ID_HOST || !m_transportReadiness.isStreaming())
 		return;
 	switch (operation)
 	{
@@ -1575,6 +1585,13 @@ void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 			: (operation == RDSDisplayOptionOperation::QualityCrispDisplayOption ? 32 : 24);
 	}
 	notifyViewerOptionsState();
+}
+
+void RDSClientSessionController::receiveRdpBatchGrant(long sender, RDSRdpBatchMessage message)
+{
+	if (sender == CONST_ATTENDEE_ID_HOST && message.operation == RDSRdpBatchOperation::GrantRdpBatchOperation
+		&& message.controlGeneration > m_rdpBatchGeneration)
+		m_rdpBatchGeneration = message.controlGeneration;
 }
 
 void RDSClientSessionController::notifyViewerOptionsState()
@@ -1664,7 +1681,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			*status = L"批处理需要先连接远程桌面并取得控制权。";
 			return E_ACCESSDENIED;
 		}
-		if (!m_displayOptionsChannelReady || !m_rdpBatchSupported)
+		if (!m_displayOptionsChannelReady || m_rdpBatchGeneration == 0)
 		{
 			*status = L"对端未报告支持 RDP 批处理。请确认两端版本与虚拟通道状态。";
 			return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
@@ -1675,7 +1692,8 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			return HRESULT_FROM_WIN32(ERROR_BUSY);
 		}
 		const std::uint64_t requestId = m_nextTaskId++;
-		const HRESULT result = m_viewer.sendBatch({requestId, argument});
+		const HRESULT result = m_viewer.sendBatch({RDSRdpBatchOperation::SubmitRdpBatchOperation,
+			m_rdpBatchGeneration, requestId, argument});
 		if (FAILED(result))
 		{
 			*status = result == E_INVALIDARG ? L"请在命令栏输入一行批处理命令，长度须符合虚拟通道限制。"
@@ -1684,7 +1702,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		}
 		m_activeCommandTaskId = requestId;
 		m_rdpBatchAwaitingApproval = true;
-		m_rdpBatchNoticeAt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		m_rdpBatchApprovalDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(35);
 		*status = L"批处理已通过 RDP 虚拟通道下发，请被控端确认。";
 		AppendTaskAuditRecord(L"client", L"rdp-batch-offered", m_sessionId, requestId, L"pending");
 		return S_OK;

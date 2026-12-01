@@ -152,13 +152,30 @@ int main()
 		&& SUCCEEDED(remote::CreateBackupArchive(root, internalArchive, &cancelRequested, &created))
 		&& created.fileCount == 2 && SUCCEEDED(remote::InspectBackupArchive(internalArchive, &inspected));
 	DeleteFileW(internalArchive.c_str());
+	const std::wstring plannedArchive = archive + L".planned";
+	const std::wstring extra = root + L"\\added-after-approval.txt";
+	remote::RDSBackupPlan plan;
+	const bool stableScope = SUCCEEDED(remote::PrepareBackupArchive(root, plannedArchive, nullptr, &plan))
+		&& plan.summary.fileCount == 2
+		&& WriteTestFile(extra, "added after approval")
+		&& SUCCEEDED(remote::CreateBackupArchive(plan, nullptr))
+		&& SUCCEEDED(remote::InspectBackupArchive(plannedArchive, &inspected))
+		&& inspected.fileCount == 2 && inspected.contentBytes == 17;
+	DeleteFileW(extra.c_str());
+	DeleteFileW(plannedArchive.c_str());
+	const bool changedFileRejected = SUCCEEDED(remote::PrepareBackupArchive(root, plannedArchive, nullptr, &plan))
+		&& WriteTestFile(root + L"\\first.txt", "changed after approval")
+		&& remote::CreateBackupArchive(plan, nullptr) == HRESULT_FROM_WIN32(ERROR_FILE_INVALID)
+		&& GetFileAttributesW(plannedArchive.c_str()) == INVALID_FILE_ATTRIBUTES
+		&& WriteTestFile(root + L"\\first.txt", "first");
+	DeleteFileW(plannedArchive.c_str());
 	cancelRequested.store(true);
 	rejected = rejected && remote::CreateBackupArchive(root, archive + L".cancelled", &cancelRequested, &created)
 		== HRESULT_FROM_WIN32(ERROR_CANCELLED)
 		&& GetFileAttributesW((archive + L".cancelled.part").c_str()) == INVALID_FILE_ATTRIBUTES;
 	const bool restoredFolder = TestFolderRoundTrip(root, archive, root + L"-restored");
 	Cleanup(root, nested, archive);
-	if (!valid || !rejected || !excludesOutput || !restoredFolder)
+	if (!valid || !rejected || !excludesOutput || !stableScope || !changedFileRejected || !restoredFolder)
 	{
 		std::cerr << "Backup archive round-trip failed.\n";
 		return 4;

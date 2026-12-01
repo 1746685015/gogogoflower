@@ -92,15 +92,6 @@ private:
 	HANDLE m_handle;
 };
 
-struct RDSBackupEntry
-{
-	std::wstring fullPath;
-	std::wstring relativePath;
-	std::uint64_t size;
-	remote::RDSSha256Digest sha256;
-	bool directory;
-};
-
 void WriteUint16(std::uint16_t value, std::uint8_t *destination)
 {
 	destination[0] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
@@ -233,7 +224,7 @@ HRESULT CollectEntries(
 	const std::wstring &relative,
 	bool includeDirectories,
 	const std::atomic<bool> *cancelRequested,
-	std::vector<RDSBackupEntry> *entries,
+	std::vector<remote::RDSBackupEntry> *entries,
 	std::uint64_t *totalBytes)
 {
 	if (std::count(relative.begin(), relative.end(), L'\\') >= 64)
@@ -264,10 +255,10 @@ HRESULT CollectEntries(
 		{
 			if (entries->size() >= MAXIMUM_BACKUP_FILES)
 				return HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES);
-			RDSBackupEntry entry{};
-			entry.fullPath = root + L"\\" + childRelative;
+			remote::RDSBackupEntry entry{};
 			entry.relativePath = childRelative;
 			entry.directory = directoryEntry;
+			entry.lastWriteTime = data.ftLastWriteTime;
 			if (!entry.directory)
 				entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32U) | data.nFileSizeLow;
 			if ((std::numeric_limits<std::uint64_t>::max)() - *totalBytes < entry.size)
@@ -287,12 +278,16 @@ HRESULT CollectEntries(
 }
 
 HRESULT CopyFileToArchive(
-	const RDSBackupEntry &entry,
+	const std::wstring &path,
+	const remote::RDSBackupEntry &entry,
 	HANDLE archive,
-	const std::atomic<bool> *cancelRequested)
+	const std::atomic<bool> *cancelRequested,
+	remote::RDSSha256Digest *digest)
 {
+	if (!remote::HasSafePathComponents(path, false))
+		return E_ACCESSDENIED;
 	RDSScopedHandle source(CreateFileW(
-		entry.fullPath.c_str(),
+		path.c_str(),
 		GENERIC_READ,
 		FILE_SHARE_READ,
 		nullptr,
@@ -301,9 +296,14 @@ HRESULT CopyFileToArchive(
 		nullptr));
 	if (source.get() == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
-	remote::RDSSha256Digest copiedDigest{};
-	const HRESULT result = remote::CopyAndHashFileRange(source.get(), archive, entry.size, cancelRequested, &copiedDigest);
-	return FAILED(result) ? result : (copiedDigest == entry.sha256 ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_INVALID));
+	BY_HANDLE_FILE_INFORMATION info{};
+	if (!GetFileInformationByHandle(source.get(), &info))
+		return HRESULT_FROM_WIN32(GetLastError());
+	const auto size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32U) | info.nFileSizeLow;
+	if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+		|| size != entry.size || CompareFileTime(&info.ftLastWriteTime, &entry.lastWriteTime) != 0)
+		return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+	return remote::CopyAndHashFileRange(source.get(), archive, entry.size, cancelRequested, digest);
 }
 }
 
@@ -344,36 +344,41 @@ HRESULT InspectBackupScope(
 	return S_OK;
 }
 
-static HRESULT WriteArchive(
+static HRESULT PrepareArchive(
 	const std::wstring &sourceDirectory,
 	const std::wstring &archivePath,
 	bool includeDirectories,
 	const std::atomic<bool> *cancelRequested,
-	RDSBackupSummary *summary)
+	RDSBackupPlan *plan)
 {
-	if (sourceDirectory.empty() || archivePath.empty() || summary == nullptr)
+	if (plan == nullptr)
 		return E_INVALIDARG;
-	const DWORD attributes = GetFileAttributesW(sourceDirectory.c_str());
+	RDSBackupPlan prepared;
+	if (!CanonicalRemoteRoot(sourceDirectory, &prepared.sourceDirectory)
+		|| !CanonicalRemoteRoot(archivePath, &prepared.archivePath))
+		return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+	const DWORD attributes = GetFileAttributesW(prepared.sourceDirectory.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
 		|| (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 	{
 		return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
 	}
-	std::vector<RDSBackupEntry> entries;
-	std::uint64_t totalBytes = 0;
-	HRESULT result = CollectEntries(sourceDirectory, L"", includeDirectories, cancelRequested, &entries, &totalBytes);
+	const DWORD archiveAttributes = GetFileAttributesW(prepared.archivePath.c_str());
+	if (archiveAttributes != INVALID_FILE_ATTRIBUTES
+		&& (archiveAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+		return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+	prepared.replaceArchive = archiveAttributes != INVALID_FILE_ATTRIBUTES;
+	auto &entries = prepared.entries;
+	auto &totalBytes = prepared.summary.contentBytes;
+	const HRESULT result = CollectEntries(prepared.sourceDirectory, L"", includeDirectories,
+		cancelRequested, &entries, &totalBytes);
 	if (FAILED(result))
 		return result;
-	std::wstring canonicalArchive;
-	if (!CanonicalRemoteRoot(archivePath, &canonicalArchive))
-		return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+	const auto rootPrefix = prepared.sourceDirectory + (prepared.sourceDirectory.back() == L'\\' ? L"" : L"\\");
+	// The archive is intentionally excluded if the chosen output lies in the selected source folder.
 	entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const RDSBackupEntry &entry) {
-		std::wstring canonicalEntry;
-		if (!CanonicalRemoteRoot(entry.fullPath, &canonicalEntry)
-			|| _wcsicmp(canonicalArchive.c_str(), canonicalEntry.c_str()) != 0)
-		{
+		if (_wcsicmp(prepared.archivePath.c_str(), (rootPrefix + entry.relativePath).c_str()) != 0)
 			return false;
-		}
 		totalBytes -= entry.size;
 		return true;
 	}), entries.end());
@@ -384,11 +389,26 @@ static HRESULT WriteArchive(
 			return lhs.relativePath < rhs.relativePath;
 		});
 	}
+	prepared.summary.fileCount = static_cast<std::uint32_t>(entries.size());
+	*plan = std::move(prepared);
+	return S_OK;
+}
+
+static HRESULT WriteArchive(
+	const RDSBackupPlan &plan,
+	bool includeDirectories,
+	const std::atomic<bool> *cancelRequested)
+{
+	if (plan.sourceDirectory.empty() || plan.archivePath.empty()
+		|| plan.summary.fileCount != plan.entries.size())
+		return E_INVALIDARG;
+	if (cancelRequested != nullptr && cancelRequested->load())
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	GUID stagingId = {};
 	wchar_t suffix[40] = {};
 	if (FAILED(CoCreateGuid(&stagingId)) || StringFromGUID2(stagingId, suffix, 40) == 0)
 		return E_FAIL;
-	const std::wstring stagingPath = archivePath + L".tmp-" + suffix;
+	const std::wstring stagingPath = plan.archivePath + L".tmp-" + suffix;
 	RDSScopedHandle archive(CreateFileW(
 		stagingPath.c_str(),
 		GENERIC_WRITE,
@@ -402,10 +422,11 @@ static HRESULT WriteArchive(
 	std::array<std::uint8_t, ARCHIVE_HEADER_SIZE> header = {};
 	const auto &magic = includeDirectories ? FOLDER_MAGIC : BACKUP_MAGIC;
 	std::copy(magic.begin(), magic.end(), header.begin());
-	WriteUint32(static_cast<std::uint32_t>(entries.size()), header.data() + 8);
-	WriteUint64(totalBytes, header.data() + 12);
-	result = WriteAll(archive.get(), header.data(), header.size());
-	for (RDSBackupEntry &entry : entries)
+	WriteUint32(plan.summary.fileCount, header.data() + 8);
+	WriteUint64(plan.summary.contentBytes, header.data() + 12);
+	const auto rootPrefix = plan.sourceDirectory + (plan.sourceDirectory.back() == L'\\' ? L"" : L"\\");
+	HRESULT result = WriteAll(archive.get(), header.data(), header.size());
+	for (const auto &entry : plan.entries)
 	{
 		if (FAILED(result))
 			break;
@@ -414,21 +435,6 @@ static HRESULT WriteArchive(
 			result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 			break;
 		}
-		if (!entry.directory)
-		{
-			if (!HasSafePathComponents(entry.fullPath, false))
-			{
-				result = E_ACCESSDENIED;
-				break;
-			}
-			std::uint64_t measuredSize = 0;
-			result = ComputeFileSha256(entry.fullPath, cancelRequested, &entry.sha256, &measuredSize);
-			if (FAILED(result) || measuredSize != entry.size)
-			{
-				result = FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
-				break;
-			}
-		}
 		std::vector<std::uint8_t> name;
 		if (!IsSafeRemoteRelativePath(entry.relativePath, false)
 			|| !WideToUtf8(entry.relativePath, &name) || name.size() > MAXIMUM_RELATIVE_PATH_BYTES)
@@ -436,18 +442,40 @@ static HRESULT WriteArchive(
 			result = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
 			break;
 		}
+		LARGE_INTEGER offset{};
+		const LARGE_INTEGER zero{};
+		if (!SetFilePointerEx(archive.get(), zero, &offset, FILE_CURRENT))
+		{
+			result = HRESULT_FROM_WIN32(GetLastError());
+			break;
+		}
 		std::array<std::uint8_t, ENTRY_HEADER_SIZE> entryHeader = {};
 		WriteUint16(static_cast<std::uint16_t>(name.size()) | (entry.directory ? DIRECTORY_ENTRY : 0U), entryHeader.data());
 		WriteUint64(entry.size, entryHeader.data() + 2);
-		std::copy(entry.sha256.begin(), entry.sha256.end(), entryHeader.begin() + 10);
 		result = WriteAll(archive.get(), entryHeader.data(), entryHeader.size());
 		if (SUCCEEDED(result))
 			result = WriteAll(archive.get(), name.data(), name.size());
 		if (SUCCEEDED(result) && !entry.directory)
-			result = CopyFileToArchive(entry, archive.get(), cancelRequested);
+		{
+			RDSSha256Digest digest{};
+			result = CopyFileToArchive(rootPrefix + entry.relativePath, entry, archive.get(), cancelRequested, &digest);
+			if (SUCCEEDED(result))
+			{
+				// Fill the header digest after streaming, keeping the archive format unchanged.
+				offset.QuadPart += 10;
+				if (!SetFilePointerEx(archive.get(), offset, nullptr, FILE_BEGIN))
+					result = HRESULT_FROM_WIN32(GetLastError());
+				else
+					result = WriteAll(archive.get(), digest.data(), digest.size());
+				if (SUCCEEDED(result) && !SetFilePointerEx(archive.get(), zero, nullptr, FILE_END))
+					result = HRESULT_FROM_WIN32(GetLastError());
+			}
+		}
 	}
 	if (SUCCEEDED(result) && !FlushFileBuffers(archive.get()))
 		result = HRESULT_FROM_WIN32(GetLastError());
+	if (SUCCEEDED(result) && cancelRequested != nullptr && cancelRequested->load())
+		result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (FAILED(result))
 	{
 		archive.reset();
@@ -457,29 +485,47 @@ static HRESULT WriteArchive(
 	archive.reset();
 	if (!MoveFileExW(
 		stagingPath.c_str(),
-		archivePath.c_str(),
-		MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		plan.archivePath.c_str(),
+		MOVEFILE_WRITE_THROUGH | (plan.replaceArchive ? MOVEFILE_REPLACE_EXISTING : 0U)))
 	{
 		const DWORD error = GetLastError();
 		DeleteFileW(stagingPath.c_str());
 		return HRESULT_FROM_WIN32(error);
 	}
-	summary->fileCount = static_cast<std::uint32_t>(entries.size());
-	summary->contentBytes = totalBytes;
 	return S_OK;
+}
+
+HRESULT PrepareBackupArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
+	const std::atomic<bool> *cancelRequested, RDSBackupPlan *plan)
+{
+	return PrepareArchive(sourceDirectory, archivePath, false, cancelRequested, plan);
+}
+
+HRESULT CreateBackupArchive(const RDSBackupPlan &plan, const std::atomic<bool> *cancelRequested)
+{
+	return WriteArchive(plan, false, cancelRequested);
 }
 
 HRESULT CreateBackupArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
 	const std::atomic<bool> *cancelRequested, RDSBackupSummary *summary)
 {
-	return WriteArchive(sourceDirectory, archivePath, false, cancelRequested, summary);
+	if (summary == nullptr)
+		return E_INVALIDARG;
+	RDSBackupPlan plan;
+	HRESULT result = PrepareBackupArchive(sourceDirectory, archivePath, cancelRequested, &plan);
+	if (SUCCEEDED(result))
+		result = CreateBackupArchive(plan, cancelRequested);
+	if (SUCCEEDED(result))
+		*summary = plan.summary;
+	return result;
 }
 
 HRESULT CreateFolderArchive(const std::wstring &sourceDirectory, const std::wstring &archivePath,
 	const std::atomic<bool> *cancelRequested)
 {
-	RDSBackupSummary summary;
-	return WriteArchive(sourceDirectory, archivePath, true, cancelRequested, &summary);
+	RDSBackupPlan plan;
+	const HRESULT prepared = PrepareArchive(sourceDirectory, archivePath, true, cancelRequested, &plan);
+	return SUCCEEDED(prepared) ? WriteArchive(plan, true, cancelRequested) : prepared;
 }
 
 static HRESULT ReadArchiveFromHandle(

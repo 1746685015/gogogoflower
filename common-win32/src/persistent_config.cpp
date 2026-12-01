@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -26,6 +27,7 @@ constexpr wchar_t SERVER_RUN_VALUE[] = L"RemoteDesktopCourseProjectServer";
 constexpr wchar_t DESKTOP_RUN_VALUE[] = L"RemoteDesktopCourseProjectDesktop";
 constexpr wchar_t STORAGE_KEY[] = L"Software\\RemoteDesktopCourseProject\\Backup";
 constexpr wchar_t STORAGE_VALUE[] = L"ReceiveDirectory";
+constexpr std::size_t MAXIMUM_STARTUP_COMMAND_LENGTH = 260;
 
 const wchar_t *StartupValue(remote::RDSLoginStartupTarget target)
 {
@@ -42,6 +44,23 @@ bool IsValidField(const std::wstring &value)
 {
 	return !value.empty() && value.find(L'\n') == std::wstring::npos
 		&& value.find(L'\r') == std::wstring::npos;
+}
+
+HRESULT GetLoginStartupCommand(std::wstring *command)
+{
+	if (command == nullptr)
+		return E_POINTER;
+	std::array<wchar_t, MAXIMUM_STARTUP_COMMAND_LENGTH + 1> path{};
+	const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+	if (length == 0)
+		return HRESULT_FROM_WIN32(GetLastError());
+	if (length >= path.size())
+		return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+	std::wstring candidate = L"\"" + std::wstring(path.data(), length) + L"\" --startup";
+	if (candidate.size() > MAXIMUM_STARTUP_COMMAND_LENGTH)
+		return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+	*command = std::move(candidate);
+	return S_OK;
 }
 }
 
@@ -138,71 +157,28 @@ HRESULT DeletePersistentConnection(bool serverRole)
 
 HRESULT SetLoginStartupEnabled(RDSLoginStartupTarget target, bool enabled)
 {
-	HKEY key = nullptr;
-	LONG result = RegCreateKeyExW(
-		HKEY_CURRENT_USER,
-		RUN_KEY,
-		0,
-		nullptr,
-		REG_OPTION_NON_VOLATILE,
-		KEY_SET_VALUE,
-		nullptr,
-		&key,
-		nullptr);
-	if (result != ERROR_SUCCESS)
-		return HRESULT_FROM_WIN32(result);
 	if (enabled)
 	{
-		std::array<wchar_t, 32768> path = {};
-		const DWORD length = GetModuleFileNameW(
-			nullptr,
-			path.data(),
-			static_cast<DWORD>(path.size()));
-		if (length == 0 || length >= path.size())
-			result = GetLastError() == ERROR_SUCCESS ? ERROR_BUFFER_OVERFLOW : GetLastError();
-		else
-		{
-			const std::wstring command = L"\"" + std::wstring(path.data(), length)
-				+ L"\" --startup";
-			result = RegSetValueExW(
-				key,
-				StartupValue(target),
-				0,
-				REG_SZ,
-				reinterpret_cast<const BYTE *>(command.c_str()),
-				static_cast<DWORD>((command.size() + 1U) * sizeof(wchar_t)));
-		}
+		std::wstring command;
+		const HRESULT result = GetLoginStartupCommand(&command);
+		if (FAILED(result))
+			return result;
+		return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, StartupValue(target), REG_SZ,
+			command.c_str(), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))));
 	}
-	else
-	{
-		result = RegDeleteValueW(key, StartupValue(target));
-		if (result == ERROR_FILE_NOT_FOUND)
-			result = ERROR_SUCCESS;
-	}
-	RegCloseKey(key);
-	return HRESULT_FROM_WIN32(result);
+	const LONG result = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, StartupValue(target));
+	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND ? S_OK : HRESULT_FROM_WIN32(result);
 }
 
 bool IsLoginStartupEnabled(RDSLoginStartupTarget target)
 {
-	HKEY key = nullptr;
-	const LONG result = RegOpenKeyExW(
-		HKEY_CURRENT_USER,
-		RUN_KEY,
-		0,
-		KEY_QUERY_VALUE,
-		&key);
-	if (result != ERROR_SUCCESS)
-		return false;
-	const LONG queryResult = RegQueryValueExW(
-		key,
-		StartupValue(target),
-		nullptr,
-		nullptr,
-		nullptr,
-		nullptr);
-	RegCloseKey(key);
-	return queryResult == ERROR_SUCCESS;
+	std::array<wchar_t, MAXIMUM_STARTUP_COMMAND_LENGTH + 1> saved{};
+	DWORD bytes = static_cast<DWORD>(sizeof(saved));
+	std::wstring expected;
+	return SUCCEEDED(GetLoginStartupCommand(&expected))
+		&& RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, StartupValue(target), RRF_RT_REG_SZ, nullptr,
+			saved.data(), &bytes) == ERROR_SUCCESS
+		&& CompareStringOrdinal(expected.c_str(), -1, saved.data(), -1, TRUE) == CSTR_EQUAL;
 }
 
 HRESULT SaveBackupStorageDirectory(const std::wstring &directory)

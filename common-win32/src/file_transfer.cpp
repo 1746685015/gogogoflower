@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
@@ -168,6 +169,7 @@ bool RenameOpenHandleOnce(HANDLE handle, const std::wstring &destination, bool a
 	constexpr auto FILE_RENAME_INFO_EX_CLASS = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
 	constexpr DWORD RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001UL;
 	constexpr DWORD RENAME_FLAG_POSIX_SEMANTICS = 0x00000002UL;
+	constexpr DWORD RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE = 0x00000040UL;
 
 	if (handle == INVALID_HANDLE_VALUE || handle == nullptr || destination.empty()
 		|| destination.size() > (static_cast<std::size_t>((std::numeric_limits<DWORD>::max)()) / sizeof(wchar_t)) - 2U)
@@ -179,7 +181,8 @@ bool RenameOpenHandleOnce(HANDLE handle, const std::wstring &destination, bool a
 	const std::size_t infoBytes = offsetof(RDSFileRenameInfoEx, fileName) + nameBytes + sizeof(wchar_t);
 	std::vector<std::uint8_t> buffer(infoBytes, 0);
 	auto *info = reinterpret_cast<RDSFileRenameInfoEx *>(buffer.data());
-	info->flags = RENAME_FLAG_POSIX_SEMANTICS | (allowOverwrite ? RENAME_FLAG_REPLACE_IF_EXISTS : 0UL);
+	info->flags = RENAME_FLAG_POSIX_SEMANTICS | (allowOverwrite
+		? RENAME_FLAG_REPLACE_IF_EXISTS | RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE : 0UL);
 	info->rootDirectory = nullptr;
 	info->fileNameLength = static_cast<DWORD>(nameBytes);
 	std::copy_n(destination.c_str(), destination.size() + 1U, info->fileName);
@@ -332,13 +335,20 @@ bool WriteOfferMetadata(
 	if (remote::EncodeFileOffer(offer, &payload)
 		!= remote::RDSTaskDecodeResult::SuccessTaskDecodeResult)
 		return false;
-	const std::wstring tempPath = path + L".tmp";
+	GUID identifier{};
+	wchar_t suffix[40]{};
+	if (FAILED(CoCreateGuid(&identifier)) || StringFromGUID2(identifier, suffix, 40) == 0)
+	{
+		SetLastError(ERROR_GEN_FAILURE);
+		return false;
+	}
+	const std::wstring tempPath = path + L".tmp-" + suffix;
 	RDSScopedHandle file(CreateFileW(
 		tempPath.c_str(),
 		GENERIC_WRITE,
 		0,
 		nullptr,
-		CREATE_ALWAYS,
+		CREATE_NEW,
 		FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
@@ -407,18 +417,24 @@ bool OfferMetadataMatches(
 		&& stored.kind == offer.kind && stored.scope == offer.scope && stored.folder == offer.folder;
 }
 
-std::wstring ManagedStagingPath(const std::wstring &target, const remote::RDSFileOffer &offer)
+std::wstring FileStagingPath(const std::wstring &target, const remote::RDSFileOffer &offer, bool managed)
 {
 	const auto directory = std::filesystem::path(target).parent_path() / L".rds-transfer";
 	if ((!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-		|| !remote::HasSafePathComponents(directory.wstring(), false))
+		|| (managed && !remote::HasSafePathComponents(directory.wstring(), false)))
 	{
 		return {};
 	}
 	const DWORD attributes = GetFileAttributesW(directory.c_str());
-	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+		|| (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 		return {};
 	std::wstring key = target + offer.scope + static_cast<wchar_t>(offer.kind);
+	if (!managed)
+	{
+		key += offer.fileName;
+		key += L'\0';
+	}
 	for (const auto value : offer.sha256)
 		key += static_cast<wchar_t>(value);
 	remote::RDSSha256Digest digest{};
@@ -758,17 +774,22 @@ HRESULT RDSFileSink::prepare(
 	{
 		return E_ACCESSDENIED;
 	}
-	if (!allowOverwrite && (managed ? GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES : FileExists(targetPath)))
+	const DWORD targetAttributes = GetFileAttributesW(targetPath.c_str());
+	if (targetAttributes != INVALID_FILE_ATTRIBUTES
+		&& (!allowOverwrite || (targetAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0))
 		return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
 
-	const std::wstring stagingPath = managed ? ManagedStagingPath(targetPath, offer) : targetPath + L".rds.part";
+	const std::wstring legacyPath = targetPath + L".rds.part";
+	const bool canResumeLegacy = !managed && allowResume && FileExists(legacyPath)
+		&& OfferMetadataMatches(legacyPath + L".meta", offer);
+	const std::wstring stagingPath = canResumeLegacy ? legacyPath : FileStagingPath(targetPath, offer, managed);
 	if (stagingPath.empty())
 		return E_ACCESSDENIED;
 	const std::wstring metadataPath = stagingPath + L".meta";
 	if (managed && (!HasSafePathComponents(stagingPath, true) || !HasSafePathComponents(metadataPath, true)))
 		return E_ACCESSDENIED;
 	const bool hasPartial = FileExists(stagingPath);
-	const bool metadataMatches = allowResume && OfferMetadataMatches(metadataPath, offer);
+	const bool metadataMatches = canResumeLegacy || (allowResume && OfferMetadataMatches(metadataPath, offer));
 	const bool resumeExisting = hasPartial && metadataMatches;
 	if (managed && !resumeExisting)
 	{
@@ -778,7 +799,7 @@ HRESULT RDSFileSink::prepare(
 		if (!WriteOfferMetadata(metadataPath, offer, CREATE_ALWAYS))
 			return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
 	}
-	const DWORD creation = resumeExisting ? OPEN_EXISTING : CREATE_ALWAYS;
+	const DWORD creation = resumeExisting ? OPEN_EXISTING : (managed ? CREATE_ALWAYS : CREATE_NEW);
 	RDSScopedHandle file(CreateFileW(
 		stagingPath.c_str(),
 		GENERIC_READ | GENERIC_WRITE | DELETE,
@@ -789,9 +810,15 @@ HRESULT RDSFileSink::prepare(
 		nullptr));
 	if (file.get() == INVALID_HANDLE_VALUE)
 		return HRESULT_FROM_WIN32(GetLastError());
-	if (!managed && !resumeExisting && !WriteOfferMetadata(metadataPath, offer, CREATE_ALWAYS))
+	BY_HANDLE_FILE_INFORMATION info{};
+	if (!GetFileInformationByHandle(file.get(), &info))
+		return HRESULT_FROM_WIN32(GetLastError());
+	if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+		return E_ACCESSDENIED;
+	if (!managed && !resumeExisting && !WriteOfferMetadata(metadataPath, offer, CREATE_NEW))
 	{
 		const DWORD error = GetLastError();
+		MarkOpenHandleForDelete(file.get(), nullptr);
 		return HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_WRITE_FAULT : error);
 	}
 
@@ -905,6 +932,8 @@ HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
 		m_data->file = INVALID_HANDLE_VALUE;
 		return HRESULT_FROM_WIN32(ERROR_CRC);
 	}
+	if (cancelRequested != nullptr && cancelRequested->load())
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (m_data->fileOffer.kind != RDSFileOfferKind::LegacyFileOfferKind
 		&& !HasSafePathComponents(m_data->targetPath, true))
 	{
@@ -945,18 +974,6 @@ HRESULT RDSFileSink::finalize(const std::atomic<bool> *cancelRequested)
 	}
 	else
 	{
-		if (m_data->allowOverwrite)
-		{
-			const DWORD targetAttributes = GetFileAttributesW(m_data->targetPath.c_str());
-			if (targetAttributes != INVALID_FILE_ATTRIBUTES
-				&& (targetAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-				&& (targetAttributes & FILE_ATTRIBUTE_READONLY) != 0)
-			{
-				SetFileAttributesW(
-					m_data->targetPath.c_str(),
-					targetAttributes & ~FILE_ATTRIBUTE_READONLY);
-			}
-		}
 		const bool renamed = RenameOpenHandleWithRetry(
 			m_data->file,
 			m_data->targetPath,

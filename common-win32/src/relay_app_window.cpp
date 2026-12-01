@@ -957,6 +957,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		m_remoteFiles->handleShellDrop(m_window, reinterpret_cast<HDROP>(wordParameter));
 		return 0;
 	case WM_CLOSE:
+		if (isDispatching())
+		{
+			MessageBeep(MB_ICONWARNING);
+			return 0;
+		}
 		if (m_ownerWindow != nullptr && m_role == RDSRelayRole::ServerRelayRole
 			&& !m_deviceAccessToken.empty())
 			ShowWindow(m_window, SW_HIDE);
@@ -1950,7 +1955,11 @@ void RDSRelayAppWindow::toggleConnection()
 void RDSRelayAppWindow::connectToRelay()
 {
 	RDSRdpBackendPolicy backendPolicy = m_backendPolicy;
-	if (!IsWindows10OrGreater())
+	if (m_fileOnly)
+	{
+		backendPolicy = RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy;
+	}
+	else if (!IsWindows10OrGreater())
 	{
 		if (backendPolicy == RDSRdpBackendPolicy::DirectOnlyRdpBackendPolicy)
 		{
@@ -1979,8 +1988,6 @@ void RDSRelayAppWindow::connectToRelay()
 		port = static_cast<std::uint16_t>(parsedPort);
 	}
 
-	if (m_fileOnly)
-		backendPolicy = RDSRdpBackendPolicy::FilesOnlyRdpBackendPolicy;
 	std::wstring token = managedAccess ? m_deviceAccessToken : WindowText(m_keyEdit);
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	int result = ERROR_SUCCESS;
@@ -2618,12 +2625,14 @@ void RDSRelayAppWindow::offerFile()
 		--m_dispatchDepth;
 		return;
 	}
-	--m_dispatchDepth;
 	std::wstring status;
 	const HRESULT result = m_controller->offerFile(path.data(), &status);
+	--m_dispatchDepth;
 	if (FAILED(result))
 	{
-		appendLog(HresultMessage(L"File offer", result));
+		const auto failure = status.empty() ? HresultMessage(L"File offer", result) : status;
+		appendLog(failure);
+		setStatus(failure);
 		return;
 	}
 	appendLog(status);
@@ -2657,15 +2666,17 @@ void RDSRelayAppWindow::offerBackup()
 		--m_dispatchDepth;
 		return;
 	}
-	--m_dispatchDepth;
 	std::wstring status;
 	const HRESULT result = m_controller->performApplicationAction(
 		RDSApplicationAction::OfferBackupApplicationAction,
 		sourceDirectory + L"\n" + archivePath.data(),
 		&status);
+	--m_dispatchDepth;
 	if (FAILED(result))
 	{
-		appendLog(HresultMessage(L"Backup upload", result));
+		const auto failure = status.empty() ? HresultMessage(L"Backup upload", result) : status;
+		appendLog(failure);
+		setStatus(failure);
 		return;
 	}
 	appendLog(status);

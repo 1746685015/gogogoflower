@@ -41,26 +41,33 @@ enum class RDSDisplayOptionOperation
 	HideHostCursorDisplayOption,
 	HostCursorWaitDisplayOption,
 	HostCursorSizeAllDisplayOption,
-	HostCursorCrossDisplayOption,
-	BatchSupportedDisplayOption
+	HostCursorCrossDisplayOption
 };
 
-struct RDSRdpBatchRequest
+enum class RDSRdpBatchOperation
 {
+	GrantRdpBatchOperation,
+	SubmitRdpBatchOperation
+};
+
+struct RDSRdpBatchMessage
+{
+	RDSRdpBatchOperation operation = RDSRdpBatchOperation::GrantRdpBatchOperation;
+	std::uint64_t controlGeneration = 0;
 	std::uint64_t requestId = 0;
 	std::wstring command;
 };
 
 bool EncodeDisplayOptionMessage(RDSDisplayOptionOperation operation, std::wstring *encoded);
 bool DecodeDisplayOptionMessage(std::wstring_view encoded, RDSDisplayOptionOperation *operation);
-bool EncodeRdpBatchRequest(const RDSRdpBatchRequest &request, std::wstring *encoded);
-bool DecodeRdpBatchRequest(std::wstring_view encoded, RDSRdpBatchRequest *request);
+bool EncodeRdpBatchMessage(const RDSRdpBatchMessage &message, std::wstring *encoded);
+bool DecodeRdpBatchMessage(std::wstring_view encoded, RDSRdpBatchMessage *message);
 
 class RDSRdpDisplayOptionsChannel
 {
 public:
 	using Receive = std::function<void(long, RDSDisplayOptionOperation)>;
-	using ReceiveBatch = std::function<void(long, RDSRdpBatchRequest)>;
+	using ReceiveBatch = std::function<void(long, RDSRdpBatchMessage)>;
 
 	RDSRdpDisplayOptionsChannel() = default;
 	~RDSRdpDisplayOptionsChannel();
@@ -69,7 +76,7 @@ public:
 		ReceiveBatch receiveBatch = {});
 	HRESULT setAccess(long attendee, bool allowed);
 	HRESULT send(long attendee, RDSDisplayOptionOperation operation);
-	HRESULT sendBatch(long attendee, const RDSRdpBatchRequest &request);
+	HRESULT sendBatch(long attendee, const RDSRdpBatchMessage &message);
 	bool isOpen() const;
 	void close();
 

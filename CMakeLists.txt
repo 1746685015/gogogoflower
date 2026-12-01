@@ -281,6 +281,15 @@ if(MSVC)
 endif()
 add_test(NAME vs_remote_debug_target_self_test COMMAND vs_remote_debug_target --self-test)
 
+add_executable(system_image_backup_tests
+	tests/protocol/system_image_backup_tests.cpp
+	desktop-win32/src/system_image_backup.cpp
+)
+target_include_directories(system_image_backup_tests PRIVATE desktop-win32/src)
+target_compile_options(system_image_backup_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(system_image_backup_tests PRIVATE remote_ui)
+add_test(NAME system_image_backup_tests COMMAND system_image_backup_tests)
+
 add_executable(relay_connection_probe
 	tests/integration/relay_connection_probe.cpp
 )

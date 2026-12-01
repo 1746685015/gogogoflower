@@ -512,6 +512,21 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 	CTRL_LEVEL controlLevel,
 	int *changedAttendees)
 {
+	return setAttendeeControlLevel(attendeeName, controlLevel, true, changedAttendees);
+}
+
+HRESULT RDSSharingProbe::setAttendeeInputLevel(const std::wstring &attendeeName, CTRL_LEVEL controlLevel)
+{
+	int changedAttendees = 0;
+	return setAttendeeControlLevel(attendeeName, controlLevel, false, &changedAttendees);
+}
+
+HRESULT RDSSharingProbe::setAttendeeControlLevel(
+	const std::wstring &attendeeName,
+	CTRL_LEVEL controlLevel,
+	bool updateChannelAccess,
+	int *changedAttendees)
+{
 	if (changedAttendees == nullptr)
 		return E_POINTER;
 	*changedAttendees = 0;
@@ -565,7 +580,7 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 				{
 					++(*changedAttendees);
 					long id = CONST_ATTENDEE_ID_HOST;
-					if (SUCCEEDED(attendee->get_Id(&id)) && id > CONST_ATTENDEE_ID_HOST)
+					if (updateChannelAccess && SUCCEEDED(attendee->get_Id(&id)) && id > CONST_ATTENDEE_ID_HOST)
 					{
 						if (m_whiteboardChannel.isOpen())
 						{
@@ -740,6 +755,14 @@ HRESULT RDSSharingProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
 {
 	return m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST
 		? m_displayOptionsChannel.send(m_displayOptionsAttendee, operation)
+		: E_ACCESSDENIED;
+}
+
+HRESULT RDSSharingProbe::sendBatchGrant(std::uint64_t controlGeneration)
+{
+	return m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST
+		? m_displayOptionsChannel.sendBatch(m_displayOptionsAttendee,
+			{RDSRdpBatchOperation::GrantRdpBatchOperation, controlGeneration, 0, {}})
 		: E_ACCESSDENIED;
 }
 

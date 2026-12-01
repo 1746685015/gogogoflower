@@ -9,7 +9,6 @@
 #include "remote/visual_studio_debugger.h"
 
 #include <commdlg.h>
-#include <shellapi.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
@@ -17,9 +16,11 @@
 
 #include <array>
 #include <cwchar>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "remote/process_privilege.h"
 #include "remote/session_ui_text.h"
 
 namespace
@@ -101,6 +102,14 @@ namespace remote
 {
 HRESULT StartVisualStudioRemoteDebugger(HWND owner)
 {
+	// A signed executable can still load dependencies from its installation directory.
+	bool elevated = false;
+	const DWORD privilegeError = QueryProcessElevation(&elevated);
+	if (privilegeError != ERROR_SUCCESS)
+		return HRESULT_FROM_WIN32(privilegeError);
+	if (elevated)
+		return VS_DEBUGGER_REQUIRES_STANDARD_PRIVILEGES;
+
 	const HINSTANCE instance = GetModuleHandleW(nullptr);
 	const auto title = SessionUiText(instance, IDS_SESSION_VS_DEBUG_TITLE, L"Visual Studio 远程调试");
 	std::vector<wchar_t> selected(32768, L'\0');
@@ -115,8 +124,27 @@ HRESULT StartVisualStudioRemoteDebugger(HWND owner)
 	if (!GetOpenFileNameW(&dialog))
 		return CommDlgExtendedError() == 0 ? S_FALSE : E_FAIL;
 
-	const std::wstring path = selected.data();
-	if (_wcsicmp(path.c_str() + dialog.nFileOffset, L"msvsmon.exe") != 0)
+	const std::wstring chosenPath = selected.data();
+	if (dialog.nFileOffset >= chosenPath.size()
+		|| _wcsicmp(chosenPath.c_str() + dialog.nFileOffset, L"msvsmon.exe") != 0)
+		return E_INVALIDARG;
+	const HANDLE file = CreateFileW(chosenPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return HRESULT_FROM_WIN32(GetLastError());
+	const std::unique_ptr<void, decltype(&CloseHandle)> lockedFile(file, CloseHandle);
+
+	// Use the same resolved path for the confirmation, verification and process creation.
+	std::wstring path(32768, L'\0');
+	const DWORD pathLength = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()),
+		FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+	if (pathLength == 0)
+		return HRESULT_FROM_WIN32(GetLastError());
+	if (pathLength >= path.size())
+		return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+	path.resize(pathLength);
+	const std::size_t separator = path.find_last_of(L'\\');
+	if (separator == std::wstring::npos || _wcsicmp(path.c_str() + separator + 1, L"msvsmon.exe") != 0)
 		return E_INVALIDARG;
 	const auto explanation = SessionUiText(instance, IDS_SESSION_VS_DEBUG_CONFIRM,
 		L"启动本机 Microsoft Remote Debugger？请在调试器中确认 Windows 身份验证和允许的账户。");
@@ -124,28 +152,21 @@ HRESULT StartVisualStudioRemoteDebugger(HWND owner)
 	if (MessageBoxW(owner, prompt.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
 		return S_FALSE;
 
-	const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (file == INVALID_HANDLE_VALUE)
-		return HRESULT_FROM_WIN32(GetLastError());
 	if (!IsRemoteDebuggerExecutable(path) || !VerifyMicrosoftSignature(path, file))
-	{
-		CloseHandle(file);
 		return TRUST_E_SUBJECT_NOT_TRUSTED;
-	}
 
-	const std::wstring directory = path.substr(0, path.find_last_of(L"\\/"));
-	SHELLEXECUTEINFOW execution{};
-	execution.cbSize = sizeof(execution);
-	execution.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-	execution.hwnd = owner;
-	execution.lpVerb = L"open";
-	execution.lpFile = path.c_str();
-	execution.lpDirectory = directory.c_str();
-	execution.nShow = SW_SHOWNORMAL;
-	const BOOL started = ShellExecuteExW(&execution);
-	const DWORD error = started ? ERROR_SUCCESS : GetLastError();
-	CloseHandle(file);
-	return HRESULT_FROM_WIN32(error);
+	const std::wstring directory = path.substr(0, separator + 1);
+	std::wstring commandLine = L"\"" + path + L"\"";
+	STARTUPINFOW startup{};
+	startup.cb = sizeof(startup);
+	startup.dwFlags = STARTF_USESHOWWINDOW;
+	startup.wShowWindow = SW_SHOWNORMAL;
+	PROCESS_INFORMATION process{};
+	if (!CreateProcessW(path.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+		directory.c_str(), &startup, &process))
+		return HRESULT_FROM_WIN32(GetLastError());
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	return S_OK;
 }
 }

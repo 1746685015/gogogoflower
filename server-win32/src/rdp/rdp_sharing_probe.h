@@ -50,6 +50,7 @@ public:
 		const std::wstring &attendeeName,
 		CTRL_LEVEL controlLevel,
 		int *changedAttendees);
+	HRESULT setAttendeeInputLevel(const std::wstring &attendeeName, CTRL_LEVEL controlLevel);
 	HRESULT selectNextSharedDisplay(std::wstring *description);
 	HRESULT refreshSharedDisplay(std::wstring *description);
 	HRESULT setSharedDesktopRect(const RECT &bounds);
@@ -61,6 +62,7 @@ public:
 	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
 		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch);
 	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
+	HRESULT sendBatchGrant(std::uint64_t controlGeneration);
 	bool isDisplayOptionsAttendee(long attendee) const;
 	void resetDisplayOptionsAttendee();
 	HRESULT setWallpaperHidden(bool hidden);
@@ -80,6 +82,8 @@ private:
 	void suppressWindowAnimations();
 	void restoreWindowAnimations();
 	void restoreDesktopEffects();
+	HRESULT setAttendeeControlLevel(const std::wstring &attendeeName,
+		CTRL_LEVEL controlLevel, bool updateChannelAccess, int *changedAttendees);
 
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;

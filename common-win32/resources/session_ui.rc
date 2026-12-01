@@ -3,6 +3,16 @@
 #include <windows.h>
 #include "../include/remote/session_ui_ids.h"
 
+IDD_SESSION_EXECUTION_APPROVAL DIALOGEX 0, 0, 315, 142
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOPMOST
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+	EDITTEXT IDC_SESSION_EXECUTION_PROMPT, 8, 8, 299, 102, ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP
+	PUSHBUTTON "允许", IDYES, 192, 118, 52, 16
+	DEFPUSHBUTTON "拒绝", IDNO, 250, 118, 52, 16
+END
+
 STRINGTABLE
 BEGIN
 	IDS_SESSION_WHITEBOARD_OPENING "开启中…"
@@ -31,10 +41,11 @@ BEGIN
 	IDS_SESSION_VS_DEBUG_CONFIRM "启动本机 Microsoft Remote Debugger？请在调试器中确认 Windows 身份验证和允许的账户。"
 	IDS_SESSION_VS_DEBUG_FAILED "无法启动 Remote Debugger。请检查 Microsoft Remote Tools 的安装、系统和架构。"
 	IDS_SESSION_VS_DEBUG_SIGNATURE "无法验证调试器的 Microsoft 签名。请检查系统根证书并使用 Microsoft Remote Tools 安装目录中的程序。"
+	IDS_SESSION_VS_DEBUG_STANDARD_PRIVILEGES "请以标准权限运行远程协助程序，再从本机工具启动 Remote Debugger。"
 	IDS_SESSION_BACKUP_STORAGE "备份接收目录…"
 	IDS_SESSION_BACKUP_STORAGE_FAILED "无法保存备份接收目录。"
 	IDS_SESSION_BACKUP_RECEIVE "确认备份保存位置"
 	IDS_SESSION_BACKUP_SOURCE "选择备份源目录"
 	IDS_SESSION_RDP_COMPONENT_MISSING "系统的远程桌面共享组件不可用。请检查 RDP Sharing、远程协助及系统组件，或改用远程文件模式。"
-	IDS_SESSION_BACKUP_USE_STORAGE "使用以上备份保存位置？选择「否」可另选位置。"
+	IDS_SESSION_BACKUP_USE_STORAGE "使用此位置保存备份？同名文件会保留。选择「否」可手动选择。"
 END

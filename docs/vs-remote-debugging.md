@@ -1,6 +1,6 @@
 # Visual Studio 远程调试验收
 
-被控端在「本机工具 → Visual Studio 远程调试」选择已安装的 `msvsmon.exe`，本机确认后校验 Microsoft 签名并在前台启动。主控端的 Visual Studio 使用 Microsoft Remote Debugger 独立连接被控端。远程桌面和文件传输继续走项目中继。
+被控端以标准权限运行远程协助程序，在「本机工具 → Visual Studio 远程调试」选择已安装的 `msvsmon.exe`。本机确认后校验 Microsoft 签名并在前台启动。主控端的 Visual Studio 使用 Microsoft Remote Debugger 独立连接被控端。远程桌面和文件传输继续走项目中继。
 
 ## 准备环境
 
@@ -8,14 +8,14 @@
 2. 用 Host-only 虚拟网卡或实验局域网连通宿主机和被控机。准备一个有权附加测试进程的 Windows 账号，调试器使用 Windows 身份验证。防火墙入站规则限定在宿主机的实验网卡地址和调试器实际监听端口。 [Microsoft 安装及网络配置](https://learn.microsoft.com/en-us/visualstudio/debugger/remote-debugging?view=vs-2022)
 3. 用项目的「远程文件」把官方完整安装包及匹配架构的样例 EXE 传到被控机，由被控用户确认接收和安装。在主控保留同一次构建生成的 PDB。验收截图及日志应遮盖访问验证码、配对令牌和 Windows 登录凭据。
 
-在仓库根目录构建样例。32 位改用 `windows-x86` 和 `windows-x86-debug`。
+发布包的 `windows-x64` 和 `windows-x86` 目录已含样例 EXE 和同一次构建的 PDB。需要从源码构建时，在仓库根目录运行以下命令。32 位改用 `windows-x86` 和 `windows-x86-debug`。
 
 ```powershell
 cmake --preset windows-x64
 cmake --build --preset windows-x64-debug --target vs_remote_debug_target
 ```
 
-生成物在 `out/build/windows-x64/Debug`，包括 `vs_remote_debug_target.exe` 和对应的 PDB。被控端可检查调试器签名和版本。主控端以调试器窗口显示的实际地址和端口执行 TCP 检查，例如以下命令。
+源码构建的生成物位于 `out/build/windows-x64/Debug`。被控端可检查调试器签名、实际架构和版本。主控端以调试器窗口显示的实际地址和端口执行 TCP 检查，例如以下命令。
 
 ```powershell
 # 被控端，在已复制前置检查脚本的目录运行

@@ -8,14 +8,59 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Get-PeArchitecture([string]$Path)
+{
+	$stream = [System.IO.File]::OpenRead($Path)
+	try
+	{
+		$reader = New-Object System.IO.BinaryReader($stream)
+		if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d)
+		{
+			throw "The selected file has no valid DOS header."
+		}
+		$stream.Position = 60
+		$peOffset = $reader.ReadUInt32()
+		if ($peOffset -lt 64 -or $peOffset -gt $stream.Length - 6)
+		{
+			throw "The selected file has no valid PE header."
+		}
+		$stream.Position = $peOffset
+		if ($reader.ReadUInt32() -ne 0x00004550)
+		{
+			throw "The selected file has no valid PE signature."
+		}
+		switch ($reader.ReadUInt16())
+		{
+			0x014c { return "x86" }
+			0x8664 { return "x64" }
+			0xaa64 { return "arm64" }
+			default { throw "The selected executable has an unsupported machine type." }
+		}
+	}
+	finally
+	{
+		$stream.Dispose()
+	}
+}
+
 Write-Host "OS version: $([Environment]::OSVersion.VersionString)"
-$is64Bit = [IntPtr]::Size -eq 8 -or [bool]$env:PROCESSOR_ARCHITEW6432
-$architecture = if ($is64Bit) { "x64" } else { "x86" }
+$systemMachine = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$architecture = switch ($systemMachine)
+{
+	"AMD64" { "x64" }
+	"x86" { "x86" }
+	"ARM64" { "arm64" }
+	default { "unknown" }
+}
 Write-Host "Remote Tools architecture: $architecture"
 Write-Host "Current user: $([Environment]::UserName)"
 
 if (-not $SkipDebuggerCheck)
 {
+	if ($architecture -eq "unknown")
+	{
+		throw "The Windows architecture could not be determined."
+	}
 	if ($RemoteDebuggerPath -notmatch "\S")
 	{
 		$candidates = foreach ($programFiles in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}))
@@ -38,8 +83,14 @@ if (-not $SkipDebuggerCheck)
 	{
 		throw "msvsmon.exe was not found. Install matching Microsoft Remote Tools or pass -RemoteDebuggerPath."
 	}
+	$RemoteDebuggerPath = (Get-Item -LiteralPath $RemoteDebuggerPath).FullName
+	$binaryArchitecture = Get-PeArchitecture $RemoteDebuggerPath
+	if ($binaryArchitecture -ne $architecture)
+	{
+		throw "Remote Debugger architecture is $binaryArchitecture. This system requires the $architecture Remote Tools."
+	}
 	$version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($RemoteDebuggerPath)
-	$signature = Get-AuthenticodeSignature -FilePath $RemoteDebuggerPath
+	$signature = Get-AuthenticodeSignature -LiteralPath $RemoteDebuggerPath
 	if ($version.OriginalFilename -ne "msvsmon.exe" -or $signature.Status -ne "Valid" -or
 		$signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne "Microsoft Corporation")
 	{

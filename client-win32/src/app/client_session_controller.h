@@ -116,6 +116,9 @@ private:
 	HRESULT performWhiteboardAction(RDSApplicationAction action, std::wstring *status);
 	void closeWhiteboard();
 	void resetDisplayOptionState();
+	void clearCommandTask();
+	HRESULT cancelCommandRequest(std::wstring *status);
+	void receiveRdpBatchGrant(long sender, RDSRdpBatchMessage message);
 	void syncHostCursorVisibility(bool resetAttempts);
 	void notifyWhiteboardState();
 	void notifyViewerOptionsState();
@@ -158,9 +161,10 @@ private:
 	std::unique_ptr<RDSKeyExchange> m_keyExchange;
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
-	bool m_rdpBatchSupported = false;
+	std::uint64_t m_rdpBatchGeneration = 0;
 	bool m_rdpBatchAwaitingApproval = false;
-	std::chrono::steady_clock::time_point m_rdpBatchNoticeAt{};
+	std::chrono::steady_clock::time_point m_rdpBatchApprovalDeadline{};
+	std::chrono::steady_clock::time_point m_commandCancellationDeadline{};
 	bool m_controlPending;
 	bool m_recovering;
 	std::chrono::steady_clock::time_point m_recoveryDeadline;

@@ -75,7 +75,10 @@ try
 		Copy-Item -LiteralPath (Join-Path $repositoryRoot "deploy\linux\$asset") -Destination $linuxDirectory
 	}
 	New-Item -ItemType Directory -Path (Join-Path $releaseRoot "docs") | Out-Null
-	foreach ($relative in @("LICENSE", "docs\deployment.md", "docs\known-limitations.md"))
+	New-Item -ItemType Directory -Path (Join-Path $releaseRoot "tools") | Out-Null
+	New-Item -ItemType Directory -Path (Join-Path $releaseRoot "tests\manual") | Out-Null
+	foreach ($relative in @("LICENSE", "docs\deployment.md", "docs\known-limitations.md",
+		"docs\vs-remote-debugging.md", "tools\check-vs-remote-debug.ps1", "tests\manual\vs_remote_debug_target.cpp"))
 	{
 		Copy-Item -LiteralPath (Join-Path $repositoryRoot $relative) -Destination (Join-Path $releaseRoot $relative)
 	}
@@ -93,8 +96,10 @@ Linux amd64 中继运行前执行 chmod +x kturn。下面命令中的域名和�
 ```
 
 控制 TCP 和数据 UDP 端口分别为 50031、50033。端点验证域名与系统证书信任。
-Windows 中继使用同目录 kturn.exe 和相同参数。
+在支持当前 Go 版本的 Windows 上，中继使用同目录 kturn.exe 和相同参数。Win7 验收时将中继放在 Win10、Win11 或 Linux。
 RDS_RDP_BACKEND 可设置 auto、direct 或 loopback，RDS_TRANSPORT_MODE 可设置 auto、kcp 或 tcp。
+
+Visual Studio 远程调试样例和匹配的 PDB 位于对应架构目录。使用步骤见 [VS 调试验收](docs/vs-remote-debugging.md)。
 
 源码版本、构建工具与签名状态记录在 build-info.json，各文件摘要记录在 SHA256SUMS。
 本包使用静态 MSVC CRT。公网 Windows 10/11 双机联调见 [部署说明](docs/deployment.md)，兼容性见 [已知限制](docs/known-limitations.md)。

@@ -13,13 +13,17 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "../resources/resource.h"
 #include "desktop_activity.h"
 #include "linux_access.h"
+#include "system_image_backup.h"
 #include "app/client_session_controller.h"
 #include "app/server_session_controller.h"
 #include "remote/com_apartment.h"
@@ -39,7 +43,9 @@ constexpr wchar_t SETTINGS_PATH[] = L"Software\\RemoteDesktopCourseProject\\Desk
 constexpr wchar_t RELAY_SETTING[] = L"Relay";
 constexpr wchar_t LONG_PASSWORD_SETTING[] = L"UseLongTermPassword";
 constexpr wchar_t RECEPTION_PAUSED_SETTING[] = L"ReceptionPaused";
-constexpr wchar_t ELEVATED_RESTART_ARGUMENT[] = L"--restart-after ";
+constexpr wchar_t ELEVATED_RESTART_ARGUMENT[] = L"--elevated-restart";
+constexpr wchar_t DESKTOP_INSTANCE_MUTEX[] = L"Local\\RemoteDesktopCourseProject-Desktop-SingleInstance";
+constexpr DWORD DESKTOP_RESTART_WAIT_MS = 20000;
 constexpr wchar_t RELAY_PIN_ENVIRONMENT[] = L"RDS_RELAY_CERT_SHA256";
 constexpr UINT_PTR UI_TIMER = 1;
 constexpr UINT UI_TIMER_INTERVAL_MS = 1000;
@@ -70,6 +76,13 @@ constexpr COLORREF DESKTOP_ONLINE = RGB(22, 163, 74);
 constexpr COLORREF DESKTOP_OFFLINE_DOT = RGB(148, 163, 184);
 constexpr ULONGLONG CLIPBOARD_FEEDBACK_MS = 2000;
 constexpr std::size_t MAXIMUM_CLIPBOARD_TEXT_CHARACTERS = 512;
+
+struct RDSSystemImageLaunch
+{
+	HRESULT result = E_FAIL;
+	std::unique_ptr<void, decltype(&CloseHandle)> process{nullptr, CloseHandle};
+	std::wstring target;
+};
 
 struct RDSRelaySettings
 {
@@ -386,6 +399,9 @@ private:
 	bool confirm(UINT resource) const;
 	void editSettings();
 	void showLocalTools();
+	HRESULT withLocalConsent(const std::function<HRESULT()> &action);
+	void startSystemImageBackup();
+	void updateSystemImageBackup();
 	void restartElevated();
 	void changeMode();
 	void changePassword();
@@ -420,6 +436,9 @@ private:
 	bool m_fileMode;
 	bool m_isElevated;
 	bool m_receiveEnabled;
+	bool m_localConsentPending = false;
+	std::future<RDSSystemImageLaunch> m_systemImageLaunch;
+	RDSSystemImageLaunch m_systemImage;
 	bool m_relayPinApplied;
 	bool m_hostStartFailed;
 	HBRUSH m_canvasBrush;
@@ -536,17 +555,19 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word, LPARAM parame
 	}
 	if (message == WM_COMMAND && LOWORD(word) != IDCANCEL)
 	{
-		handleCommand(LOWORD(word), HIWORD(word));
+		if (!m_localConsentPending)
+			handleCommand(LOWORD(word), HIWORD(word));
 		return TRUE;
 	}
 	if (message == WM_TIMER && word == UI_TIMER)
 	{
 		updateControls();
+		updateSystemImageBackup();
 		return TRUE;
 	}
 	if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(word) == IDCANCEL))
 	{
-		if ((m_host && m_host->window.isDispatching())
+		if (m_localConsentPending || (m_host && m_host->window.isDispatching())
 			|| (m_client && m_client->window.isDispatching()))
 		{
 			MessageBeep(MB_ICONWARNING);
@@ -1022,16 +1043,14 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 void RDSDesktopWindow::updateControls()
 {
 	updateDeviceActivity();
+	const bool expired = temporaryExpired();
+	if (!m_localConsentPending && !m_persistent && expired && hostOpen() && m_host->window.isConnectionActive()
+		&& !m_host->controller.hasActiveSessions() && !m_host->window.isDispatching())
+		stopHost();
 	const bool hostIsOpen = hostOpen();
 	const bool hostActive = hostIsOpen && m_host->window.isConnectionActive();
 	const bool registered = hostIsOpen && m_host->window.isRegistered();
 	const bool consumed = hostIsOpen && m_host->window.isTemporaryAccessConsumed();
-	const bool expired = temporaryExpired();
-	if (!m_persistent && hostIsOpen && hostActive && expired
-		&& !m_host->controller.hasActiveSessions() && !m_host->window.isDispatching())
-	{
-		stopHost();
-	}
 	const bool clientIsOpen = clientOpen();
 	const bool clientActive = clientIsOpen && m_client->window.isConnectionActive();
 	const bool credentialsAvailable = !m_localCode.empty() && !m_localPassword.empty();
@@ -1076,12 +1095,14 @@ void RDSDesktopWindow::updateControls()
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_NEEDS_RELAY);
 	else if (m_receiveEnabled && m_hostStartFailed)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_WINDOW_FAILED);
-	else if (!hostIsOpen)
+	else if (!m_receiveEnabled)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
 	else if (consumed)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_CONSUMED);
 	else if (expired)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_EXPIRED);
+	else if (!hostIsOpen)
+		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
 	else if (!hostActive)
 	{
 		const std::wstring hostStatus = m_host->window.status();
@@ -1140,6 +1161,16 @@ bool RDSDesktopWindow::confirm(UINT resource) const
 	return MessageBoxW(m_dialog, text.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
 }
 
+HRESULT RDSDesktopWindow::withLocalConsent(const std::function<HRESULT()> &action)
+{
+	if (m_localConsentPending || (m_host && m_host->window.isDispatching()))
+		return HRESULT_FROM_WIN32(ERROR_BUSY);
+	m_localConsentPending = true;
+	const HRESULT result = hostOpen() ? m_host->controller.withRemoteInputPaused(action) : action();
+	m_localConsentPending = false;
+	return result;
+}
+
 void RDSDesktopWindow::showLocalTools()
 {
 	const HMENU menu = CreatePopupMenu();
@@ -1152,10 +1183,13 @@ void RDSDesktopWindow::showLocalTools()
 	const auto elevate = LoadText(m_instance, IDS_ELEVATE);
 	const auto debugger = remote::SessionUiText(m_instance, IDS_SESSION_VS_DEBUG_TITLE, L"Visual Studio 远程调试");
 	const auto backup = remote::SessionUiText(m_instance, IDS_SESSION_BACKUP_STORAGE, L"备份接收目录…");
+	const bool imageBusy = m_systemImageLaunch.valid() || m_systemImage.process != nullptr;
+	const auto imageBackup = LoadText(m_instance, imageBusy ? IDS_SYSTEM_IMAGE_RUNNING : IDS_SYSTEM_IMAGE_BACKUP);
 	AppendMenuW(menu, MF_STRING, 1, debugger.c_str());
 	AppendMenuW(menu, MF_STRING | (m_isElevated ? MF_GRAYED : MF_ENABLED), 2, elevate.c_str());
 	AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED), 3, startup.c_str());
 	AppendMenuW(menu, MF_STRING, 4, backup.c_str());
+	AppendMenuW(menu, MF_STRING | (imageBusy ? MF_GRAYED : MF_ENABLED), 5, imageBackup.c_str());
 	RECT button{};
 	GetWindowRect(GetDlgItem(m_dialog, IDC_LOCAL_TOOLS), &button);
 	const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0,
@@ -1165,11 +1199,18 @@ void RDSDesktopWindow::showLocalTools()
 	{
 	case 1:
 	{
-		const HRESULT result = remote::StartVisualStudioRemoteDebugger(m_dialog);
+		const HRESULT result = withLocalConsent([this]()
+		{
+			return remote::StartVisualStudioRemoteDebugger(m_dialog);
+		});
 		if (FAILED(result))
 		{
-			const auto message = remote::SessionUiText(m_instance, result == TRUST_E_SUBJECT_NOT_TRUSTED
-				? IDS_SESSION_VS_DEBUG_SIGNATURE : IDS_SESSION_VS_DEBUG_FAILED, L"无法启动 Remote Debugger。");
+			UINT resource = IDS_SESSION_VS_DEBUG_FAILED;
+			if (result == TRUST_E_SUBJECT_NOT_TRUSTED)
+				resource = IDS_SESSION_VS_DEBUG_SIGNATURE;
+			else if (result == remote::VS_DEBUGGER_REQUIRES_STANDARD_PRIVILEGES)
+				resource = IDS_SESSION_VS_DEBUG_STANDARD_PRIVILEGES;
+			const auto message = remote::SessionUiText(m_instance, resource, L"无法启动 Remote Debugger。");
 			MessageBoxW(m_dialog, message.c_str(), debugger.c_str(), MB_OK | MB_ICONWARNING);
 		}
 		break;
@@ -1178,28 +1219,126 @@ void RDSDesktopWindow::showLocalTools()
 		restartElevated();
 		break;
 	case 3:
-		if (FAILED(remote::SetLoginStartupEnabled(target, !startupEnabled)))
-			showError(IDS_LOGIN_STARTUP_FAILED);
-		break;
-	case 4:
 	{
-		std::wstring directory;
-		if (remote::ChooseFileSystemFolder(m_dialog, backup.c_str(), &directory)
-			&& FAILED(remote::SaveBackupStorageDirectory(directory)))
+		const HRESULT result = withLocalConsent([this, startupEnabled]()
 		{
-			showError(IDS_SESSION_BACKUP_STORAGE_FAILED);
-		}
+			if (!confirm(startupEnabled ? IDS_LOGIN_STARTUP_DISABLE_CONFIRM : IDS_LOGIN_STARTUP_ENABLE_CONFIRM))
+				return S_FALSE;
+			return remote::SetLoginStartupEnabled(remote::RDSLoginStartupTarget::DesktopLoginStartupTarget,
+				!startupEnabled);
+		});
+		if (FAILED(result))
+			showError(result == HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE)
+				? IDS_LOGIN_STARTUP_PATH_TOO_LONG : IDS_LOGIN_STARTUP_FAILED);
 		break;
 	}
+	case 4:
+	{
+		const HRESULT result = withLocalConsent([this, &backup]()
+		{
+			std::wstring directory;
+			return remote::ChooseFileSystemFolder(m_dialog, backup.c_str(), &directory)
+				? remote::SaveBackupStorageDirectory(directory) : S_FALSE;
+		});
+		if (FAILED(result))
+			showError(IDS_SESSION_BACKUP_STORAGE_FAILED);
+		break;
+	}
+	case 5:
+		startSystemImageBackup();
+		break;
 	default:
 		break;
 	}
 }
 
+void RDSDesktopWindow::startSystemImageBackup()
+{
+	if (m_systemImageLaunch.valid() || m_systemImage.process != nullptr)
+		return;
+	if (!m_isElevated)
+	{
+		showError(IDS_SYSTEM_IMAGE_ADMIN);
+		return;
+	}
+
+	const auto title = LoadText(m_instance, IDS_SYSTEM_IMAGE_BACKUP);
+	std::wstring destination;
+	const HRESULT confirmed = withLocalConsent([&]()
+	{
+		std::wstring selected;
+		if (!remote::ChooseFileSystemFolder(m_dialog, title.c_str(), &selected))
+			return S_FALSE;
+		const HRESULT resolved = remote::ResolveSystemImageStorage(selected, &destination);
+		if (FAILED(resolved))
+			return resolved;
+		const auto prompt = LoadText(m_instance, IDS_SYSTEM_IMAGE_CONFIRM) + L"\n\n" + destination;
+		return MessageBoxW(m_dialog, prompt.c_str(), title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+			? S_OK : S_FALSE;
+	});
+	if (confirmed != S_OK)
+	{
+		if (FAILED(confirmed))
+			showError(IDS_SYSTEM_IMAGE_TARGET);
+		return;
+	}
+
+	try
+	{
+		std::packaged_task<RDSSystemImageLaunch()> launch([destination = std::move(destination)]()
+		{
+			RDSSystemImageLaunch image;
+			try
+			{
+				HANDLE process = nullptr;
+				image.result = remote::StartSystemImageBackup(destination, &process, &image.target);
+				image.process.reset(process);
+			}
+			catch (const std::bad_alloc &)
+			{
+				image.result = E_OUTOFMEMORY;
+			}
+			return image;
+		});
+		auto pending = launch.get_future();
+		std::thread(std::move(launch)).detach();
+		m_systemImageLaunch = std::move(pending);
+	}
+	catch (const std::system_error &)
+	{
+		showError(IDS_SYSTEM_IMAGE_FAILED);
+	}
+}
+
+void RDSDesktopWindow::updateSystemImageBackup()
+{
+	if (m_localConsentPending || (m_host && m_host->window.isDispatching())
+		|| (m_client && m_client->window.isDispatching()))
+		return;
+	if (m_systemImageLaunch.valid() && m_systemImageLaunch.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+	{
+		m_systemImage = m_systemImageLaunch.get();
+		if (FAILED(m_systemImage.result))
+		{
+			showError(m_systemImage.result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+				? IDS_SYSTEM_IMAGE_UNAVAILABLE : IDS_SYSTEM_IMAGE_FAILED);
+		}
+	}
+	if (m_systemImage.process != nullptr && WaitForSingleObject(m_systemImage.process.get(), 0) == WAIT_OBJECT_0)
+	{
+		DWORD exitCode = 1;
+		GetExitCodeProcess(m_systemImage.process.get(), &exitCode);
+		m_systemImage.process.reset();
+		const auto title = LoadText(m_instance, IDS_SYSTEM_IMAGE_BACKUP);
+		const auto message = LoadText(m_instance, exitCode == 0 ? IDS_SYSTEM_IMAGE_COMPLETED : IDS_SYSTEM_IMAGE_FAILED)
+			+ L"\n\n" + m_systemImage.target;
+		MessageBoxW(m_dialog, message.c_str(), title.c_str(), MB_OK | (exitCode == 0 ? MB_ICONINFORMATION : MB_ICONWARNING));
+	}
+}
+
 void RDSDesktopWindow::restartElevated()
 {
-	if (m_isElevated || (m_host && m_host->window.isDispatching()) || (m_client && m_client->window.isDispatching())
-		|| !confirm(IDS_ELEVATE_CONFIRM))
+	if (m_isElevated || (m_client && m_client->window.isDispatching()))
 		return;
 
 	std::array<wchar_t, 32768> executable{};
@@ -1209,18 +1348,29 @@ void RDSDesktopWindow::restartElevated()
 		showError(IDS_ELEVATE_FAILED);
 		return;
 	}
-	if (clientOpen())
-		m_client->window.close();
-	updateDeviceActivity();
-	stopHost();
-	const std::wstring arguments = std::wstring(ELEVATED_RESTART_ARGUMENT) + std::to_wstring(GetCurrentProcessId());
+	const HRESULT confirmed = withLocalConsent([this]()
+	{
+		if (!confirm(IDS_ELEVATE_CONFIRM))
+			return S_FALSE;
+		if (clientOpen())
+			m_client->window.close();
+		updateDeviceActivity();
+		stopHost();
+		return S_OK;
+	});
+	if (confirmed != S_OK)
+	{
+		if (FAILED(confirmed))
+			showError(IDS_ELEVATE_FAILED);
+		return;
+	}
 	SHELLEXECUTEINFOW execution{};
 	execution.cbSize = sizeof(execution);
 	execution.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
 	execution.hwnd = m_dialog;
 	execution.lpVerb = L"runas";
 	execution.lpFile = executable.data();
-	execution.lpParameters = arguments.c_str();
+	execution.lpParameters = ELEVATED_RESTART_ARGUMENT;
 	execution.nShow = SW_SHOWNORMAL;
 	if (!ShellExecuteExW(&execution))
 	{
@@ -1624,56 +1774,63 @@ BOOL CALLBACK FocusExistingDesktopWindow(HWND window, LPARAM)
 	SetForegroundWindow(window);
 	return FALSE;
 }
+
+DWORD AcquireDesktopInstance(bool restarting, HANDLE *instanceMutex)
+{
+	SetLastError(ERROR_SUCCESS);
+	const HANDLE mutex = CreateMutexExW(nullptr, DESKTOP_INSTANCE_MUTEX, CREATE_MUTEX_INITIAL_OWNER,
+		SYNCHRONIZE | MUTEX_MODIFY_STATE);
+	const DWORD creation = GetLastError();
+	if (mutex == nullptr)
+		return creation;
+	if (creation == ERROR_ALREADY_EXISTS)
+	{
+		if (!restarting)
+		{
+			CloseHandle(mutex);
+			return ERROR_ALREADY_EXISTS;
+		}
+		const DWORD wait = WaitForSingleObject(mutex, DESKTOP_RESTART_WAIT_MS);
+		if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+		{
+			CloseHandle(mutex);
+			return ERROR_BUSY;
+		}
+	}
+	*instanceMutex = mutex;
+	return ERROR_SUCCESS;
+}
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int)
 {
-	constexpr auto restartPrefixLength = std::size(ELEVATED_RESTART_ARGUMENT) - 1;
-	if (arguments != nullptr && std::wcsncmp(arguments, ELEVATED_RESTART_ARGUMENT, restartPrefixLength) == 0)
+	const bool restarting = arguments != nullptr && std::wcscmp(arguments, ELEVATED_RESTART_ARGUMENT) == 0;
+	HANDLE instanceMutex = nullptr;
+	const DWORD acquired = AcquireDesktopInstance(restarting, &instanceMutex);
+	if (acquired != ERROR_SUCCESS)
 	{
-		const wchar_t *pidText = arguments + restartPrefixLength;
-		wchar_t *end = nullptr;
-		const DWORD pid = std::wcstoul(pidText, &end, 10);
-		if (pid == 0 || pid == GetCurrentProcessId() || end == pidText || *end != L'\0')
-			return ERROR_INVALID_PARAMETER;
-		const HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);
-		DWORD waitResult = WAIT_FAILED;
-		if (previous != nullptr)
+		if (acquired == ERROR_ALREADY_EXISTS)
 		{
-			waitResult = WaitForSingleObject(previous, 20000);
-			CloseHandle(previous);
+			EnumWindows(&FocusExistingDesktopWindow, 0);
+			return ERROR_SUCCESS;
 		}
-		else if (GetLastError() == ERROR_INVALID_PARAMETER)
-			waitResult = WAIT_OBJECT_0;
-		if (waitResult != WAIT_OBJECT_0)
-		{
-			const auto title = LoadText(instance, IDS_CONFIRM_TITLE);
-			const auto error = LoadText(instance, IDS_ELEVATE_WAIT_FAILED);
-			MessageBoxW(nullptr, error.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
-			return ERROR_BUSY;
-		}
+		if (acquired == ERROR_ACCESS_DENIED && !EnumWindows(&FocusExistingDesktopWindow, 0))
+			return ERROR_SUCCESS;
+		const auto title = LoadText(instance, IDS_CONFIRM_TITLE);
+		const auto error = LoadText(instance, restarting ? IDS_ELEVATE_WAIT_FAILED : IDS_INSTANCE_LOCK_FAILED);
+		MessageBoxW(nullptr, error.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
+		return static_cast<int>(acquired);
 	}
-	HANDLE singleInstanceMutex = CreateMutexW(
-		nullptr,
-		FALSE,
-		L"Local\\RemoteDesktopCourseProject-Desktop-SingleInstance");
-	if (singleInstanceMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS)
-	{
-		EnumWindows(&FocusExistingDesktopWindow, 0);
-		CloseHandle(singleInstanceMutex);
-		return ERROR_SUCCESS;
-	}
+
 	EnablePerMonitorDpiAwareness();
 	remote::RDSComApartment apartment(COINIT_APARTMENTTHREADED);
-	if (!apartment.isInitialized())
+	int exitCode = static_cast<int>(apartment.result());
+	if (apartment.isInitialized())
 	{
-		if (singleInstanceMutex != nullptr)
-			CloseHandle(singleInstanceMutex);
-		return static_cast<int>(apartment.result());
+		RDSDesktopWindow application(instance);
+		exitCode = application.run();
 	}
-	RDSDesktopWindow application(instance);
-	const int exitCode = application.run();
-	if (singleInstanceMutex != nullptr)
-		CloseHandle(singleInstanceMutex);
+	ReleaseMutex(instanceMutex);
+	CloseHandle(instanceMutex);
 	return exitCode;
 }

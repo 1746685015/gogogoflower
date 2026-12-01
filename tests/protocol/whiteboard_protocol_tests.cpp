@@ -74,11 +74,33 @@ bool CheckDisplayOptionsProtocol()
 	}
 	return true;
 }
+
+bool CheckRdpBatchProtocol()
+{
+	using namespace remote;
+	std::wstring encoded;
+	RDSRdpBatchMessage decoded;
+	const RDSRdpBatchMessage grant{RDSRdpBatchOperation::GrantRdpBatchOperation, 9, 0, {}};
+	const RDSRdpBatchMessage submit{RDSRdpBatchOperation::SubmitRdpBatchOperation, 9, 17, L"call \"C:\\test.bat\""};
+	if (!EncodeRdpBatchMessage(grant, &encoded) || !DecodeRdpBatchMessage(encoded, &decoded)
+		|| decoded.operation != grant.operation || decoded.controlGeneration != grant.controlGeneration
+		|| !EncodeRdpBatchMessage(submit, &encoded) || !DecodeRdpBatchMessage(encoded, &decoded)
+		|| decoded.operation != submit.operation || decoded.controlGeneration != submit.controlGeneration
+		|| decoded.requestId != submit.requestId || decoded.command != submit.command)
+		return false;
+	for (const auto *invalid : {L"1BS", L"2G0", L"2G18446744073709551616", L"2B9\n0\nver",
+		L"2B0\n17\nver", L"2B9\n17\n", L"2B9\n17\nver\nwhoami"})
+	{
+		if (DecodeRdpBatchMessage(invalid, &decoded))
+			return false;
+	}
+	return true;
+}
 }
 
 int main()
 {
-	if (!CheckProtocol() || !CheckDisplayOptionsProtocol())
+	if (!CheckProtocol() || !CheckDisplayOptionsProtocol() || !CheckRdpBatchProtocol())
 	{
 		std::cerr << "Whiteboard / display option message validation failed.\n";
 		return 1;

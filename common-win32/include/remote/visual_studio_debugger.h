@@ -13,6 +13,8 @@
 
 namespace remote
 {
+constexpr HRESULT VS_DEBUGGER_REQUIRES_STANDARD_PRIVILEGES = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x0201);
+
 HRESULT StartVisualStudioRemoteDebugger(HWND owner);
 }
 

@@ -694,6 +694,25 @@ try
 				{
 					throw "Could not set the RDP batch command."
 				}
+				[RDSRdpUiTestNative]::SelectMenuItem($firstClient.Window, 2028) | Out-Null
+				$approvalDeadline = [DateTime]::UtcNow.AddSeconds(8)
+				do
+				{
+					$approval = [RDSRdpUiTestNative]::FindConfirmation($serverWindow, "", $batchCommand)
+					if ($approval -ne [IntPtr]::Zero) { break }
+					Start-Sleep -Milliseconds 100
+				}
+				while ([DateTime]::UtcNow -lt $approvalDeadline)
+				if ($approval -eq [IntPtr]::Zero -or -not [RDSRdpUiTestNative]::ClickButton($firstClient.Window, 1003))
+				{
+					throw "Could not cancel a batch while the local approval dialog was open."
+				}
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "command approval was cancelled or expired") -or
+					[RDSRdpUiTestNative]::FindConfirmation($serverWindow, "", $batchCommand) -ne [IntPtr]::Zero -or
+					[RDSRdpUiTestNative]::ReadAllText($firstClient.Window).Contains("Command output: RDP-batch-verified"))
+				{
+					throw "The pending batch did not cancel cleanly."
+				}
 				foreach ($decision in @(
 					@{ Button = 7; Expected = "Command task rejected: the Server user denied this command" },
 					@{ Button = 6; Expected = "Command output: RDP-batch-verified" }))

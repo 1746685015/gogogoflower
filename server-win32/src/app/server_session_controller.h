@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,7 @@ public:
 	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
+	HRESULT withRemoteInputPaused(const std::function<HRESULT()> &action);
 	virtual bool supportsCommandSubmission() const override;
 	virtual HRESULT submitCommand(
 		const std::wstring &command,
@@ -146,15 +148,28 @@ private:
 	struct RDSPendingRdpBatch
 	{
 		RDSRelaySessionId sessionId;
-		RDSRdpBatchRequest request;
+		RDSRdpBatchMessage request;
+	};
+	struct RDSExecutionApproval
+	{
+		RDSRelaySessionId sessionId;
+		std::uint64_t requestId = 0;
+		std::uint64_t controlGeneration = 0;
+		const std::wstring *prompt = nullptr;
+		const wchar_t *title = nullptr;
+		std::chrono::steady_clock::time_point expires;
+		HWND window = nullptr;
+		bool cancelled = false;
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
-	void receiveRdpBatch(long sender, RDSRdpBatchRequest request);
-	bool canSubmitRdpBatch(const RDSRelaySessionId &sessionId) const;
+	void receiveRdpBatch(long sender, RDSRdpBatchMessage request);
+	bool canSubmitRdpBatch(const RDSRelaySessionId &sessionId, std::uint64_t controlGeneration) const;
+	void discardPendingRdpBatch();
 	HRESULT handleCommandOffer(RDSRelayConnection *connection, std::uint64_t requestId,
-		const RDSRelaySessionId &sessionId, const RDSCommandOffer &offer, bool viaRdp, std::wstring *status);
+		const RDSRelaySessionId &sessionId, const RDSCommandOffer &offer,
+		std::uint64_t controlGeneration, std::wstring *status);
 	void updateWhiteboard();
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
@@ -205,7 +220,13 @@ private:
 		const RDSRelaySessionId &sessionId,
 		RDSTransportFailureReason reason,
 		std::wstring *status);
-	bool confirmExecution(const std::wstring &prompt, const wchar_t *title);
+	HRESULT confirmExecution(const RDSRelaySessionId &sessionId, std::uint64_t requestId,
+		std::uint64_t controlGeneration, const std::wstring &prompt, const wchar_t *title);
+	void cancelExecutionApproval();
+	static INT_PTR CALLBACK executionApprovalProcedure(HWND window, UINT message, WPARAM word, LPARAM parameter);
+	bool confirmLocalAction(const wchar_t *prompt, const wchar_t *title, UINT flags);
+	HRESULT chooseFileRecipient(RDSRelaySessionId *recipient, std::wstring *status);
+	HRESULT stopRecording();
 	const wchar_t *recordTaskRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
@@ -235,10 +256,15 @@ private:
 	RDSRelaySessionId m_controllerSessionId;
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;
+	std::uint64_t m_controlGeneration = 0;
+	bool m_remoteInputPaused = false;
 	RDSCommandTaskRunner m_commandRunner;
 	std::optional<RDSPendingRdpBatch> m_pendingRdpBatch;
-	bool m_executionApprovalPending;
+	RDSExecutionApproval *m_executionApproval = nullptr;
 	RDSScreenRecorder m_screenRecorder;
+	RDSRelaySessionId m_recordingSessionId{};
+	std::uint64_t m_recordingAuditId = 0;
+	bool m_recordingPending = false;
 	std::thread m_commandWorker;
 	std::atomic<bool> m_commandCancelRequested;
 	std::atomic<bool> m_commandCanReply;
