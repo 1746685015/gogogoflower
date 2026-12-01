@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -142,9 +143,18 @@ private:
 		bool loopback = false;
 		bool deviceAccess = false;
 	};
+	struct RDSPendingRdpBatch
+	{
+		RDSRelaySessionId sessionId;
+		RDSRdpBatchRequest request;
+	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
+	void receiveRdpBatch(long sender, RDSRdpBatchRequest request);
+	bool canSubmitRdpBatch(const RDSRelaySessionId &sessionId) const;
+	HRESULT handleCommandOffer(RDSRelayConnection *connection, std::uint64_t requestId,
+		const RDSRelaySessionId &sessionId, const RDSCommandOffer &offer, bool viaRdp, std::wstring *status);
 	void updateWhiteboard();
 	HRESULT openParticipant(
 		RDSRelayConnection *connection,
@@ -226,6 +236,7 @@ private:
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;
 	RDSCommandTaskRunner m_commandRunner;
+	std::optional<RDSPendingRdpBatch> m_pendingRdpBatch;
 	bool m_executionApprovalPending;
 	RDSScreenRecorder m_screenRecorder;
 	std::thread m_commandWorker;

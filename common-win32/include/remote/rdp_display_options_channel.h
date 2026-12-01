@@ -14,6 +14,7 @@
 #include <rdpencomapi.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -40,23 +41,35 @@ enum class RDSDisplayOptionOperation
 	HideHostCursorDisplayOption,
 	HostCursorWaitDisplayOption,
 	HostCursorSizeAllDisplayOption,
-	HostCursorCrossDisplayOption
+	HostCursorCrossDisplayOption,
+	BatchSupportedDisplayOption
+};
+
+struct RDSRdpBatchRequest
+{
+	std::uint64_t requestId = 0;
+	std::wstring command;
 };
 
 bool EncodeDisplayOptionMessage(RDSDisplayOptionOperation operation, std::wstring *encoded);
 bool DecodeDisplayOptionMessage(std::wstring_view encoded, RDSDisplayOptionOperation *operation);
+bool EncodeRdpBatchRequest(const RDSRdpBatchRequest &request, std::wstring *encoded);
+bool DecodeRdpBatchRequest(std::wstring_view encoded, RDSRdpBatchRequest *request);
 
 class RDSRdpDisplayOptionsChannel
 {
 public:
 	using Receive = std::function<void(long, RDSDisplayOptionOperation)>;
+	using ReceiveBatch = std::function<void(long, RDSRdpBatchRequest)>;
 
 	RDSRdpDisplayOptionsChannel() = default;
 	~RDSRdpDisplayOptionsChannel();
 
-	HRESULT open(IUnknown *owner, IRDPSRAPIVirtualChannelManager *manager, Receive receive);
+	HRESULT open(IUnknown *owner, IRDPSRAPIVirtualChannelManager *manager, Receive receive,
+		ReceiveBatch receiveBatch = {});
 	HRESULT setAccess(long attendee, bool allowed);
 	HRESULT send(long attendee, RDSDisplayOptionOperation operation);
+	HRESULT sendBatch(long attendee, const RDSRdpBatchRequest &request);
 	bool isOpen() const;
 	void close();
 

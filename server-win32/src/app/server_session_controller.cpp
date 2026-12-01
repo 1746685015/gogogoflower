@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "remote/backup_archive.h"
+#include "remote/shell_path.h"
 #include "remote/dialog_owner.h"
 #include "remote/diagnostics.h"
 #include "remote/invitation_xml.h"
@@ -237,9 +238,9 @@ bool ChooseAuthorizedRoot(HWND sessionHost, std::wstring *root)
 	PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&dialog);
 	if (item == nullptr)
 		return false;
-	std::vector<wchar_t> path(32768);
-	const bool selected = SHGetPathFromIDListEx(item, path.data(), static_cast<DWORD>(path.size()), GPFIDL_DEFAULT)
-		&& remote::CanonicalRemoteRoot(path.data(), root) && remote::HasSafePathComponents(*root, false);
+	std::wstring path;
+	const bool selected = remote::FileSystemPathFromIdList(item, &path)
+		&& remote::CanonicalRemoteRoot(path, root) && remote::HasSafePathComponents(*root, false);
 	CoTaskMemFree(item);
 	return selected;
 }
@@ -473,6 +474,9 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 			m_sharing.enableDisplayOptions([this](long sender, RDSDisplayOptionOperation operation)
 			{
 				receiveDisplayOption(sender, operation);
+			}, [this](long sender, RDSRdpBatchRequest request)
+			{
+				receiveRdpBatch(sender, std::move(request));
 			});
 		}
 	}
@@ -528,6 +532,25 @@ void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 				? RDSDisplayOptionOperation::QualityCrispDisplayOption
 				: RDSDisplayOptionOperation::QualityBalancedDisplayOption));
 	}
+}
+
+void RDSServerSessionController::receiveRdpBatch(long sender, RDSRdpBatchRequest request)
+{
+	if (!m_pendingRdpBatch && m_sharing.isDisplayOptionsAttendee(sender)
+		&& canSubmitRdpBatch(m_controllerSessionId))
+	{
+		// Defer the local approval dialog until the RDP COM event has returned.
+		m_pendingRdpBatch = RDSPendingRdpBatch{m_controllerSessionId, std::move(request)};
+	}
+}
+
+bool RDSServerSessionController::canSubmitRdpBatch(const RDSRelaySessionId &sessionId) const
+{
+	const auto participant = m_participants.find(sessionId);
+	return sessionId == m_controllerSessionId && participant != m_participants.end()
+		&& !participant->second.fileOnly && participant->second.readiness.isStreaming()
+		&& (m_controlLeaseExpires == std::chrono::steady_clock::time_point{}
+			|| std::chrono::steady_clock::now() < m_controlLeaseExpires);
 }
 
 void RDSServerSessionController::receiveWhiteboard(long sender, const RDSWhiteboardMessage &message)
@@ -1144,9 +1167,12 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		if (FAILED(result))
 		{
 			m_connection->closeSession(sessionId);
-			*status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
-				: ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
+			if (IsMissingRdpComponent(result))
+				*status = SessionUiText(GetModuleHandleW(nullptr), IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable.");
+			else if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+				*status = L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again.";
+			else
+				*status = ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
 			return S_OK;
 		}
 		m_participants.at(sessionId).peerFingerprint = fingerprint;
@@ -1940,9 +1966,23 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	if (DecodeCommandOffer(payload, &offer)
 		!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	return handleCommandOffer(connection, requestId, sessionId, offer, false, status);
+}
+
+HRESULT RDSServerSessionController::handleCommandOffer(
+	RDSRelayConnection *connection,
+	std::uint64_t requestId,
+	const RDSRelaySessionId &sessionId,
+	const RDSCommandOffer &offer,
+	bool viaRdp,
+	std::wstring *status)
+{
 	if (const wchar_t *reason = recordTaskRequest(sessionId, requestId))
 		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
 			sessionId, requestId, reason, status);
+	if (viaRdp && !canSubmitRdpBatch(sessionId))
+		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
+			sessionId, requestId, L"RDP batch requires active desktop control.", status);
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
 		bool terminalActive = false;
@@ -1964,14 +2004,18 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		}
 	}
 
-	const std::wstring prompt = L"A connected Viewer requests this command:\n\n"
+	const std::wstring prompt = std::wstring(viaRdp ? L"主控通过 RDP 虚拟通道请求执行以下批处理。\n\n"
+		: L"A connected Viewer requests this command:\n\n")
 		+ offer.command
 		+ L"\n\nRun it for at most "
 		+ std::to_wstring(offer.timeoutSeconds)
 		+ L" seconds? The result will be audited.";
-	const bool approved = confirmExecution(prompt, L"Approve remote command");
+	const bool approved = confirmExecution(prompt, viaRdp ? L"确认 RDP 批处理" : L"Approve remote command");
 	if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+	if (viaRdp && !canSubmitRdpBatch(sessionId))
+		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
+			sessionId, requestId, L"Desktop control ended before batch approval.", status);
 	if (!approved)
 	{
 		std::vector<std::uint8_t> reason;
@@ -2003,7 +2047,7 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		m_commandCancelRequested.store(false);
 		m_commandCanReply.store(true);
 	}
-	AppendTaskAuditRecord(L"server", L"command-approved", sessionId, requestId, L"running");
+	AppendTaskAuditRecord(L"server", viaRdp ? L"rdp-batch-approved" : L"command-approved", sessionId, requestId, L"running");
 	try
 	{
 		m_commandWorker = std::thread(
@@ -2022,7 +2066,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		m_commandRequestId = 0;
 		return E_OUTOFMEMORY;
 	}
-	*status = L"Command task approved and visibly running in the task channel.";
+	*status = viaRdp ? L"已确认并执行 RDP 虚拟通道批处理。"
+		: L"Command task approved and visibly running in the task channel.";
 	return S_OK;
 }
 
@@ -2169,6 +2214,7 @@ void RDSServerSessionController::runTerminalTask(
 
 void RDSServerSessionController::stop()
 {
+	m_pendingRdpBatch.reset();
 	m_whiteboard.close();
 	m_screenRecorder.stop();
 	m_terminalCancelRequested.store(true);
@@ -2295,6 +2341,7 @@ HRESULT RDSServerSessionController::grantControl(
 	m_controlLeaseExpires = participant->second.deviceAccess
 		? std::chrono::steady_clock::time_point()
 		: std::chrono::steady_clock::now() + m_controlLeaseDuration;
+	(void)m_sharing.sendDisplayOption(RDSDisplayOptionOperation::BatchSupportedDisplayOption);
 	*status = participant->second.name + L" is the only interactive controller.";
 	*nextButtonLabel = L"Revoke control";
 	return S_OK;
@@ -2413,6 +2460,20 @@ HRESULT RDSServerSessionController::updateControlLease(
 	const bool controlLeaseExpired = m_controllerSessionId != RDSRelaySessionId()
 		&& m_controlLeaseExpires != std::chrono::steady_clock::time_point()
 		&& now >= m_controlLeaseExpires;
+	if (m_pendingRdpBatch && !m_executionApprovalPending)
+	{
+		auto batch = std::move(*m_pendingRdpBatch);
+		m_pendingRdpBatch.reset();
+		if (m_connection != nullptr && m_participants.find(batch.sessionId) != m_participants.end())
+		{
+			RDSCommandOffer offer;
+			offer.command = std::move(batch.request.command);
+			const HRESULT result = handleCommandOffer(m_connection, batch.request.requestId,
+				batch.sessionId, offer, true, status);
+			*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+			return result;
+		}
+	}
 	if (!controlLeaseExpired)
 	{
 		const HRESULT transportResult = updatePendingTransports(status);

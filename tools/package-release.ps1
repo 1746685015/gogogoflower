@@ -44,6 +44,7 @@ try
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "client-win32\Release\remote_client.exe") -Destination $destination
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "server-win32\Release\remote_server.exe") -Destination $destination
 		Copy-Item -LiteralPath (Join-Path $binaryDirectory "Release\vs_remote_debug_target.exe") -Destination $destination
+		Copy-Item -LiteralPath (Join-Path $binaryDirectory "Release\vs_remote_debug_target.pdb") -Destination $destination
 		& (Join-Path $destination "vs_remote_debug_target.exe") --self-test
 		if ($LASTEXITCODE -ne 0) { throw "Packaged debug target self-test failed." }
 		$env:GOOS = "windows"

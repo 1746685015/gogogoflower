@@ -32,8 +32,18 @@ HRESULT LoadPersistentConnection(
 	bool serverRole,
 	RDSPersistentConnection *connection);
 HRESULT DeletePersistentConnection(bool serverRole);
-HRESULT SetServerStartupEnabled(bool enabled);
-bool IsServerStartupEnabled();
+
+enum class RDSLoginStartupTarget
+{
+	ServerLoginStartupTarget,
+	DesktopLoginStartupTarget
+};
+
+HRESULT SetLoginStartupEnabled(RDSLoginStartupTarget target, bool enabled);
+bool IsLoginStartupEnabled(RDSLoginStartupTarget target);
+
+HRESULT SaveBackupStorageDirectory(const std::wstring &directory);
+std::wstring LoadBackupStorageDirectory();
 }
 
 #endif // REMOTE_PERSISTENT_CONFIG_H_

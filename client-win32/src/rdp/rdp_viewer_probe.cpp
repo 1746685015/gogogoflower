@@ -1186,6 +1186,11 @@ HRESULT RDSViewerProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
 	return m_displayOptionsChannel.send(CONST_ATTENDEE_ID_HOST, operation);
 }
 
+HRESULT RDSViewerProbe::sendBatch(const RDSRdpBatchRequest &request)
+{
+	return m_displayOptionsChannel.sendBatch(CONST_ATTENDEE_ID_HOST, request);
+}
+
 HRESULT RDSViewerProbe::requestColorDepth(long bitsPerPixel)
 {
 	if (!m_viewer || !m_isConnected)

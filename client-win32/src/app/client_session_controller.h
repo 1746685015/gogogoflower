@@ -158,6 +158,9 @@ private:
 	std::unique_ptr<RDSKeyExchange> m_keyExchange;
 	Microsoft::WRL::ComPtr<RDSRdpTransportStream> m_stream;
 	bool m_controlGranted;
+	bool m_rdpBatchSupported = false;
+	bool m_rdpBatchAwaitingApproval = false;
+	std::chrono::steady_clock::time_point m_rdpBatchNoticeAt{};
 	bool m_controlPending;
 	bool m_recovering;
 	std::chrono::steady_clock::time_point m_recoveryDeadline;

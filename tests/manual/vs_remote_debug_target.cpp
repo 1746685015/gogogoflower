@@ -26,16 +26,16 @@ int wmain(int argumentCount, wchar_t *arguments[])
 {
 	const bool selfTest = argumentCount == 2
 		&& std::wstring(arguments[1]) == L"--self-test";
-	const int result = AccumulateDebugValue(7, 5);
-	if (result != 17)
-		return 1;
-	std::wcout << L"VS remote-debug target PID=" << GetCurrentProcessId()
-		<< L" result=" << result << L"\n";
 	if (selfTest)
-		return 0;
-	std::wcout << L"Attach to this process, break in AccumulateDebugValue, "
-		L"inspect value/index, step once, then press Enter here to exit.\n";
-	std::wstring ignored;
-	std::getline(std::wcin, ignored);
+		return AccumulateDebugValue(7, 5) == 17 ? 0 : 1;
+
+	std::wcout << L"VS remote-debug target PID=" << GetCurrentProcessId() << L"\n"
+		<< L"Attach, set a breakpoint in AccumulateDebugValue, then press Enter. Type q to quit.\n";
+	std::wstring input;
+	while (std::getline(std::wcin, input) && input != L"q")
+	{
+		const int result = AccumulateDebugValue(7, 5);
+		std::wcout << L"result=" << result << L". Press Enter to repeat or q to quit.\n";
+	}
 	return 0;
 }

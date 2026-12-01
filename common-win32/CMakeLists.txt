@@ -66,7 +66,9 @@ add_library(remote_ui STATIC
 	src/relay_app_controller.cpp
 	src/relay_app_window.cpp
 	src/remote_files_panel.cpp
+	src/shell_path.cpp
 	src/trusted_device_store.cpp
+	src/visual_studio_debugger.cpp
 	src/whiteboard_overlay.cpp
 )
 
@@ -88,4 +90,6 @@ target_link_libraries(
 		Gdi32
 		Shell32
 		User32
+		Version
+		Wintrust
 )

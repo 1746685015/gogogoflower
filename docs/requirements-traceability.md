@@ -13,27 +13,27 @@
 | A1 | 三端跑通 | Verified on this machine | `relay-go`、`remote_client`、`remote_server` | 三轮独立进程 UI + Relay + RDP 闭环；未做双机公网 |
 | A2 | 远程看桌面 | Implemented | hosted Viewer + RDP transport | ActiveX 与已认证参与者已自动验证；仍需人工画面截图 |
 | A3 | 远程键鼠 | In Progress | Server attendee permission | `VIEW`/`INTERACTIVE` 授权与暂停已验证；实际键鼠事件待人工验收 |
-| A4 | 侧信道指令 | Verified on this machine | command task / Relay task frames | 正式程序弹窗拒绝和批准均通过，批准后回传输出及退出码 |
-| A5 | 工具下发 | Implemented | file task | 用户确认、分块与 SHA-256；可信来源策略待 M6 工作流 |
+| A4 | 侧信道批处理 | 本机 x64、x86 已验证 | RDP `RDSOpt` 虚拟通道、命令审批与执行 | `-TestRdpBatch` 实际下发 BAT，验证拒绝、批准、输出和退出码。Win7 及公网双机待验收 |
+| A5 | 工具下发 | 双向传输已验证 | 独立远程文件、VS 工具启动入口 | 分块、续传与 SHA-256。用官方 Remote Tools 安装包实际走一遍传输、安装和运行 |
 | B0 | 远程终端 | Verified on this machine | `RDSTerminalTaskRunner` / terminal frames | 正式版 UI 通过审批、持续输入、输出和退出；另有超时及进程树清理测试 |
-| B0 | VS 远程调试 | Implemented / external verification required | `vs_remote_debug_target` / workflow | 目标自检通过；双机断点、单步和变量证据待外部环境 |
+| B0 | VS 远程调试 | 入口及样例已实现 | 本机工具、`vs_remote_debug_target`、[调试步骤](vs-remote-debugging.md) | 目标自检和官方调试器前置检查通过。双机附加、断点、单步待验收 |
 | B0 | 远程 AI 辅助 | Verified summary on this machine | consent diagnostics workflow | 正式版审批、摘要回传及复核提示通过；附件选择流程待验收 |
 | B1 | 文件传输 | Verified on this machine | `RDSFileTaskController` / file primitives | 双向 Relay、校验、续传、取消与异常块测试 |
 | B1 | 文件映射 | Implemented / boundary confirmation required | authorized remote browser / ADR-005 | 根目录授权、相对列表、穿越拒绝和校验下载；非盘符映射 |
-| B1 | 备份上传 | Implemented / core verified | backup archive + file task | 用户选范围、文件数/字节确认、流式归档与 SHA-256 通道 |
-| B1 | 权限切换 | Implemented / UAC acceptance pending | Server 本机管理员重启入口 | 权限指示和入口可用性烟测；UAC 前关闭旧会话，新进程重新配对和授权，完整流程待人工验收 |
+| B1 | 备份上传 | 归档与传输已验证 | 被控文件菜单、主控的备份接收目录 | 确认指定用户目录后后台归档并上传，按接收端配置保存在本机或网络目录。还需用正式 UI 验证目录记忆和收到的内容 |
+| B1 | 权限切换 | UAC 入口已实现 | 统一程序的本机工具、独立被控端 | 标准用户先连，在本机批准或取消提权，核对退出、重注册、重连及系统权限边界 |
 | B2 | 录屏 | Implemented / core verified | `RDSScreenRecorder` | 显式确认、可见状态、AVI 生成/终止/磁盘检查；人工回放待验收 |
 | B2 | 多人同连 | Verified on this machine | Relay route / RDP transport / Permission | 两 Client 同时认证、单控制者切换和断开隔离三轮通过 |
 | B2 | 双屏 | Implemented / multi-monitor test pending | Sharing `SetDesktopSharedRect` | 枚举、单屏/虚拟桌面切换与显示变化刷新；当前机器缺双屏证据 |
-| B2 | 一次性 token/常驻 | Implemented / sign-in test pending | CNG / Credential Manager / HKCU Run | token 不落盘，端点显式保存、可见启动；尚未执行重新登录验收 |
-| C1 | Windows 7+、x86/x64 | In Progress | CMake presets / compatibility | x64/x86 构建通过；Windows 7 未测 |
+| B2 | 固定 KEY 和常驻 | 已实现 | 长期验证码、Windows Credential Manager、登录启动 | 重新登录后验收识别码、长期验证码和暂停接收状态是否恢复 |
+| C1 | Windows 7+、x86/x64 | 兼容构建通过，Win7 待验证 | 静态运行库、PE 6.01、回环后端、[兼容说明](compatibility.md) | 用 Win7 SP1 32 位和 64 位 VM，分别作为主控和被控跑全流程 |
 | C2 | 少依赖 | Verified | 标准库、Windows SDK、Go 标准库 | 无第三方运行库 |
 | C3 | 原生 UI | Verified on this machine | `remote_client`、`remote_server` | 纯 Win32 控件、菜单、状态和日志；x64/x86 UI 烟测通过 |
 | C4 | 差环境 | Verified on this machine | 标准权限联调、UDP 阻断 | 无管理员权限的桌面和任务通过；阻断 UDP 后重建 TLS/TCP 会话 |
-| C5 | 弱网 | In Progress | `test-kcp-weak-network.ps1`、`test-rdp-transport-comparison.ps1` | 已有 KCP 延迟/丢包矩阵及本机 TCP/KCP 建连对照，RDP 交互弱网待验收 |
+| C5 | 弱网 | KCP 数据面与本机画面已验证 | `test-kcp-weak-network.ps1`、`test-rdp-transport-integration.ps1` | 双架构各 24 个样本。x64 在 5 Mbps / 单向 40 ms 的本机模拟链路中测得四次文档画面更新，约 83 至 111 ms。真实双机交互弱网待验收 |
 | C6 | 兼容说明 | Implemented | `compatibility.md` | 随新环境持续更新 |
-| C7 | 异常可感知 | In Progress | Relay ERROR/PAIR_FAILED、Win32 UI | Relay 连接错误和状态在 UI 可见；后续功能错误待补 |
-| C8 | 中转规模 | In Progress | Relay / UI 集成 | 同机四个 Viewer 并发通过；公网容量和多人长稳待验收 |
+| C7 | 异常可感知 | 已实现错误状态 | Relay 状态日志、系统 RDP 组件缺失提示、文件模式 | 使用残缺系统或禁用共享组件的 VM，验证桌面错误与文件模式的行为 |
+| C8 | 中转规模 | 本机已覆盖小规模 | Relay / UI 集成 | 本轮两种架构均验证两个主控同时在线及控制权交接。公网多人待验收 |
 
 ## M0 追踪
 

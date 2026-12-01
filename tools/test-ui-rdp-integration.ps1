@@ -12,6 +12,7 @@ param(
 	[ValidateRange(0, 3600)]
 	[int]$ControlLeaseSeconds = 0,
 	[switch]$TestTasks,
+	[switch]$TestRdpBatch,
 	[switch]$TestM6,
 	[switch]$TestRelayRecovery,
 	[ValidateSet("auto", "direct", "loopback")]
@@ -137,11 +138,13 @@ public static class RDSRdpUiTestNative
 		{
 			uint processId;
 			GetWindowThreadProcessId(window, out processId);
-			if (processId != expectedProcessId || GetWindow(window, GW_OWNER) != owner)
+			IntPtr dialogOwner = GetWindow(window, GW_OWNER);
+			if (processId != expectedProcessId || ClassName(window) != "#32770"
+				|| (dialogOwner != owner && dialogOwner != IntPtr.Zero))
 				return true;
 			StringBuilder title = new StringBuilder(128);
 			GetWindowText(window, title, title.Capacity);
-			if (!String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal)
+			if ((expectedTitle.Length > 0 && !String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal))
 				|| !ReadAllText(window).Contains(expectedText))
 				return true;
 			result = window;
@@ -681,6 +684,46 @@ try
 				throw "Could not identify the first participant in the Server status."
 			}
 			$firstParticipant = $firstParticipantMatch.Groups[1].Value
+
+			if ($TestRdpBatch)
+			{
+				$batchFile = Join-Path $resultDirectory "rdp-batch-$iteration.bat"
+				Set-Content -LiteralPath $batchFile -Value "@echo off", "echo RDP-batch-verified" -Encoding Ascii
+				$batchCommand = 'call "' + $batchFile + '"'
+				if (-not [RDSRdpUiTestNative]::SetControlTextById($firstClient.Window, 1004, $batchCommand))
+				{
+					throw "Could not set the RDP batch command."
+				}
+				foreach ($decision in @(
+					@{ Button = 7; Expected = "Command task rejected: the Server user denied this command" },
+					@{ Button = 6; Expected = "Command output: RDP-batch-verified" }))
+				{
+					[RDSRdpUiTestNative]::SelectMenuItem($firstClient.Window, 2028) | Out-Null
+					try
+					{
+						Complete-RDSConfirmation -Owner $serverWindow -Title "" -ExpectedText $batchCommand -ButtonId $decision.Button
+					}
+					catch
+					{
+						Write-Host ([RDSRdpUiTestNative]::ReadAllText($serverWindow))
+						Write-Host ([RDSRdpUiTestNative]::ReadAllText($firstClient.Window))
+						throw
+					}
+					if (-not (Wait-RDSText -Window $firstClient.Window -Expected $decision.Expected))
+					{
+						throw "The Client did not receive the RDP batch result."
+					}
+					if ($decision.Button -eq 7 -and
+						[RDSRdpUiTestNative]::ReadAllText($firstClient.Window).Contains("Command output: RDP-batch-verified"))
+					{
+						throw "The denied RDP batch was executed."
+					}
+				}
+				if (-not (Wait-RDSText -Window $firstClient.Window -Expected "Command task finished with exit code 0"))
+				{
+					throw "The approved RDP batch did not exit successfully."
+				}
+			}
 
 			if ($ClientCount -ge 2)
 			{

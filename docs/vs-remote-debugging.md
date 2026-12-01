@@ -1,44 +1,37 @@
-# Visual Studio 远程调试工作流
+# Visual Studio 远程调试验收
 
-状态：`Implemented / External verification required`。仓库提供可构建目标、前置检查和完整步骤，但当前单机环境不能冒充“两台机器已完成断点、单步、变量查看”。
+被控端在「本机工具 → Visual Studio 远程调试」选择已安装的 `msvsmon.exe`，本机确认后校验 Microsoft 签名并在前台启动。主控端的 Visual Studio 使用 Microsoft Remote Debugger 独立连接被控端。远程桌面和文件传输继续走项目中继。
 
-## 前提
+## 准备环境
 
-- 主控端 Visual Studio 与被控端 Microsoft Remote Tools 主版本一致。
-- 仅从 Microsoft 官方安装介质部署 Remote Tools；本项目不自动下载或静默安装调试器。
-- 两端使用受控实验网络，防火墙规则只限定到测试机地址和实际 `msvsmon` 端口。
-- 被控端用户可见地启动 `msvsmon.exe` 并明确选择认证模式；不要使用“无身份验证”跨不可信网络。
-- 调试用户拥有附加目标进程所需权限，测试结束后停止 `msvsmon` 并撤销临时防火墙规则。
+1. 在受支持的 64 位开发机上准备 Visual Studio 2022 及 C++ 桌面开发工具。将 Remote Tools for Visual Studio 2022 安装在被控机上。安装包按被控 Windows 的架构选，32 位 Win7 选 x86，64 位 Win7 选 x64。微软将 Windows 7 列在此系列 Remote Tools 的支持系统中。 [Microsoft 系统要求](https://learn.microsoft.com/en-us/visualstudio/releases/2022/system-requirements#remote-tools-and-intellitrace-standalone-collector-for-visual-studio-2022-system-requirements)
+2. 用 Host-only 虚拟网卡或实验局域网连通宿主机和被控机。准备一个有权附加测试进程的 Windows 账号，调试器使用 Windows 身份验证。防火墙入站规则限定在宿主机的实验网卡地址和调试器实际监听端口。 [Microsoft 安装及网络配置](https://learn.microsoft.com/en-us/visualstudio/debugger/remote-debugging?view=vs-2022)
+3. 用项目的「远程文件」把官方完整安装包及匹配架构的样例 EXE 传到被控机，由被控用户确认接收和安装。在主控保留同一次构建生成的 PDB。验收截图及日志应遮盖访问验证码、配对令牌和 Windows 登录凭据。
 
-前置检查（只读，不修改防火墙）：
-
-```powershell
-./tools/check-vs-remote-debug.ps1 -RemoteDebuggerPath 'C:\path\to\msvsmon.exe'
-./tools/check-vs-remote-debug.ps1 -TargetHost 192.168.1.20 -Port 4026 -RemoteDebuggerPath 'C:\path\to\msvsmon.exe'
-```
-
-## 可复现验收步骤
-
-1. 构建并在被控端启动最小目标：
+在仓库根目录构建样例。32 位改用 `windows-x86` 和 `windows-x86-debug`。
 
 ```powershell
 cmake --preset windows-x64
 cmake --build --preset windows-x64-debug --target vs_remote_debug_target
-./out/build/windows-x64/Debug/vs_remote_debug_target.exe
 ```
 
-2. 被控端以前台方式启动匹配版本的 `msvsmon.exe`，记录其版本、认证方式、端口和允许连接的用户名。
-3. 主控端 Visual Studio 选择 **Debug > Attach to Process**，连接到被控端限定地址，选择 `vs_remote_debug_target.exe`，代码类型为 Native。
-4. 在 `AccumulateDebugValue` 内的 `value += index` 设置断点；确认命中后查看 `seed`、`index`、`value`，执行一次 Step Over，确认变量按预期变化。
-5. Detach，回到被控端按 Enter 结束目标；停止 Remote Tools 并撤销测试防火墙规则。
-6. 证据必须记录两端系统版本、程序架构、VS/Remote Tools 版本、网络范围、断点截图和变量变化。仅“文件已传输”或“端口可达”不算通过。
-
-自动自检只证明目标程序可运行：
+生成物在 `out/build/windows-x64/Debug`，包括 `vs_remote_debug_target.exe` 和对应的 PDB。被控端可检查调试器签名和版本。主控端以调试器窗口显示的实际地址和端口执行 TCP 检查，例如以下命令。
 
 ```powershell
-./out/build/windows-x64/Debug/vs_remote_debug_target.exe --self-test
+# 被控端，在已复制前置检查脚本的目录运行
+./tools/check-vs-remote-debug.ps1 -RemoteDebuggerPath 'C:\Remote Tools\msvsmon.exe'
+
+# 主控端，将示例地址和端口替换成被控机的实验网地址和监听端口
+./tools/check-vs-remote-debug.ps1 -SkipDebuggerCheck -TargetHost 192.168.56.20 -Port 4026
 ```
 
-## 已知边界
+## 附加和断点测试
 
-远程调试复用 Microsoft 工具链，不通过本项目命令通道绕过授权。公网环境在 TLS、端点身份和最小权限完成前禁止使用。两机实测证据未提供前，追踪矩阵保持 `Implemented`，不得标记 `Verified`。
+1. 被控端运行 `vs_remote_debug_target.exe`。控制台显示 PID 后等待输入。保持窗口打开。
+2. 通过「本机工具 → Visual Studio 远程调试」选择安装目录中的 `msvsmon.exe` 并确认。打开调试器的「工具 → 选项」和「工具 → 权限」，核对 Windows 身份验证、实际监听端口和允许的调试账号。
+3. 在主控端 Visual Studio 中选择 **Debug → Attach to Process**。使用 **Remote (Windows Authentication)**，填写被控地址及端口，按 PID 选中 `vs_remote_debug_target.exe`，代码类型选 **Native**。如断点未绑定，在 **Debug → Windows → Modules** 检查该进程是否已加载同一次构建的 PDB。
+4. 在 [样例源码](../tests/manual/vs_remote_debug_target.cpp) 的 `value += index` 行设置断点。在被控控制台按 Enter。继续到 `index == 1` 时，观察 `seed == 7`、`value == 7`。用 F10 单步确认 `value` 变成 8。继续后控制台应输出 `result=17`。可再次按 Enter 复现。
+5. 分离调试器。在被控控制台输入 `q` 退出样例，关闭 Remote Debugger 并撤销临时防火墙规则。
+6. 记录两端系统、架构、VS 与 Remote Tools 版本、调试账号是否匹配，以及实际断点和单步前后的变量值。
+
+命令 `vs_remote_debug_target.exe --self-test` 校验样例计算。实际附加、断点和变量值需在两台机器或宿主机与 Win7 虚拟机之间验证。

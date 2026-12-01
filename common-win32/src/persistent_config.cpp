@@ -22,7 +22,16 @@ namespace
 constexpr wchar_t SERVER_TARGET[] = L"RemoteDesktopCourseProject/Server";
 constexpr wchar_t CLIENT_TARGET[] = L"RemoteDesktopCourseProject/Client";
 constexpr wchar_t RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t RUN_VALUE[] = L"RemoteDesktopCourseProjectServer";
+constexpr wchar_t SERVER_RUN_VALUE[] = L"RemoteDesktopCourseProjectServer";
+constexpr wchar_t DESKTOP_RUN_VALUE[] = L"RemoteDesktopCourseProjectDesktop";
+constexpr wchar_t STORAGE_KEY[] = L"Software\\RemoteDesktopCourseProject\\Backup";
+constexpr wchar_t STORAGE_VALUE[] = L"ReceiveDirectory";
+
+const wchar_t *StartupValue(remote::RDSLoginStartupTarget target)
+{
+	return target == remote::RDSLoginStartupTarget::DesktopLoginStartupTarget
+		? DESKTOP_RUN_VALUE : SERVER_RUN_VALUE;
+}
 
 const wchar_t *CredentialTarget(bool serverRole)
 {
@@ -127,7 +136,7 @@ HRESULT DeletePersistentConnection(bool serverRole)
 	return error == ERROR_NOT_FOUND ? S_FALSE : HRESULT_FROM_WIN32(error);
 }
 
-HRESULT SetServerStartupEnabled(bool enabled)
+HRESULT SetLoginStartupEnabled(RDSLoginStartupTarget target, bool enabled)
 {
 	HKEY key = nullptr;
 	LONG result = RegCreateKeyExW(
@@ -157,7 +166,7 @@ HRESULT SetServerStartupEnabled(bool enabled)
 				+ L"\" --startup";
 			result = RegSetValueExW(
 				key,
-				RUN_VALUE,
+				StartupValue(target),
 				0,
 				REG_SZ,
 				reinterpret_cast<const BYTE *>(command.c_str()),
@@ -166,7 +175,7 @@ HRESULT SetServerStartupEnabled(bool enabled)
 	}
 	else
 	{
-		result = RegDeleteValueW(key, RUN_VALUE);
+		result = RegDeleteValueW(key, StartupValue(target));
 		if (result == ERROR_FILE_NOT_FOUND)
 			result = ERROR_SUCCESS;
 	}
@@ -174,7 +183,7 @@ HRESULT SetServerStartupEnabled(bool enabled)
 	return HRESULT_FROM_WIN32(result);
 }
 
-bool IsServerStartupEnabled()
+bool IsLoginStartupEnabled(RDSLoginStartupTarget target)
 {
 	HKEY key = nullptr;
 	const LONG result = RegOpenKeyExW(
@@ -187,12 +196,31 @@ bool IsServerStartupEnabled()
 		return false;
 	const LONG queryResult = RegQueryValueExW(
 		key,
-		RUN_VALUE,
+		StartupValue(target),
 		nullptr,
 		nullptr,
 		nullptr,
 		nullptr);
 	RegCloseKey(key);
 	return queryResult == ERROR_SUCCESS;
+}
+
+HRESULT SaveBackupStorageDirectory(const std::wstring &directory)
+{
+	if (directory.empty() || directory.size() >= 32768 || directory.find(L'\0') != std::wstring::npos)
+		return E_INVALIDARG;
+	const auto bytes = static_cast<DWORD>((directory.size() + 1) * sizeof(wchar_t));
+	return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_CURRENT_USER, STORAGE_KEY, STORAGE_VALUE,
+		REG_SZ, directory.c_str(), bytes));
+}
+
+std::wstring LoadBackupStorageDirectory()
+{
+	std::vector<wchar_t> directory(32768);
+	DWORD bytes = static_cast<DWORD>(directory.size() * sizeof(wchar_t));
+	if (RegGetValueW(HKEY_CURRENT_USER, STORAGE_KEY, STORAGE_VALUE,
+		RRF_RT_REG_SZ, nullptr, directory.data(), &bytes) != ERROR_SUCCESS)
+		return {};
+	return std::wstring(directory.data());
 }
 }

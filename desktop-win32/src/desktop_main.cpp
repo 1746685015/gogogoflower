@@ -7,6 +7,7 @@
  */
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <array>
 #include <cstdint>
@@ -27,12 +28,18 @@
 #include "remote/persistent_config.h"
 #include "remote/process_privilege.h"
 #include "remote/relay_app_window.h"
+#include "remote/session_ui_text.h"
+#include "remote/shell_path.h"
 #include "remote/tls_client_stream.h"
+#include "remote/visual_studio_debugger.h"
 
 namespace
 {
 constexpr wchar_t SETTINGS_PATH[] = L"Software\\RemoteDesktopCourseProject\\Desktop";
 constexpr wchar_t RELAY_SETTING[] = L"Relay";
+constexpr wchar_t LONG_PASSWORD_SETTING[] = L"UseLongTermPassword";
+constexpr wchar_t RECEPTION_PAUSED_SETTING[] = L"ReceptionPaused";
+constexpr wchar_t ELEVATED_RESTART_ARGUMENT[] = L"--restart-after ";
 constexpr wchar_t RELAY_PIN_ENVIRONMENT[] = L"RDS_RELAY_CERT_SHA256";
 constexpr UINT_PTR UI_TIMER = 1;
 constexpr UINT UI_TIMER_INTERVAL_MS = 1000;
@@ -378,6 +385,8 @@ private:
 	void showError(UINT resource) const;
 	bool confirm(UINT resource) const;
 	void editSettings();
+	void showLocalTools();
+	void restartElevated();
 	void changeMode();
 	void changePassword();
 	void copyAccessDetails();
@@ -576,8 +585,26 @@ void RDSDesktopWindow::initializeControls()
 		m_localCode.clear();
 	else
 		m_localCode = NormalizeDeviceCode(m_localCode);
-	if (remote::GenerateDeviceAccessPassword(false, &m_localPassword) != ERROR_SUCCESS)
+	DWORD longTerm = 0;
+	DWORD length = sizeof(longTerm);
+	m_persistent = RegGetValueW(HKEY_CURRENT_USER, SETTINGS_PATH, LONG_PASSWORD_SETTING,
+		RRF_RT_REG_DWORD, nullptr, &longTerm, &length) == ERROR_SUCCESS && longTerm == 1;
+	DWORD paused = 0;
+	length = sizeof(paused);
+	if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_PATH, RECEPTION_PAUSED_SETTING,
+		RRF_RT_REG_DWORD, nullptr, &paused, &length) == ERROR_SUCCESS)
+		m_receiveEnabled = paused == 0;
+	if (m_persistent)
+	{
+		if (remote::LoadPersistentDevicePassword(&m_localPassword) != ERROR_SUCCESS)
+		{
+			m_persistent = false;
+			showError(IDS_LOAD_PASSWORD_FAILED);
+		}
+	}
+	if (!m_persistent && remote::GenerateDeviceAccessPassword(false, &m_localPassword) != ERROR_SUCCESS)
 		ClearSecret(&m_localPassword);
+	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETCURSEL, m_persistent ? 1 : 0, 0);
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_CODE, FormatDeviceCode(m_localCode).c_str());
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, remote::FormatDeviceAccessPassword(m_localPassword).c_str());
 	setText(IDC_TARGET_STATUS, IDS_TARGET_IDLE);
@@ -768,7 +795,7 @@ void RDSDesktopWindow::drawButton(const DRAWITEMSTRUCT &item) const
 	const bool isNavActive = item.CtlID == IDC_NAV_REMOTE;
 	const bool isSidebarNav = isNavActive || item.CtlID == IDC_DESKTOP_ACTIVITY
 		|| item.CtlID == IDC_OPEN_HISTORY_MAIN || item.CtlID == IDC_LINUX_ACCESS
-		|| item.CtlID == IDC_RELAY_SETTINGS;
+		|| item.CtlID == IDC_RELAY_SETTINGS || item.CtlID == IDC_LOCAL_TOOLS;
 	const bool isSidebarCapsule = item.CtlID == IDC_RECEIVE_REMOTE || item.CtlID == IDC_OPEN_HOST
 		|| item.CtlID == IDC_REVOKE_CONTROL;
 	const bool isModeButton = item.CtlID == IDC_MODE_DESKTOP || item.CtlID == IDC_MODE_FILES;
@@ -913,6 +940,9 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 	case IDC_LINUX_ACCESS:
 		remote::ShowLinuxAccessDialog(m_dialog, m_instance);
 		break;
+	case IDC_LOCAL_TOOLS:
+		showLocalTools();
+		return;
 	case IDC_PASSWORD_MODE:
 		if (notification == CBN_SELCHANGE)
 			changeMode();
@@ -954,7 +984,15 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 			MessageBeep(MB_ICONWARNING);
 			break;
 		}
-		m_receiveEnabled = !hostOpen() || !m_host->window.isConnectionActive();
+		const bool receive = !hostOpen() || !m_host->window.isConnectionActive();
+		const DWORD paused = receive ? 0 : 1;
+		if (RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_PATH, RECEPTION_PAUSED_SETTING, REG_DWORD,
+			&paused, sizeof(paused)) != ERROR_SUCCESS)
+		{
+			showError(IDS_RECEIVE_SETTING_FAILED);
+			break;
+		}
+		m_receiveEnabled = receive;
 		stopHost();
 		startHost();
 		break;
@@ -1102,6 +1140,100 @@ bool RDSDesktopWindow::confirm(UINT resource) const
 	return MessageBoxW(m_dialog, text.c_str(), title.c_str(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
 }
 
+void RDSDesktopWindow::showLocalTools()
+{
+	const HMENU menu = CreatePopupMenu();
+	if (menu == nullptr)
+		return;
+	using remote::RDSLoginStartupTarget;
+	constexpr auto target = RDSLoginStartupTarget::DesktopLoginStartupTarget;
+	const bool startupEnabled = remote::IsLoginStartupEnabled(target);
+	const auto startup = LoadText(m_instance, IDS_LOGIN_STARTUP);
+	const auto elevate = LoadText(m_instance, IDS_ELEVATE);
+	const auto debugger = remote::SessionUiText(m_instance, IDS_SESSION_VS_DEBUG_TITLE, L"Visual Studio 远程调试");
+	const auto backup = remote::SessionUiText(m_instance, IDS_SESSION_BACKUP_STORAGE, L"备份接收目录…");
+	AppendMenuW(menu, MF_STRING, 1, debugger.c_str());
+	AppendMenuW(menu, MF_STRING | (m_isElevated ? MF_GRAYED : MF_ENABLED), 2, elevate.c_str());
+	AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED), 3, startup.c_str());
+	AppendMenuW(menu, MF_STRING, 4, backup.c_str());
+	RECT button{};
+	GetWindowRect(GetDlgItem(m_dialog, IDC_LOCAL_TOOLS), &button);
+	const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0,
+		m_dialog, nullptr);
+	DestroyMenu(menu);
+	switch (selected)
+	{
+	case 1:
+	{
+		const HRESULT result = remote::StartVisualStudioRemoteDebugger(m_dialog);
+		if (FAILED(result))
+		{
+			const auto message = remote::SessionUiText(m_instance, result == TRUST_E_SUBJECT_NOT_TRUSTED
+				? IDS_SESSION_VS_DEBUG_SIGNATURE : IDS_SESSION_VS_DEBUG_FAILED, L"无法启动 Remote Debugger。");
+			MessageBoxW(m_dialog, message.c_str(), debugger.c_str(), MB_OK | MB_ICONWARNING);
+		}
+		break;
+	}
+	case 2:
+		restartElevated();
+		break;
+	case 3:
+		if (FAILED(remote::SetLoginStartupEnabled(target, !startupEnabled)))
+			showError(IDS_LOGIN_STARTUP_FAILED);
+		break;
+	case 4:
+	{
+		std::wstring directory;
+		if (remote::ChooseFileSystemFolder(m_dialog, backup.c_str(), &directory)
+			&& FAILED(remote::SaveBackupStorageDirectory(directory)))
+		{
+			showError(IDS_SESSION_BACKUP_STORAGE_FAILED);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void RDSDesktopWindow::restartElevated()
+{
+	if (m_isElevated || (m_host && m_host->window.isDispatching()) || (m_client && m_client->window.isDispatching())
+		|| !confirm(IDS_ELEVATE_CONFIRM))
+		return;
+
+	std::array<wchar_t, 32768> executable{};
+	const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+	if (length == 0 || length >= executable.size())
+	{
+		showError(IDS_ELEVATE_FAILED);
+		return;
+	}
+	if (clientOpen())
+		m_client->window.close();
+	updateDeviceActivity();
+	stopHost();
+	const std::wstring arguments = std::wstring(ELEVATED_RESTART_ARGUMENT) + std::to_wstring(GetCurrentProcessId());
+	SHELLEXECUTEINFOW execution{};
+	execution.cbSize = sizeof(execution);
+	execution.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+	execution.hwnd = m_dialog;
+	execution.lpVerb = L"runas";
+	execution.lpFile = executable.data();
+	execution.lpParameters = arguments.c_str();
+	execution.nShow = SW_SHOWNORMAL;
+	if (!ShellExecuteExW(&execution))
+	{
+		const DWORD error = GetLastError();
+		startHost();
+		updateControls();
+		if (error != ERROR_CANCELLED)
+			showError(IDS_ELEVATE_FAILED);
+		return;
+	}
+	SendMessageW(m_dialog, WM_CLOSE, 0, 0);
+}
+
 void RDSDesktopWindow::editSettings()
 {
 	if ((m_host && m_host->window.isDispatching())
@@ -1161,6 +1293,12 @@ void RDSDesktopWindow::changeMode()
 		result = remote::GenerateDeviceAccessPassword(persistent, &password);
 		if (result == ERROR_SUCCESS && persistent)
 			result = remote::SavePersistentDevicePassword(password);
+	}
+	if (result == ERROR_SUCCESS)
+	{
+		const DWORD saved = persistent ? 1 : 0;
+		result = RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_PATH, LONG_PASSWORD_SETTING, REG_DWORD,
+			&saved, sizeof(saved));
 	}
 	if (result != ERROR_SUCCESS)
 	{
@@ -1488,8 +1626,33 @@ BOOL CALLBACK FocusExistingDesktopWindow(HWND window, LPARAM)
 }
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int)
 {
+	constexpr auto restartPrefixLength = std::size(ELEVATED_RESTART_ARGUMENT) - 1;
+	if (arguments != nullptr && std::wcsncmp(arguments, ELEVATED_RESTART_ARGUMENT, restartPrefixLength) == 0)
+	{
+		const wchar_t *pidText = arguments + restartPrefixLength;
+		wchar_t *end = nullptr;
+		const DWORD pid = std::wcstoul(pidText, &end, 10);
+		if (pid == 0 || pid == GetCurrentProcessId() || end == pidText || *end != L'\0')
+			return ERROR_INVALID_PARAMETER;
+		const HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, pid);
+		DWORD waitResult = WAIT_FAILED;
+		if (previous != nullptr)
+		{
+			waitResult = WaitForSingleObject(previous, 20000);
+			CloseHandle(previous);
+		}
+		else if (GetLastError() == ERROR_INVALID_PARAMETER)
+			waitResult = WAIT_OBJECT_0;
+		if (waitResult != WAIT_OBJECT_0)
+		{
+			const auto title = LoadText(instance, IDS_CONFIRM_TITLE);
+			const auto error = LoadText(instance, IDS_ELEVATE_WAIT_FAILED);
+			MessageBoxW(nullptr, error.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
+			return ERROR_BUSY;
+		}
+	}
 	HANDLE singleInstanceMutex = CreateMutexW(
 		nullptr,
 		FALSE,

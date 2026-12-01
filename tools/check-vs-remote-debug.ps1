@@ -9,40 +9,72 @@ param(
 $ErrorActionPreference = "Stop"
 
 Write-Host "OS version: $([Environment]::OSVersion.VersionString)"
-Write-Host "64-bit OS: $([Environment]::Is64BitOperatingSystem)"
+$is64Bit = [IntPtr]::Size -eq 8 -or [bool]$env:PROCESSOR_ARCHITEW6432
+$architecture = if ($is64Bit) { "x64" } else { "x86" }
+Write-Host "Remote Tools architecture: $architecture"
 Write-Host "Current user: $([Environment]::UserName)"
 
 if (-not $SkipDebuggerCheck)
 {
-	if ([string]::IsNullOrWhiteSpace($RemoteDebuggerPath))
+	if ($RemoteDebuggerPath -notmatch "\S")
 	{
-		$candidates = @(
-			"$env:ProgramFiles\Microsoft Visual Studio\2022\Community\Common7\IDE\Remote Debugger\x64\msvsmon.exe",
-			"$env:ProgramFiles\Microsoft Visual Studio\2022\Professional\Common7\IDE\Remote Debugger\x64\msvsmon.exe",
-			"$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\Remote Debugger\x64\msvsmon.exe",
-			"${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\Remote Debugger\x64\msvsmon.exe"
-		)
+		$candidates = foreach ($programFiles in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}))
+		{
+			if ($programFiles)
+			{
+				foreach ($edition in "Community", "Professional", "Enterprise")
+				{
+					Join-Path $programFiles "Microsoft Visual Studio\2022\$edition\Common7\IDE\Remote Debugger\$architecture\msvsmon.exe"
+				}
+				Join-Path $programFiles "Microsoft Visual Studio 17.0\Common7\IDE\Remote Debugger\$architecture\msvsmon.exe"
+			}
+		}
 		$RemoteDebuggerPath = $candidates | Where-Object {
-			-not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_ -PathType Leaf)
+			Test-Path -LiteralPath $_ -PathType Leaf
 		} | Select-Object -First 1
 	}
-	if ([string]::IsNullOrWhiteSpace($RemoteDebuggerPath) -or
+	if ($RemoteDebuggerPath -notmatch "\S" -or
 		-not (Test-Path -LiteralPath $RemoteDebuggerPath -PathType Leaf))
 	{
 		throw "msvsmon.exe was not found. Install matching Microsoft Remote Tools or pass -RemoteDebuggerPath."
 	}
 	$version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($RemoteDebuggerPath)
+	$signature = Get-AuthenticodeSignature -FilePath $RemoteDebuggerPath
+	if ($version.OriginalFilename -ne "msvsmon.exe" -or $signature.Status -ne "Valid" -or
+		$signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne "Microsoft Corporation")
+	{
+		throw "The selected file is not a trusted Microsoft Remote Debugger."
+	}
 	Write-Host "Remote debugger: $RemoteDebuggerPath"
 	Write-Host "Remote debugger version: $($version.FileVersion)"
 }
 
-if (-not [string]::IsNullOrWhiteSpace($TargetHost))
+if ($TargetHost -match "\S")
 {
-	$result = Test-NetConnection -ComputerName $TargetHost -Port $Port -WarningAction SilentlyContinue
-	Write-Host "Target: $TargetHost`:$Port TCP reachable=$($result.TcpTestSucceeded)"
-	if (-not $result.TcpTestSucceeded)
+	$client = New-Object System.Net.Sockets.TcpClient
+	$wait = $null
+	try
 	{
-		throw "The configured remote-debug endpoint is not reachable. Check version, authentication, and firewall scope."
+		$attempt = $client.BeginConnect($TargetHost, $Port, $null, $null)
+		$wait = $attempt.AsyncWaitHandle
+		if (-not $wait.WaitOne(4000, $false))
+		{
+			throw "Connection timed out."
+		}
+		$client.EndConnect($attempt)
+		Write-Host "Target: $TargetHost`:$Port TCP reachable=True"
+	}
+	catch
+	{
+		throw "The configured remote-debug endpoint $TargetHost`:$Port is not reachable. $($_.Exception.Message)"
+	}
+	finally
+	{
+		$client.Close()
+		if ($wait -ne $null)
+		{
+			$wait.Close()
+		}
 	}
 }
 

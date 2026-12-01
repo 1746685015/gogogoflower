@@ -12,6 +12,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_compile_definitions(NOMINMAX)
 
 add_library(kcp_vendor STATIC
@@ -25,6 +29,12 @@ add_subdirectory(common-win32)
 add_subdirectory(server-win32)
 add_subdirectory(client-win32)
 add_subdirectory(desktop-win32)
+
+if(MSVC)
+	foreach(desktop_target IN ITEMS remote_client remote_server remote_desktop)
+		target_link_options(${desktop_target} PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+	endforeach()
+endif()
 
 add_executable(rdp_loopback_probe
 	tests/acceptance/rdp_loopback_probe.cpp
@@ -265,6 +275,10 @@ add_executable(vs_remote_debug_target
 )
 target_compile_definitions(vs_remote_debug_target PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(vs_remote_debug_target PRIVATE /W4 /permissive- /utf-8)
+if(MSVC)
+	target_compile_options(vs_remote_debug_target PRIVATE /Zi /Od)
+	target_link_options(vs_remote_debug_target PRIVATE /DEBUG:FULL /SUBSYSTEM:CONSOLE,6.01)
+endif()
 add_test(NAME vs_remote_debug_target_self_test COMMAND vs_remote_debug_target --self-test)
 
 add_executable(relay_connection_probe
@@ -287,7 +301,7 @@ target_link_libraries(device_access_probe PRIVATE remote_client_controller remot
 add_library(remote_file_task_fixture STATIC common-win32/src/file_task_controller.cpp)
 target_compile_definitions(remote_file_task_fixture PRIVATE RDS_FILE_TASK_TEST_FIXTURE)
 target_compile_options(remote_file_task_fixture PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_file_task_fixture PUBLIC remote_relay PRIVATE Comdlg32 User32)
+target_link_libraries(remote_file_task_fixture PUBLIC remote_relay PRIVATE remote_ui Comdlg32 User32)
 
 add_executable(rdp_transport_probe
 	tests/integration/rdp_transport_probe.cpp

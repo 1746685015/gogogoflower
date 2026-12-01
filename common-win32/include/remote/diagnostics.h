@@ -17,6 +17,7 @@
 
 namespace remote
 {
+bool IsMissingRdpComponent(HRESULT result);
 HRESULT CollectSelectedDiagnostics(
 	std::uint32_t categories,
 	std::size_t participantCount,

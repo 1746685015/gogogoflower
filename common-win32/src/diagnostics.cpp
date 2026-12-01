@@ -51,6 +51,14 @@ BOOL CALLBACK AppendMonitor(
 
 namespace remote
 {
+bool IsMissingRdpComponent(HRESULT result)
+{
+	return result == REGDB_E_CLASSNOTREG || result == CO_E_DLLNOTFOUND
+		|| result == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
+		|| result == HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND)
+		|| result == HRESULT_FROM_WIN32(ERROR_DLL_NOT_FOUND);
+}
+
 HRESULT CollectSelectedDiagnostics(
 	std::uint32_t categories,
 	std::size_t participantCount,

@@ -7,6 +7,7 @@
  */
 
 #include "remote/remote_files_panel.h"
+#include "remote/shell_path.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
@@ -1107,11 +1108,10 @@ void RDSRemoteFilesPanel::chooseLocalFolder()
 	PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&picker);
 	if (item == nullptr)
 		return;
-	std::vector<wchar_t> path(32768);
-	const bool opened = SHGetPathFromIDListEx(item, path.data(), static_cast<DWORD>(path.size()), GPFIDL_DEFAULT);
+	const bool opened = FileSystemPathFromIdList(item, &picked);
 	CoTaskMemFree(item);
 	if (opened && m_window != nullptr)
-		refreshLocal(path.data());
+		refreshLocal(picked);
 }
 
 void RDSRemoteFilesPanel::refreshLocal(const std::wstring &path)

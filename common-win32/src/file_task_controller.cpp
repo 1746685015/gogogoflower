@@ -26,6 +26,7 @@
 #include "remote/task_protocol.h"
 #include "remote/remote_file_browser.h"
 #include "remote/dialog_owner.h"
+#include "remote/persistent_config.h"
 #include "remote/session_ui_text.h"
 
 namespace
@@ -966,33 +967,60 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 	if (offer.fileName.size() >= path.size())
 		return std::wstring();
 	std::copy(offer.fileName.begin(), offer.fileName.end(), path.begin());
+	const auto extension = std::filesystem::path(offer.fileName).extension().wstring();
+	const bool isBackupArchive = _wcsicmp(extension.c_str(), L".rdsbackup") == 0;
+	const std::wstring backupDirectory = isBackupArchive ? LoadBackupStorageDirectory() : std::wstring{};
+	const HINSTANCE instance = GetModuleHandleW(nullptr);
+	const auto title = (isBackupArchive
+		? SessionUiText(instance, IDS_SESSION_BACKUP_RECEIVE, L"Confirm backup storage destination")
+		: SessionUiText(instance, IDS_SESSION_FILE_RECEIVE_PROMPT, L"Choose where to save the incoming file"))
+		+ L" (" + std::to_wstring(offer.fileSize) + L" " + SessionUiText(instance, IDS_SESSION_FILE_BYTES, L"bytes") + L")";
+	std::wstring destination;
+	if (!backupDirectory.empty())
+	{
+		const auto configuredTarget = (std::filesystem::path(backupDirectory) / offer.fileName).wstring();
+		const DWORD attributes = GetFileAttributesW(backupDirectory.c_str());
+		if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		{
+			const auto prompt = configuredTarget + L"\n\n"
+				+ SessionUiText(instance, IDS_SESSION_BACKUP_USE_STORAGE, L"Use this backup destination? Choose No to select another.");
+			const int decision = ShowSessionMessageBox(m_owner, prompt.c_str(), title.c_str(),
+				MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+			if (decision == IDYES)
+				destination = configuredTarget;
+			else if (decision != IDNO)
+				return {};
+		}
+	}
 	OPENFILENAMEW dialog = {};
 	dialog.lStructSize = sizeof(dialog);
 	dialog.hwndOwner = DialogOwner(m_owner);
 	dialog.lpstrFile = path.data();
+	dialog.lpstrInitialDir = backupDirectory.empty() ? nullptr : backupDirectory.c_str();
 	dialog.nMaxFile = static_cast<DWORD>(path.size());
 	dialog.lpstrFilter = L"All files\0*.*\0\0";
 	dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-	const HINSTANCE instance = GetModuleHandleW(nullptr);
-	const auto title = SessionUiText(instance, IDS_SESSION_FILE_RECEIVE_PROMPT, L"Choose where to save the incoming file")
-		+ L" (" + std::to_wstring(offer.fileSize) + L" " + SessionUiText(instance, IDS_SESSION_FILE_BYTES, L"bytes") + L")";
 	dialog.lpstrTitle = title.c_str();
-	if (!GetSaveFileNameW(&dialog))
-		return std::wstring();
-	const DWORD attributes = GetFileAttributesW(path.data());
+	if (destination.empty())
+	{
+		if (!GetSaveFileNameW(&dialog))
+			return {};
+		destination = path.data();
+	}
+	const DWORD attributes = GetFileAttributesW(destination.c_str());
 	if (attributes != INVALID_FILE_ATTRIBUTES)
 	{
 		if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 			return std::wstring();
 		const auto prompt = SessionUiText(instance, IDS_SESSION_FILE_REPLACE_PROMPT,
-			L"Replace the existing file after verification?") + L"\n\n" + path.data();
+			L"Replace the existing file after verification?") + L"\n\n" + destination;
 		const auto replaceTitle = SessionUiText(instance, IDS_SESSION_FILE_REPLACE_TITLE, L"Approve file replacement");
 		if (ShowSessionMessageBox(m_owner, prompt.c_str(), replaceTitle.c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return std::wstring();
 		*overwriteApproved = true;
 	}
-	return std::wstring(path.data());
+	return destination;
 }
 
 void RDSFileTaskController::sendFileWorker(

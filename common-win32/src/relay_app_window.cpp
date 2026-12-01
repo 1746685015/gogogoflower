@@ -15,7 +15,6 @@
 #include <commdlg.h>
 #include <objbase.h>
 #include <shellapi.h>
-#include <shobjidl.h>
 
 #include <algorithm>
 #include <array>
@@ -32,11 +31,13 @@
 #include "remote/connection_details.h"
 #include "remote/connection_details_ids.h"
 #include "remote/device_access.h"
+#include "remote/diagnostics.h"
 #include "remote/loopback_bridge.h"
 #include "remote/pairing_token.h"
 #include "remote/persistent_config.h"
 #include "remote/process_privilege.h"
 #include "remote/session_ui_text.h"
+#include "remote/shell_path.h"
 #include "remote/trusted_device_store.h"
 
 namespace
@@ -99,6 +100,7 @@ constexpr int CANCEL_EXECUTION_MENU_ID = 2024;
 constexpr int RDP_BACKEND_AUTO_MENU_ID = 2025;
 constexpr int RDP_BACKEND_DIRECT_MENU_ID = 2026;
 constexpr int RDP_BACKEND_LOOPBACK_MENU_ID = 2027;
+constexpr int SUBMIT_RDP_BATCH_MENU_ID = 2028;
 constexpr wchar_t PERSISTED_ONE_TIME_TOKEN_MARKER[] = L"ONE_TIME_TOKEN";
 
 struct RDSRdpBackendMenuItem
@@ -257,38 +259,6 @@ std::wstring FormatRelayEvent(const remote::RDSRelayEvent &event)
 	return formatted.str();
 }
 
-bool ChooseFolder(HWND owner, std::wstring *path)
-{
-	if (path == nullptr)
-		return false;
-	IFileOpenDialog *dialog = nullptr;
-	HRESULT result = CoCreateInstance(
-		CLSID_FileOpenDialog,
-		nullptr,
-		CLSCTX_INPROC_SERVER,
-		IID_PPV_ARGS(&dialog));
-	if (FAILED(result))
-		return false;
-	FILEOPENDIALOGOPTIONS options = {};
-	result = dialog->GetOptions(&options);
-	if (SUCCEEDED(result))
-		result = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-	if (SUCCEEDED(result))
-		result = dialog->Show(owner);
-	IShellItem *item = nullptr;
-	if (SUCCEEDED(result))
-		result = dialog->GetResult(&item);
-	PWSTR selectedPath = nullptr;
-	if (SUCCEEDED(result))
-		result = item->GetDisplayName(SIGDN_FILESYSPATH, &selectedPath);
-	if (SUCCEEDED(result) && selectedPath != nullptr)
-		*path = selectedPath;
-	CoTaskMemFree(selectedPath);
-	if (item != nullptr)
-		item->Release();
-	dialog->Release();
-	return SUCCEEDED(result) && !path->empty();
-}
 }
 
 namespace remote
@@ -805,6 +775,11 @@ LRESULT RDSRelayAppWindow::handleMessage(
 			chooseRdpBackend(command);
 		else if (command == CANCEL_EXECUTION_MENU_ID)
 			performApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction);
+		else if (command == SUBMIT_RDP_BATCH_MENU_ID)
+		{
+			toggleDrawer(true);
+			performApplicationAction(RDSApplicationAction::SubmitRdpBatchApplicationAction, WindowText(m_commandEdit));
+		}
 		else if (command == BROWSE_REMOTE_FILES_MENU_ID)
 		{
 			toggleDrawer(true);
@@ -1273,6 +1248,11 @@ bool RDSRelayAppWindow::createApplicationMenu()
 		RESTART_ELEVATED_MENU_ID,
 		L"以管理员身份重启被控端(&A)...");
 	AppendMenuW(toolsMenu, MF_SEPARATOR, 0, nullptr);
+	if (m_controller != nullptr && m_controller->supportsApplicationAction(RDSApplicationAction::SubmitRdpBatchApplicationAction))
+	{
+		const auto label = SessionUiText(m_instance, IDS_SESSION_SUBMIT_RDP_BATCH, L"执行命令栏中的 RDP 批处理");
+		AppendMenuW(toolsMenu, MF_STRING, SUBMIT_RDP_BATCH_MENU_ID, label.c_str());
+	}
 	if (m_controller != nullptr
 		&& m_controller->supportsApplicationAction(RDSApplicationAction::CancelExecutionApplicationAction))
 	{
@@ -2317,7 +2297,10 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		if (FAILED(result))
 		{
 			appendLog(HresultMessage(L"RDP session setup", result));
-			setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+			if (IsMissingRdpComponent(result))
+				setStatus(SessionUiText(m_instance, IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable."));
+			else
+				setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
 				: (result == HRESULT_FROM_WIN32(ERROR_ACCOUNT_LOCKED_OUT)
 					? L"多次验证失败，已暂时锁定连接。"
@@ -2420,7 +2403,9 @@ void RDSRelayAppWindow::handleInvitation(
 	if (FAILED(result))
 	{
 		appendLog(HresultMessage(L"RDP Viewer setup", result));
-		const std::wstring status = result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+		const std::wstring status = IsMissingRdpComponent(result)
+			? SessionUiText(m_instance, IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable.")
+			: result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 			? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
 			: L"Remote desktop connection failed. Check the RDP error in the activity log.";
 		appendLog(status);
@@ -2546,14 +2531,16 @@ void RDSRelayAppWindow::handleTaskMessage(
 
 void RDSRelayAppWindow::handleControlLeaseTimer()
 {
-	if (m_controller == nullptr || m_stoppingSession)
+	if (m_controller == nullptr || m_stoppingSession || isDispatching())
 		return;
 
 	std::wstring status;
 	std::wstring nextButtonLabel;
+	++m_dispatchDepth;
 	const HRESULT result = m_controller->updateControlLease(
 		&status,
 		&nextButtonLabel);
+	--m_dispatchDepth;
 	updateWhiteboardControls();
 	if (m_remoteFiles)
 		m_remoteFiles->tick();
@@ -2563,7 +2550,8 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 		status = HresultMessage(L"Session background task", result);
 	appendLog(status);
 	setStatus(status);
-	setControlButtonLabel(nextButtonLabel.c_str());
+	if (!nextButtonLabel.empty())
+		setControlButtonLabel(nextButtonLabel.c_str());
 }
 
 bool RDSRelayAppWindow::canRevokeControl() const
@@ -2649,7 +2637,8 @@ void RDSRelayAppWindow::offerBackup()
 		return;
 	++m_dispatchDepth;
 	std::wstring sourceDirectory;
-	if (!ChooseFolder(m_window, &sourceDirectory))
+	const auto scopeTitle = SessionUiText(m_instance, IDS_SESSION_BACKUP_SOURCE, L"选择备份源目录");
+	if (!ChooseFileSystemFolder(m_window, scopeTitle.c_str(), &sourceDirectory))
 	{
 		--m_dispatchDepth;
 		return;
@@ -2984,7 +2973,7 @@ void RDSRelayAppWindow::forgetPersistentConnection()
 		m_role == RDSRelayRole::ServerRelayRole);
 	HRESULT startupResult = S_OK;
 	if (m_role == RDSRelayRole::ServerRelayRole)
-		startupResult = SetServerStartupEnabled(false);
+		startupResult = SetLoginStartupEnabled(RDSLoginStartupTarget::ServerLoginStartupTarget, false);
 	SetWindowTextW(m_keyEdit, L"");
 	if (m_role == RDSRelayRole::ServerRelayRole)
 		generatePairingToken();
@@ -3031,7 +3020,7 @@ void RDSRelayAppWindow::setStartupEnabled(bool enabled)
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
 			return;
 	}
-	const HRESULT result = SetServerStartupEnabled(enabled);
+	const HRESULT result = SetLoginStartupEnabled(RDSLoginStartupTarget::ServerLoginStartupTarget, enabled);
 	if (FAILED(result))
 	{
 		appendLog(HresultMessage(L"Startup setting", result));

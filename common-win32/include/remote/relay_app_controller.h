@@ -47,7 +47,8 @@ enum class RDSApplicationAction
 	ClearWhiteboardApplicationAction,
 	CycleColorDepthApplicationAction,
 	ToggleRemoteWallpaperApplicationAction,
-	ToggleDotCursorApplicationAction
+	ToggleDotCursorApplicationAction,
+	SubmitRdpBatchApplicationAction
 };
 
 class IRDSRelayApplicationController

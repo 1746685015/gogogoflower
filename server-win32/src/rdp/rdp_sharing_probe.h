@@ -58,7 +58,8 @@ public:
 	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
 	bool isWhiteboardAttendee(long attendee) const;
 	void resetWhiteboardAttendee();
-	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive);
+	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
+		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch);
 	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
 	bool isDisplayOptionsAttendee(long attendee) const;
 	void resetDisplayOptionsAttendee();

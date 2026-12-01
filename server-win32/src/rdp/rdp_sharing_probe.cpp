@@ -724,14 +724,15 @@ void RDSSharingProbe::resetWhiteboardAttendee()
 	m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
 }
 
-HRESULT RDSSharingProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive)
+HRESULT RDSSharingProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
+	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch)
 {
 	if (!m_session)
 		return CO_E_NOTINITIALIZED;
 	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
 	const HRESULT result = m_session->get_VirtualChannelManager(manager.GetAddressOf());
 	return SUCCEEDED(result)
-		? m_displayOptionsChannel.open(m_session.Get(), manager.Get(), std::move(receive))
+		? m_displayOptionsChannel.open(m_session.Get(), manager.Get(), std::move(receive), std::move(receiveBatch))
 		: result;
 }
 
