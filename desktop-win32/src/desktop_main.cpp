@@ -751,7 +751,7 @@ void RDSDesktopWindow::paintBackground(HDC context) const
 	MapDialogRect(m_dialog, &capsuleTitle);
 	MapDialogRect(m_dialog, &capsuleSub);
 	SetTextColor(context, DESKTOP_SIDEBAR_TEXT);
-	DrawTextW(context, m_localOnline ? L"本机在线 · 可被控" : L"本机未上线", -1,
+	DrawTextW(context, m_localOnline ? L"本机已上线" : L"本机未上线", -1,
 		&capsuleTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 	SetTextColor(context, DESKTOP_SIDEBAR_MUTED);
 	DrawTextW(context, m_isElevated ? L"权限：管理员模式" : L"权限：标准用户", -1,
@@ -1064,9 +1064,10 @@ void RDSDesktopWindow::updateControls()
 	const bool clientActive = clientIsOpen && m_client->window.isConnectionActive();
 	const bool credentialsAvailable = !m_localCode.empty() && !m_localPassword.empty();
 	const bool passwordAvailable = localPasswordAvailable();
-	if (m_localOnline != passwordAvailable)
+	const bool online = hostActive && registered;
+	if (m_localOnline != online)
 	{
-		m_localOnline = passwordAvailable;
+		m_localOnline = online;
 		RECT statusDirty{10, 204, 108, 240};
 		RECT topDotDirty{130, 10, 150, 32};
 		MapDialogRect(m_dialog, &statusDirty);

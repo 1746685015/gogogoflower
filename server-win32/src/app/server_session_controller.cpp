@@ -47,6 +47,15 @@ constexpr unsigned long MAXIMUM_CONTROL_LEASE_SECONDS = 3600;
 constexpr std::uint64_t KEY_EXCHANGE_REQUEST_ID = 1;
 constexpr std::size_t MAXIMUM_RECORDED_TASK_IDS = 4096U;
 
+std::wstring RdpFailure(const wchar_t *operation, HRESULT result)
+{
+	std::wostringstream message;
+	message << L"[RDP Failed] " << operation << L"; HRESULT=0x"
+		<< std::uppercase << std::hex << std::setw(8) << std::setfill(L'0')
+		<< static_cast<std::uint32_t>(result);
+	return message.str();
+}
+
 HRESULT RejectTaskRequest(
 	remote::RDSRelayConnection *connection,
 	remote::RDSRelayMessageType replyType,
@@ -676,7 +685,8 @@ HRESULT RDSServerSessionController::onPaired(
 	RDSTransportReadiness readiness;
 	if (!readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole))
 		return E_INVALIDARG;
-	const HRESULT result = openParticipant(connection, sessionId, nullptr, readiness, loopback);
+	const wchar_t *operation = nullptr;
+	const HRESULT result = openParticipant(connection, sessionId, nullptr, readiness, loopback, &operation);
 	if (FAILED(result))
 		connection->closeSession(sessionId);
 	return result;
@@ -687,8 +697,10 @@ HRESULT RDSServerSessionController::openParticipant(
 	const RDSRelaySessionId &sessionId,
 	std::unique_ptr<RDSKcpUdpSession> kcpSession,
 	const RDSTransportReadiness &readiness,
-	bool loopback)
+	bool loopback,
+	const wchar_t **operation)
 {
+	*operation = L"Validate RDP transport";
 	if (connection == nullptr || sessionId == RDSRelaySessionId())
 		return E_INVALIDARG;
 	if (m_participants.find(sessionId) != m_participants.end())
@@ -696,6 +708,7 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (kcpSession && kcpSession->state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
+	*operation = L"Open Windows RDP Sharing";
 	HRESULT result = ensureSharingOpen(!loopback);
 	if (FAILED(result))
 		return result;
@@ -704,18 +717,26 @@ HRESULT RDSServerSessionController::openParticipant(
 	RDSServerParticipant participant;
 	participant.fileApprovalPending = false;
 	participant.readiness = readiness;
+	*operation = L"Start RDP Viewer negotiation";
 	if (!participant.readiness.beginViewerStartup())
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 	std::wstring connectionString;
 	std::vector<std::uint8_t> invitation;
 	const std::wstring participantName = ParticipantName(sessionId);
+	*operation = L"Create Windows RDP invitation";
 	result = m_sharing.createInvitation(participantName, &connectionString);
 	std::uint16_t localPort = 0;
 	std::wstring localAddress;
 	if (SUCCEEDED(result) && loopback)
+	{
+		*operation = L"Read Windows RDP invitation TCP endpoint";
 		result = GetInvitationTcpEndpoint(connectionString, &localAddress, &localPort);
+	}
 	if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
+	{
+		*operation = L"Encode RDP invitation";
 		result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+	}
 	ClearSensitiveString(&connectionString);
 	participant.name = participantName;
 	participant.controlPending = false;
@@ -743,22 +764,28 @@ HRESULT RDSServerSessionController::openParticipant(
 		});
 	}
 	if (SUCCEEDED(result) && !participant.stream)
+	{
+		*operation = L"Allocate RDP transport stream";
 		result = E_OUTOFMEMORY;
+	}
 	if (SUCCEEDED(result))
 	{
 		if (loopback)
 		{
+			*operation = L"Start local RDP bridge";
 			participant.bridge = std::make_unique<RDSLoopbackBridge>();
 			result = participant.bridge->connect(participant.stream.Get(), localAddress, localPort);
 		}
 		else
 		{
+			*operation = L"Start direct RDP transport";
 			result = m_sharing.connectUsingTransportStream(
 				participant.stream.Get(), participant.name, participant.name);
 		}
 	}
 	if (SUCCEEDED(result))
 	{
+		*operation = L"Send RDP invitation to the relay";
 		const int sendResult = connection->sendInvitation(sessionId, invitation);
 		if (sendResult != ERROR_SUCCESS)
 			result = HRESULT_FROM_WIN32(sendResult);
@@ -1189,16 +1216,21 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		const bool deviceAccess = transport.deviceAccess;
 		auto session = std::move(transport.session);
 		m_pendingTransports.erase(pending);
-		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness, loopback);
+		const wchar_t *operation = nullptr;
+		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness, loopback, &operation);
 		if (FAILED(result))
 		{
-			m_connection->closeSession(sessionId);
+			*status = RdpFailure(operation, result);
 			if (IsMissingRdpComponent(result))
-				*status = SessionUiText(GetModuleHandleW(nullptr), IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable.");
-			else if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
-				*status = L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again.";
-			else
-				*status = ParticipantName(sessionId) + L" [Transport Failed] RDP startup failed; session closed.";
+			{
+				*status += L" " + SessionUiText(GetModuleHandleW(nullptr), IDS_SESSION_RDP_COMPONENT_MISSING,
+					L"Windows RDP Sharing is unavailable.");
+			}
+			else if (!loopback && result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+			{
+				*status += L" Direct RDP is unavailable. Choose Loopback in the Session menu.";
+			}
+			m_connection->closeSession(sessionId);
 			return S_OK;
 		}
 		m_participants.at(sessionId).peerFingerprint = fingerprint;
@@ -2684,14 +2716,18 @@ HRESULT RDSServerSessionController::updateControlLease(
 				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
 				return result;
 			}
-			if (participant.second.bridge && FAILED(participant.second.bridge->result()))
+			if (participant.second.bridge)
 			{
-				const RDSRelaySessionId sessionId = participant.first;
-				m_connection->closeSession(sessionId);
-				onParticipantDisconnected(sessionId);
-				*status = ParticipantName(sessionId) + L" [Loopback Failed] Local RDP bridge closed.";
-				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
-				return S_OK;
+				const HRESULT result = participant.second.bridge->result();
+				if (FAILED(result))
+				{
+					const RDSRelaySessionId sessionId = participant.first;
+					*status = RdpFailure(L"Local RDP bridge closed", result);
+					m_connection->closeSession(sessionId);
+					onParticipantDisconnected(sessionId);
+					*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
+					return S_OK;
+				}
 			}
 			if (participant.second.readiness.hasExpired(now))
 			{

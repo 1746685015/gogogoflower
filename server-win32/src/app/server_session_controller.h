@@ -186,7 +186,8 @@ private:
 		const RDSRelaySessionId &sessionId,
 		std::unique_ptr<RDSKcpUdpSession> kcpSession,
 		const RDSTransportReadiness &readiness,
-		bool loopback);
+		bool loopback,
+		const wchar_t **operation);
 	HRESULT beginKeyExchange(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,

@@ -9,6 +9,7 @@
 #include "rdp/rdp_sharing_probe.h"
 
 #include <windows.h>
+#include <VersionHelpers.h>
 #include <rdpencomapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -379,11 +380,14 @@ HRESULT RDSSharingProbe::open()
 		return S_OK;
 
 	const RDSScopedDisplayDpi displayDpi;
-	// Keep native 32-bit color depth so Windows 10/11 can engage modern RDP8 GFX / ClearCodec /
-	// AVC H.264 encoding instead of falling back to heavy legacy 16-bit RLE bitmaps.
-	(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
-	ConfigureHighRefreshSessionProperties(m_session.Get());
-	(void)ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
+	// Use the system defaults on older RDP Sharing implementations.
+	m_capturePacingSupported = IsWindows10OrGreater() != FALSE;
+	if (m_capturePacingSupported)
+	{
+		(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
+		ConfigureHighRefreshSessionProperties(m_session.Get());
+		(void)ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
+	}
 	const HRESULT result = m_session->Open();
 	if (SUCCEEDED(result))
 	{
@@ -392,11 +396,14 @@ HRESULT RDSSharingProbe::open()
 		// modes; only suppress animations when the viewer explicitly selects Fast (weak-network) mode.
 		if (m_qualityMode == RDSDisplayQualityMode::Fast)
 			suppressWindowAnimations();
-		const HRESULT pacingResult = ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
-		if (SUCCEEDED(pacingResult))
-			m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
-		else if (IsCapturePacingUnsupportedResult(pacingResult))
-			m_capturePacingSupported = false;
+		if (m_capturePacingSupported)
+		{
+			const HRESULT pacingResult = ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
+			if (SUCCEEDED(pacingResult))
+				m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
+			else if (IsCapturePacingUnsupportedResult(pacingResult))
+				m_capturePacingSupported = false;
+		}
 	}
 	return result;
 }
