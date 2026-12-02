@@ -33,6 +33,7 @@ namespace remote
 namespace
 {
 constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 8;
+constexpr long LEGACY_CAPTURE_INTERVAL_MS = 33;
 constexpr long DEFAULT_HOST_COLOR_DEPTH = 32;
 // Standard Win32 OCR_* cursor IDs (session-memory only; SPI_SETCURSORS restores all from user scheme).
 constexpr std::array<DWORD, 13> HOST_SYSTEM_CURSOR_IDS = {
@@ -349,6 +350,7 @@ RDSSharingProbe::RDSSharingProbe()
 	, m_sharedDisplayDevice()
 	, m_isOpen(false)
 	, m_qualityMode(RDSDisplayQualityMode::Crisp)
+	, m_minimumCaptureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
 	, m_captureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
 	, m_capturePacingSupported(true)
 	, m_lastCapturePressure()
@@ -380,9 +382,13 @@ HRESULT RDSSharingProbe::open()
 		return S_OK;
 
 	const RDSScopedDisplayDpi displayDpi;
-	// Use the system defaults on older RDP Sharing implementations.
-	m_capturePacingSupported = IsWindows10OrGreater() != FALSE;
-	if (m_capturePacingSupported)
+	// Let legacy RDP Sharing open with the system defaults. Apply pacing later,
+	// when a viewer deliberately selects a mode or the send queue grows.
+	const bool modernCapture = IsWindows10OrGreater() != FALSE;
+	m_minimumCaptureIntervalMs = modernCapture ? DEFAULT_CAPTURE_INTERVAL_MS : LEGACY_CAPTURE_INTERVAL_MS;
+	m_captureIntervalMs = m_minimumCaptureIntervalMs;
+	m_capturePacingSupported = true;
+	if (modernCapture)
 	{
 		(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
 		ConfigureHighRefreshSessionProperties(m_session.Get());
@@ -396,14 +402,8 @@ HRESULT RDSSharingProbe::open()
 		// modes; only suppress animations when the viewer explicitly selects Fast (weak-network) mode.
 		if (m_qualityMode == RDSDisplayQualityMode::Fast)
 			suppressWindowAnimations();
-		if (m_capturePacingSupported)
-		{
-			const HRESULT pacingResult = ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
-			if (SUCCEEDED(pacingResult))
-				m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
-			else if (IsCapturePacingUnsupportedResult(pacingResult))
-				m_capturePacingSupported = false;
-		}
+		if (modernCapture)
+			(void)applyCaptureInterval(DEFAULT_CAPTURE_INTERVAL_MS);
 	}
 	return result;
 }
@@ -763,7 +763,8 @@ void RDSSharingProbe::resetDisplayOptionsAttendee()
 	m_hasSentHostCursor = false;
 	(void)setHostCursorHidden(false);
 	(void)setWallpaperHidden(false);
-	(void)setDisplayQualityMode(RDSDisplayQualityMode::Crisp);
+	if (setDisplayQualityMode(RDSDisplayQualityMode::Crisp) != S_OK)
+		restoreWindowAnimations();
 }
 
 void RDSSharingProbe::suppressWindowAnimations()
@@ -944,25 +945,38 @@ bool RDSSharingProbe::isHostCursorHidden() const
 	return m_hostCursorHidden;
 }
 
-HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
+HRESULT RDSSharingProbe::applyCaptureInterval(long intervalMs)
 {
-	m_qualityMode = mode;
-	m_lastCapturePressure = {};
-	if (!m_isOpen || !m_session)
-		return S_OK;
-	if (mode == RDSDisplayQualityMode::Fast)
-		suppressWindowAnimations();
-	else
-		restoreWindowAnimations();
-	const long targetInterval = PacingProfileForMode(mode).baseMs;
 	if (!m_capturePacingSupported)
 		return S_FALSE;
-	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), targetInterval);
-	if (SUCCEEDED(result))
-		m_captureIntervalMs = targetInterval;
-	else if (IsCapturePacingUnsupportedResult(result))
+	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), intervalMs);
+	if (result == S_OK)
+		m_captureIntervalMs = intervalMs;
+	else if (m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS || result == S_FALSE
+		|| IsCapturePacingUnsupportedResult(result) || result == E_ACCESSDENIED)
 		m_capturePacingSupported = false;
 	return result;
+}
+
+HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
+{
+	if (m_isOpen && m_session)
+	{
+		const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode).baseMs);
+		if (intervalMs != m_captureIntervalMs)
+		{
+			const HRESULT result = applyCaptureInterval(intervalMs);
+			if (result != S_OK)
+				return result;
+		}
+		if (mode == RDSDisplayQualityMode::Fast)
+			suppressWindowAnimations();
+		else
+			restoreWindowAnimations();
+	}
+	m_qualityMode = mode;
+	m_lastCapturePressure = {};
+	return S_OK;
 }
 
 RDSDisplayQualityMode RDSSharingProbe::displayQualityMode() const
@@ -1025,6 +1039,7 @@ void RDSSharingProbe::close()
 		m_session->Close();
 	m_isOpen = false;
 	m_qualityMode = RDSDisplayQualityMode::Crisp;
+	m_minimumCaptureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
 	m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
 	m_capturePacingSupported = true;
 	m_lastCapturePressure = {};
@@ -1036,12 +1051,13 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 {
 	if (!m_isOpen || !m_capturePacingSupported)
 		return S_FALSE;
-	const RDSCapturePacingProfile profile = PacingProfileForMode(m_qualityMode);
-	// Keep Crisp mode capturing through full 200ms DWM window minimize/maximize animation bursts
-	// before gently stepping down only on sustained network backlog.
-	const std::uint64_t moderateThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 200U : 110U;
-	const std::uint64_t heavyThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 360U : 240U;
-	const std::uint64_t severeThreshold = m_qualityMode == RDSDisplayQualityMode::Crisp ? 550U : 420U;
+	const bool crisp = m_qualityMode == RDSDisplayQualityMode::Crisp;
+	const bool legacyCapture = m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS;
+	const auto profile = PacingProfileForMode(legacyCapture && crisp ? RDSDisplayQualityMode::Balanced : m_qualityMode);
+	const bool fastCapture = crisp && !legacyCapture;
+	const std::uint64_t moderateThreshold = fastCapture ? 200U : 110U;
+	const std::uint64_t heavyThreshold = fastCapture ? 360U : 240U;
+	const std::uint64_t severeThreshold = fastCapture ? 550U : 420U;
 	long interval = profile.baseMs;
 	if (queuedMilliseconds >= severeThreshold)
 		interval = profile.severeMs;
@@ -1058,13 +1074,7 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 		return S_FALSE;
 	}
 
-	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), interval);
-	if (SUCCEEDED(result))
-		m_captureIntervalMs = interval;
-	else if (m_captureIntervalMs == profile.baseMs
-		&& IsCapturePacingUnsupportedResult(result))
-		m_capturePacingSupported = false;
-	return result;
+	return applyCaptureInterval(interval);
 }
 
 void RDSSharingProbe::syncHostCursorShape()

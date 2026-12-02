@@ -147,6 +147,7 @@ private:
 	std::chrono::steady_clock::time_point m_remoteWallpaperDeadline{};
 	long m_displayQualityLevel = 32;
 	bool m_displayQualityPending = false;
+	bool m_displayQualityRejected = false;
 	std::chrono::steady_clock::time_point m_displayQualityDeadline{};
 	std::chrono::steady_clock::time_point m_hostCursorSyncRetryAt{};
 	unsigned int m_hostCursorSyncAttempts = 0;

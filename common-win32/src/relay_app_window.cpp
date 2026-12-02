@@ -1727,7 +1727,7 @@ void RDSRelayAppWindow::updateViewerOptionControls()
 		ShowWindow(m_qualityButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
 		EnableWindow(m_qualityButton, available);
 		const long bpp = m_controller->viewerColorDepth();
-		const wchar_t *label = bpp <= 16 ? L"模式:流畅" : (bpp <= 24 ? L"模式:均衡" : L"模式:高刷");
+		const wchar_t *label = bpp <= 16 ? L"模式:流畅" : (bpp <= 24 ? L"模式:均衡" : L"模式:清晰");
 		setTextIfChanged(m_qualityButton, label);
 	}
 	if (m_wallpaperButton != nullptr)
@@ -1747,7 +1747,7 @@ void RDSRelayAppWindow::updateViewerOptionControls()
 		const RDSViewerCursorMode mode = m_controller->cursorMode();
 		const wchar_t *label = mode == RDSViewerCursorMode::DotCursorMode
 			? L"光标:圆点"
-			: L"光标:丝滑";
+			: (mode == RDSViewerCursorMode::StandardCursorMode ? L"光标:标准" : L"光标:跟随");
 		setTextIfChanged(m_cursorButton, label);
 	}
 }

@@ -85,10 +85,13 @@ private:
 	HRESULT setAttendeeControlLevel(const std::wstring &attendeeName,
 		CTRL_LEVEL controlLevel, bool updateChannelAccess, int *changedAttendees);
 
+	HRESULT applyCaptureInterval(long intervalMs);
+
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
 	RDSDisplayQualityMode m_qualityMode;
+	long m_minimumCaptureIntervalMs;
 	long m_captureIntervalMs;
 	bool m_capturePacingSupported;
 	std::chrono::steady_clock::time_point m_lastCapturePressure;

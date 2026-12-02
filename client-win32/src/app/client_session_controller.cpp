@@ -1150,6 +1150,12 @@ HRESULT RDSClientSessionController::updateControlLease(
 		*status = L"对方未响应壁纸切换，请确认被控端已更新到最新版本。";
 		return S_OK;
 	}
+	if (std::exchange(m_displayQualityRejected, false))
+	{
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = L"被控端未应用显示模式，继续使用当前模式。";
+		return S_OK;
+	}
 	if (m_displayQualityPending
 		&& m_displayQualityDeadline != std::chrono::steady_clock::time_point()
 		&& now >= m_displayQualityDeadline)
@@ -1491,6 +1497,7 @@ void RDSClientSessionController::resetDisplayOptionState()
 	m_remoteWallpaperDeadline = {};
 	m_displayQualityLevel = 32;
 	m_displayQualityPending = false;
+	m_displayQualityRejected = false;
 	m_displayQualityDeadline = {};
 	m_hostCursorSyncRetryAt = {};
 	m_hostCursorSyncAttempts = 0;
@@ -1583,11 +1590,13 @@ void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 		|| operation == RDSDisplayOptionOperation::QualityBalancedDisplayOption
 		|| operation == RDSDisplayOptionOperation::QualityCrispDisplayOption)
 	{
-		m_displayQualityPending = false;
-		m_displayQualityDeadline = {};
-		m_displayQualityLevel = operation == RDSDisplayOptionOperation::QualityFastDisplayOption
+		const long activeLevel = operation == RDSDisplayOptionOperation::QualityFastDisplayOption
 			? 16
 			: (operation == RDSDisplayOptionOperation::QualityCrispDisplayOption ? 32 : 24);
+		m_displayQualityRejected = m_displayQualityPending && activeLevel == m_displayQualityLevel;
+		m_displayQualityPending = false;
+		m_displayQualityDeadline = {};
+		m_displayQualityLevel = activeLevel;
 	}
 	notifyViewerOptionsState();
 }
@@ -1742,11 +1751,8 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		}
 		else
 		{
-			*status = next == 16
-				? L"已请求切换为流畅模式（20 fps 弱网省流，关闭窗口动画以降低带宽占用）。"
-				: (next == 24
-					? L"已请求切换为均衡模式（30 fps 省流均衡，保留窗口缩放动画）。"
-					: L"已请求切换为高刷模式（60 fps 原画动效 + 32 位 AVC/硬件加速 + 完整窗口缩放动画）。");
+			const wchar_t *mode = next == 16 ? L"流畅" : (next == 24 ? L"均衡" : L"清晰");
+			*status = std::wstring(L"等待被控端确认切换为") + mode + L"模式。";
 		}
 		notifyViewerOptionsState();
 		return result;
@@ -1784,16 +1790,21 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		if (!supportsApplicationAction(action))
 			return E_PENDING;
 		const RDSViewerCursorMode current = m_viewer.cursorMode();
-		const RDSViewerCursorMode next = current == RDSViewerCursorMode::HiddenLocalCursorMode
-			? RDSViewerCursorMode::DotCursorMode
-			: RDSViewerCursorMode::HiddenLocalCursorMode;
+		RDSViewerCursorMode next = RDSViewerCursorMode::HiddenLocalCursorMode;
+		if (current == RDSViewerCursorMode::HiddenLocalCursorMode)
+			next = RDSViewerCursorMode::DotCursorMode;
+		else if (current == RDSViewerCursorMode::DotCursorMode)
+			next = RDSViewerCursorMode::StandardCursorMode;
 		m_viewer.setCursorMode(next);
 		syncHostCursorVisibility(true);
 		m_viewer.focusViewer();
 		notifyViewerOptionsState();
-		*status = next == RDSViewerCursorMode::HiddenLocalCursorMode
-			? L"已切换为极速丝滑单光标（默认：隐藏被控端重复箭头，主控端原生高刷 0 延迟跟随）。"
-			: L"已切换为极简小圆点单光标（隐藏被控端箭头，仅保留 0 延迟小圆点）。";
+		if (next == RDSViewerCursorMode::StandardCursorMode)
+			*status = L"已切换为标准 RDP 光标。";
+		else if (next == RDSViewerCursorMode::DotCursorMode)
+			*status = L"已切换为本地圆点光标。";
+		else
+			*status = L"已切换为本地跟随光标。";
 		return S_OK;
 	}
 	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
