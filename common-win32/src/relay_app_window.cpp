@@ -2226,6 +2226,13 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 			m_connectionIssue = L"无法连接中继，请检查网络、中继地址和 TCP 端口。";
 		else if (event.stage == RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage)
 			m_connectionIssue = L"中继 TLS 握手失败，请检查服务器证书、客户端信任配置和系统时间。";
+		else if (m_role == RDSRelayRole::ServerRelayRole && !m_deviceAccessToken.empty()
+			&& event.stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
+			&& event.errorCode == ERROR_GEN_FAILURE)
+		{
+			m_connectionIssue = SessionUiText(m_instance, IDS_SESSION_DEVICE_IDENTITY_FAILED,
+				L"Windows device identity could not sign in. Check the host console for the Windows error.");
+		}
 		else if (event.stage == RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage)
 			m_connectionIssue = L"设备配对失败，请核对识别码，并确认对方已上线。";
 	}

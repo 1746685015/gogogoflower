@@ -1410,15 +1410,28 @@ int RDSRelayConnection::RDSRelayConnectionData::sendPairingCredential(
 			const std::string proof = "rds/device-register/v3/" + registerChallenge + "/"
 				+ utf8Token + "/" + std::to_string(frame.requestId);
 			ClearSensitiveUtf8String(&registerChallenge);
-			if (LoadDeviceIdentityPublicKey(&publicKey) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
-				|| SignDeviceIdentity(
-					reinterpret_cast<const std::uint8_t *>(proof.data()),
-					proof.size(),
-					&signature) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+			const auto loaded = LoadDeviceIdentityPublicKey(&publicKey);
+			std::uint32_t signingStatus = 0;
+			const auto signedProof = loaded == RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+				? SignDeviceIdentity(reinterpret_cast<const std::uint8_t *>(proof.data()), proof.size(),
+					&signature, &signingStatus)
+				: loaded;
+			if (signedProof != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
 			{
 				SecureZeroMemory(publicKey.data(), publicKey.size());
 				SecureZeroMemory(signature.data(), signature.size());
-				SecureZeroMemory(utf8Token.data(), utf8Token.size());
+				ClearSensitiveUtf8String(&utf8Token);
+				std::wostringstream message;
+				if (loaded != RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
+					message << L"Cannot load the Windows device identity public key for registration.";
+				else if (signingStatus == ERROR_SUCCESS)
+					message << L"Cannot prepare the Windows device identity key or digest for signing.";
+				else
+				{
+					message << L"Cannot sign the device registration challenge. Windows status=0x"
+						<< std::hex << std::setw(8) << std::setfill(L'0') << signingStatus;
+				}
+				notify(RDSRelayEventType::StatusRelayEventType, message.str());
 				return ERROR_GEN_FAILURE;
 			}
 			payloadText = std::string("{\"DeviceCode\":\"") + utf8Token

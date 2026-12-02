@@ -287,8 +287,19 @@ RDSDeviceIdentityResult SignDeviceIdentity(
 	std::size_t length,
 	RDSDeviceIdentitySignature *signature)
 {
-	if (signature == nullptr)
+	std::uint32_t platformStatus = 0;
+	return SignDeviceIdentity(data, length, signature, &platformStatus);
+}
+
+RDSDeviceIdentityResult SignDeviceIdentity(
+	const std::uint8_t *data,
+	std::size_t length,
+	RDSDeviceIdentitySignature *signature,
+	std::uint32_t *platformStatus)
+{
+	if (signature == nullptr || platformStatus == nullptr)
 		return RDSDeviceIdentityResult::InvalidArgumentDeviceIdentityResult;
+	*platformStatus = ERROR_SUCCESS;
 	RDSSha256Digest digest{};
 	const RDSDeviceIdentityResult hashResult = HashIdentityData(
 		data,
@@ -307,6 +318,7 @@ RDSDeviceIdentityResult SignDeviceIdentity(
 		return openResult;
 	}
 	DWORD signatureSize = 0;
+	// The application's Microsoft Software KSP key uses unpadded ECDSA.
 	const SECURITY_STATUS status = NCryptSignHash(
 		key.value,
 		nullptr,
@@ -315,10 +327,12 @@ RDSDeviceIdentityResult SignDeviceIdentity(
 		signature->data(),
 		static_cast<DWORD>(signature->size()),
 		&signatureSize,
-		NCRYPT_SILENT_FLAG);
+		0);
 	SecureZeroMemory(digest.data(), digest.size());
 	if (status != ERROR_SUCCESS || signatureSize != signature->size())
 	{
+		*platformStatus = status == ERROR_SUCCESS ? static_cast<std::uint32_t>(NTE_BAD_LEN)
+			: static_cast<std::uint32_t>(status);
 		SecureZeroMemory(signature->data(), signature->size());
 		return RDSDeviceIdentityResult::CryptoProviderDeviceIdentityResult;
 	}

@@ -39,6 +39,11 @@ RDSDeviceIdentityResult SignDeviceIdentity(
 	const std::uint8_t *data,
 	std::size_t length,
 	RDSDeviceIdentitySignature *signature);
+RDSDeviceIdentityResult SignDeviceIdentity(
+	const std::uint8_t *data,
+	std::size_t length,
+	RDSDeviceIdentitySignature *signature,
+	std::uint32_t *platformStatus);
 RDSDeviceIdentityResult VerifyDeviceIdentity(
 	const RDSDeviceIdentityPublicKey &publicKey,
 	const std::uint8_t *data,

@@ -46,6 +46,7 @@ BEGIN
 	IDS_SESSION_BACKUP_STORAGE_FAILED "无法保存备份接收目录。"
 	IDS_SESSION_BACKUP_RECEIVE "确认备份保存位置"
 	IDS_SESSION_BACKUP_SOURCE "选择备份源目录"
+	IDS_SESSION_DEVICE_IDENTITY_FAILED "Windows 设备身份签名失败，请在被控控制台查看错误。"
 	IDS_SESSION_RDP_COMPONENT_MISSING "系统的远程桌面共享组件不可用。请检查 RDP Sharing、远程协助及系统组件，或改用远程文件模式。"
 	IDS_SESSION_BACKUP_USE_STORAGE "使用此位置保存备份？同名文件会保留。选择「否」可手动选择。"
 END

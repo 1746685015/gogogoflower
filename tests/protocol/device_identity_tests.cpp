@@ -31,15 +31,18 @@ int main()
 		0x01U, 0x23U, 0x45U, 0x67U, 0x89U, 0xABU, 0xCDU, 0xEFU
 	};
 	remote::RDSDeviceIdentitySignature signature{};
-	if (remote::SignDeviceIdentity(binding.data(), binding.size(), &signature)
+	std::uint32_t platformStatus = 1;
+	if (remote::SignDeviceIdentity(binding.data(), binding.size(), &signature, &platformStatus)
 			!= remote::RDSDeviceIdentityResult::SuccessDeviceIdentityResult
+		|| platformStatus != 0
 		|| remote::VerifyDeviceIdentity(
 			firstPublicKey,
 			binding.data(),
 			binding.size(),
 			signature) != remote::RDSDeviceIdentityResult::SuccessDeviceIdentityResult)
 	{
-		std::cerr << "Device identity signature verification failed.\n";
+		std::cerr << "Device identity signing or verification failed. Windows status=0x"
+			<< std::hex << platformStatus << '\n';
 		return 2;
 	}
 
