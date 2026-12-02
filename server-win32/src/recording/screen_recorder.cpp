@@ -36,6 +36,12 @@ std::wstring ParentDirectory(const std::wstring &path)
 	return path.substr(0, separator);
 }
 
+HRESULT CaptureFailure()
+{
+	const DWORD error = GetLastError();
+	return error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
 HRESULT AviResult(HRESULT result)
 {
 	return result == AVIERR_OK ? S_OK : result;
@@ -144,13 +150,17 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 			nullptr,
 			0);
 		if (bitmap == nullptr || pixels == nullptr)
-			result = HRESULT_FROM_WIN32(GetLastError());
+			result = CaptureFailure();
 	}
 	if (SUCCEEDED(result))
+	{
 		previousBitmap = SelectObject(memory, bitmap);
-	SignalStart(data, result);
-	if (SUCCEEDED(result))
-		data->recording.store(true);
+		if (previousBitmap == nullptr || previousBitmap == HGDI_ERROR)
+			result = CaptureFailure();
+	}
+	// Publish startup only after the first complete frame has reached the AVI stream.
+	if (FAILED(result))
+		SignalStart(data, result);
 
 	LONG frameIndex = 0;
 	const std::chrono::milliseconds frameInterval(
@@ -170,7 +180,7 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 			else if (available.QuadPart < frameBytes64 * data->framesPerSecond * 5U)
 				result = HRESULT_FROM_WIN32(ERROR_DISK_FULL);
 		}
-		if (SUCCEEDED(result) && !BitBlt(
+		if (SUCCEEDED(result) && (!BitBlt(
 			memory,
 			0,
 			0,
@@ -179,8 +189,8 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 			screen,
 			data->bounds.left,
 			data->bounds.top,
-			SRCCOPY | CAPTUREBLT))
-			result = HRESULT_FROM_WIN32(GetLastError());
+			SRCCOPY | CAPTUREBLT) || !GdiFlush()))
+			result = CaptureFailure();
 		if (SUCCEEDED(result))
 		{
 			result = AviResult(AVIStreamWrite(
@@ -193,14 +203,20 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 				nullptr,
 				nullptr));
 		}
+		if (frameIndex == 0)
+		{
+			data->recording.store(SUCCEEDED(result));
+			SignalStart(data, result);
+		}
+		if (FAILED(result))
+			break;
 		++frameIndex;
 		nextFrame += frameInterval;
-		std::this_thread::sleep_until(nextFrame);
+		std::unique_lock<std::mutex> lock(data->startMutex);
+		data->startCondition.wait_until(lock, nextFrame, [data]() { return data->stopRequested.load(); });
 	}
 
-	data->recording.store(false);
-	data->finalResult.store(result);
-	if (previousBitmap != nullptr)
+	if (previousBitmap != nullptr && previousBitmap != HGDI_ERROR)
 		SelectObject(memory, previousBitmap);
 	if (bitmap != nullptr)
 		DeleteObject(bitmap);
@@ -213,6 +229,8 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 	if (aviFile != nullptr)
 		AVIFileRelease(aviFile);
 	AVIFileExit();
+	data->finalResult.store(result);
+	data->recording.store(false);
 }
 }
 
@@ -274,8 +292,7 @@ HRESULT RDSScreenRecorder::start(
 		[this]() { return m_data->startReady; }))
 	{
 		lock.unlock();
-		m_data->stopRequested.store(true);
-		m_data->worker.join();
+		stop();
 		return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	}
 	const HRESULT result = m_data->startResult;
@@ -287,7 +304,11 @@ HRESULT RDSScreenRecorder::start(
 
 HRESULT RDSScreenRecorder::stop()
 {
-	m_data->stopRequested.store(true);
+	{
+		std::lock_guard<std::mutex> lock(m_data->startMutex);
+		m_data->stopRequested.store(true);
+	}
+	m_data->startCondition.notify_all();
 	if (m_data->worker.joinable())
 		m_data->worker.join();
 	return m_data->finalResult.load();

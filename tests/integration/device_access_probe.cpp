@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "app/client_session_controller.h"
 #include "app/server_session_controller.h"
@@ -226,10 +227,42 @@ bool MatchesSharedDesktop(HWND overlay)
 		&& !IsRectEmpty(&desktop) && GetWindowRect(overlay, &bounds) && EqualRect(&desktop, &bounds);
 }
 
+bool ToolbarFits(HWND viewer)
+{
+	RECT area{};
+	if (!GetClientRect(viewer, &area))
+		return false;
+	std::vector<RECT> placed;
+	for (HWND button = FindWindowExW(viewer, nullptr, L"BUTTON", nullptr); button != nullptr;
+		button = FindWindowExW(viewer, button, L"BUTTON", nullptr))
+	{
+		if (!IsWindowVisible(button))
+			continue;
+		RECT bounds{};
+		GetWindowRect(button, &bounds);
+		MapWindowPoints(nullptr, viewer, reinterpret_cast<POINT *>(&bounds), 2);
+		if (bounds.left < 0 || bounds.right > area.right || bounds.top < 0 || bounds.bottom > area.bottom)
+			return false;
+		for (const auto &previous : placed)
+		{
+			RECT overlap{};
+			if (IntersectRect(&overlap, &previous, &bounds))
+				return false;
+		}
+		placed.push_back(bounds);
+	}
+	return placed.size() >= 5;
+}
+
 bool PresentWhiteboard(RDSAccessClient &client)
 {
 	const auto clear = remote::RDSApplicationAction::ClearWhiteboardApplicationAction;
 	const HWND viewer = GetAncestor(client.controller.viewerSurface(), GA_ROOT);
+	ShowWindow(viewer, SW_SHOWNOACTIVATE);
+	const HWND fullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"进入全屏");
+	if (fullscreen == nullptr || GetMenu(viewer) == nullptr)
+		return false;
+	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(fullscreen), BN_CLICKED), reinterpret_cast<LPARAM>(fullscreen));
 	const HWND whiteboard = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
 	if (viewer == nullptr || GetMenu(viewer) != nullptr || whiteboard == nullptr
 		|| !IsWindowEnabled(whiteboard) || !KillTimer(viewer, 1))
@@ -291,7 +324,8 @@ bool PresentWhiteboard(RDSAccessClient &client)
 	if (exitFullscreen == nullptr)
 		return false;
 	SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(exitFullscreen), BN_CLICKED), reinterpret_cast<LPARAM>(exitFullscreen));
-	if (GetMenu(viewer) == nullptr || !client.controller.supportsApplicationAction(clear))
+	SetWindowPos(viewer, nullptr, 0, 0, 620, 480, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+	if (GetMenu(viewer) == nullptr || !ToolbarFits(viewer) || !client.controller.supportsApplicationAction(clear))
 	{
 		std::cerr << "Leaving full screen closed the whiteboard or failed to restore the window.\n";
 		return false;
@@ -408,11 +442,9 @@ bool RunAccessFixture(HINSTANCE instance, std::uint16_t port, bool persistent, b
 	if (whiteboard)
 	{
 		const HWND viewer = GetAncestor(reconnected.controller.viewerSurface(), GA_ROOT);
-		const HWND exitFullscreen = FindWindowExW(viewer, nullptr, L"BUTTON", L"退出全屏");
-		if (viewer == nullptr || exitFullscreen == nullptr)
+		if (viewer == nullptr || GetMenu(viewer) == nullptr)
 			return false;
-		SendMessageW(viewer, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(exitFullscreen), BN_CLICKED),
-			reinterpret_cast<LPARAM>(exitFullscreen));
+		ShowWindow(viewer, SW_SHOWNOACTIVATE);
 		const HWND release = FindWindowExW(viewer, nullptr, L"BUTTON", L"释放控制");
 		const HWND button = FindWindowExW(viewer, nullptr, L"BUTTON", L"白板");
 		if (release == nullptr || button == nullptr || !IsWindowVisible(release) || !IsWindowEnabled(button)

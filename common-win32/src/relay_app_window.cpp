@@ -23,6 +23,7 @@
 #include <cwchar>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +39,7 @@
 #include "remote/process_privilege.h"
 #include "remote/session_ui_text.h"
 #include "remote/shell_path.h"
+#include "remote/scoped_display_dpi.h"
 #include "remote/trusted_device_store.h"
 
 namespace
@@ -294,7 +296,6 @@ RDSRelayAppWindow::RDSRelayAppWindow(
 	, m_dpi(96)
 	, m_connection(this)
 	, m_controller(controller)
-	, m_recordingActive(false)
 	, m_autoConnect(autoConnect)
 	, m_backendPolicy(RDSRdpBackendPolicy::AutomaticRdpBackendPolicy)
 	, m_isElevated(false)
@@ -447,6 +448,9 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 	if (instance == nullptr || !LoadRdpBackendPolicy(&m_backendPolicy))
 		return ERROR_INVALID_PARAMETER;
 	m_instance = instance;
+	std::optional<RDSScopedDisplayDpi> displayDpi;
+	if (isManagedViewer() || m_fileOnly)
+		displayDpi.emplace();
 
 	WNDCLASSEXW windowClass = {};
 	windowClass.cbSize = sizeof(windowClass);
@@ -481,12 +485,7 @@ int RDSRelayAppWindow::init(HINSTANCE instance, int showCommand)
 		return static_cast<int>(GetLastError());
 	m_privilegeStatusKnown = QueryProcessElevation(&m_isElevated) == ERROR_SUCCESS;
 
-	HDC deviceContext = GetDC(m_window);
-	if (deviceContext != nullptr)
-	{
-		m_dpi = GetDeviceCaps(deviceContext, LOGPIXELSX);
-		ReleaseDC(m_window, deviceContext);
-	}
+	m_dpi = DisplayDpiForWindow(m_window);
 	if (m_uiFont != nullptr)
 		DeleteObject(m_uiFont);
 	m_uiFont = CreateUiFont(m_dpi);
@@ -808,6 +807,8 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		return 0;
 	}
 	case WM_SIZE:
+		if (wordParameter == SIZE_MINIMIZED)
+			return 0;
 		layoutControls(LOWORD(longParameter), HIWORD(longParameter));
 		if (wordParameter != SIZE_MINIMIZED && m_enterFullscreenOnRestore)
 		{
@@ -839,8 +840,20 @@ LRESULT RDSRelayAppWindow::handleMessage(
 	case WM_DPICHANGED:
 	{
 		const int updatedDpi = HIWORD(wordParameter);
-		if (updatedDpi > 0)
+		if (updatedDpi > 0 && updatedDpi != m_dpi)
+		{
 			m_dpi = updatedDpi;
+			if (const HFONT font = CreateUiFont(m_dpi))
+			{
+				for (HWND child = GetWindow(m_window, GW_CHILD); child != nullptr; child = GetWindow(child, GW_HWNDNEXT))
+					ApplyFont(child, font);
+				if (m_uiFont != nullptr)
+					DeleteObject(m_uiFont);
+				m_uiFont = font;
+			}
+			if (m_remoteFiles)
+				m_remoteFiles->setDpi(m_dpi);
+		}
 		const RECT *suggested = reinterpret_cast<const RECT *>(longParameter);
 		if (suggested != nullptr && !m_fullscreen)
 		{
@@ -1443,79 +1456,8 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 		const int pad = scaled(8);
 		const int gap = scaled(6);
 		const int barHeight = scaled(26);
-		const int topY = scaled(6);
 		const int statusHeight = scaled(20);
-		int leftX = pad;
-		if (m_controlButton != nullptr)
-		{
-			const int w = scaled(84);
-			MoveWindow(m_controlButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_quickFileButton != nullptr)
-		{
-			const int w = scaled(56);
-			MoveWindow(m_quickFileButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_quickDisplayButton != nullptr)
-		{
-			const int w = scaled(46);
-			MoveWindow(m_quickDisplayButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_quickTerminalButton != nullptr)
-		{
-			const int w = scaled(46);
-			MoveWindow(m_quickTerminalButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_qualityButton != nullptr)
-		{
-			const int w = scaled(76);
-			MoveWindow(m_qualityButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_wallpaperButton != nullptr)
-		{
-			const int w = scaled(66);
-			MoveWindow(m_wallpaperButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_cursorButton != nullptr)
-		{
-			const int w = scaled(78);
-			MoveWindow(m_cursorButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_whiteboardButton != nullptr)
-		{
-			const int w = scaled(62);
-			MoveWindow(m_whiteboardButton, leftX, topY, w, barHeight, TRUE);
-			leftX += w + gap;
-		}
-		if (m_clearWhiteboardButton != nullptr)
-		{
-			const int w = scaled(70);
-			MoveWindow(m_clearWhiteboardButton, leftX, topY, w, barHeight, TRUE);
-		}
-
-		int rightX = width - pad;
-		const auto placeRight = [&](HWND control, int w)
-		{
-			if (control == nullptr)
-				return;
-			rightX -= w;
-			MoveWindow(control, (std::max)(pad, rightX), topY, w, barHeight, TRUE);
-			rightX -= gap;
-		};
-		placeRight(m_connectButton, scaled(60));
-		if (m_fullscreenButton != nullptr && m_viewerStreaming)
-			placeRight(m_fullscreenButton, scaled(66));
-		placeRight(m_drawerButton, scaled(76));
-		placeRight(m_detailsButton, scaled(72));
-
-		const int canvasTop = topY + barHeight + scaled(6);
+		const int canvasTop = layoutViewerToolbar(width);
 		const int statusTop = (std::max)(canvasTop, height - scaled(4) - statusHeight);
 		int canvasBottom = statusTop - scaled(4);
 		if (m_drawerExpanded)
@@ -1648,29 +1590,45 @@ void RDSRelayAppWindow::layoutControls(int width, int height)
 		TRUE);
 }
 
+int RDSRelayAppWindow::layoutViewerToolbar(int width)
+{
+	const int pad = scaled(8);
+	const int gap = scaled(6);
+	const int buttonHeight = scaled(26);
+	const int usableWidth = (std::max)(1, width - 2 * pad);
+	int x = pad;
+	int y = scaled(4);
+	struct RDSButtonSlot
+	{
+		HWND control;
+		int width;
+	};
+	const RDSButtonSlot buttons[] = {
+		{m_fullscreenButton, m_fullscreen ? 110 : 76}, {m_controlButton, 88},
+		{m_quickFileButton, 56}, {m_quickDisplayButton, 46}, {m_quickTerminalButton, 46},
+		{m_qualityButton, 80}, {m_wallpaperButton, 70}, {m_cursorButton, 82},
+		{m_whiteboardButton, 80}, {m_clearWhiteboardButton, 72},
+		{m_detailsButton, 76}, {m_drawerButton, 80}, {m_connectButton, 64}
+	};
+	for (const auto &button : buttons)
+	{
+		if (button.control == nullptr || !(GetWindowLongPtrW(button.control, GWL_STYLE) & WS_VISIBLE))
+			continue;
+		const int buttonWidth = (std::min)(usableWidth, scaled(button.width));
+		if (x != pad && x + buttonWidth > pad + usableWidth)
+		{
+			x = pad;
+			y += buttonHeight + gap;
+		}
+		MoveWindow(button.control, x, y, buttonWidth, buttonHeight, TRUE);
+		x += buttonWidth + gap;
+	}
+	return y + buttonHeight + scaled(4);
+}
+
 void RDSRelayAppWindow::layoutFullscreen(int width, int height)
 {
-	const int stripHeight = scaled(34);
-	const int gap = scaled(6);
-	const int btnH = scaled(25);
-	const int btnY = scaled(4);
-	int rightX = width - scaled(8);
-	const auto placeRight = [&](HWND control, int w)
-	{
-		if (control == nullptr)
-			return;
-		rightX -= w;
-		MoveWindow(control, (std::max)(0, rightX), btnY, w, btnH, TRUE);
-		rightX -= gap;
-	};
-	placeRight(m_fullscreenButton, scaled(128));
-	placeRight(m_detailsButton, scaled(76));
-	placeRight(m_cursorButton, scaled(78));
-	placeRight(m_wallpaperButton, scaled(66));
-	placeRight(m_qualityButton, scaled(76));
-	placeRight(m_clearWhiteboardButton, scaled(72));
-	placeRight(m_whiteboardButton, scaled(66));
-	placeRight(m_quickDisplayButton, scaled(50));
+	const int stripHeight = layoutViewerToolbar(width);
 	const int sessionHeight = (std::max)(0, height - stripHeight);
 	MoveWindow(m_sessionHost, 0, stripHeight, width, sessionHeight, TRUE);
 	if (m_controller != nullptr)
@@ -1734,7 +1692,14 @@ void RDSRelayAppWindow::updateWhiteboardControls()
 		&& m_controller->supportsApplicationAction(RDSApplicationAction::ClearWhiteboardApplicationAction);
 	const bool opening = available && m_controller->isWhiteboardOpening();
 	ShowWindow(m_whiteboardButton, m_viewerStreaming ? SW_SHOWNA : SW_HIDE);
+	const bool wasDrawing = (GetWindowLongPtrW(m_clearWhiteboardButton, GWL_STYLE) & WS_VISIBLE) != 0;
 	ShowWindow(m_clearWhiteboardButton, drawing ? SW_SHOWNA : SW_HIDE);
+	if (wasDrawing != drawing)
+	{
+		RECT area{};
+		if (GetClientRect(m_window, &area))
+			layoutControls(area.right, area.bottom);
+	}
 	EnableWindow(m_whiteboardButton, available && !opening);
 	const auto label = opening ? SessionUiText(m_instance, IDS_SESSION_WHITEBOARD_OPENING, L"Opening...")
 		: SessionUiText(m_instance, drawing ? IDS_SESSION_WHITEBOARD_CLOSE : IDS_SESSION_WHITEBOARD,
@@ -1954,6 +1919,7 @@ void RDSRelayAppWindow::toggleConnection()
 
 void RDSRelayAppWindow::connectToRelay()
 {
+	m_connectionIssue.clear();
 	RDSRdpBackendPolicy backendPolicy = m_backendPolicy;
 	if (m_fileOnly)
 	{
@@ -2096,7 +2062,6 @@ void RDSRelayAppWindow::stopRelaySession()
 	}
 	if (wasActive)
 		SetWindowTextW(m_keyEdit, L"");
-	m_recordingActive = false;
 	setConnectionControlsEnabled(true);
 	const bool server = m_role == RDSRelayRole::ServerRelayRole;
 	SetWindowTextW(m_connectButton, server ? L"Register" : L"Connect");
@@ -2251,20 +2216,22 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	appendLog(FormatRelayEvent(event));
 	const bool isClosingStage = event.stage == RDSRelayConnectionStage::ClosingRelayConnectionStage
 		|| event.stage == RDSRelayConnectionStage::ClosedRelayConnectionStage;
-	const std::wstring currentStatus = status();
-	const bool preserveStickyError = isClosingStage
-		&& (currentStatus.find(L"需要更新") != std::wstring::npos
-			|| currentStatus.find(L"归属冲突") != std::wstring::npos
-			|| currentStatus.find(L"版本过旧") != std::wstring::npos);
-	if (event.type == RDSRelayEventType::ErrorRelayEventType
-		&& event.message.find(L"DEVICE_OWNERSHIP_MISMATCH") != std::wstring::npos)
-		setStatus(L"当前 9 位设备码已被其他设备绑定（存在归属冲突）；如需重新分配，请重置本机设备身份。");
-	else if (m_fileOnly && event.errorCode == WSAEPROTONOSUPPORT)
-		setStatus(L"中继或对方客户端需要更新后才能使用远程文件。");
-	else if (!m_deviceAccessToken.empty() && IsNumericDeviceCode(m_deviceAccessToken)
-		&& event.errorCode == WSAEPROTONOSUPPORT)
-		setStatus(L"中继需要更新后才能使用新版 9 位设备码路由。");
-	else if (!preserveStickyError && (!m_fileOnly || !isClosingStage))
+	if (event.type == RDSRelayEventType::ErrorRelayEventType && m_connectionIssue.empty())
+	{
+		if (event.message.find(L"DEVICE_OWNERSHIP_MISMATCH") != std::wstring::npos)
+			m_connectionIssue = L"此识别码与已登记的设备身份不符，请检查两端的设备信息。";
+		else if (event.errorCode == WSAEPROTONOSUPPORT)
+			m_connectionIssue = L"协议版本不兼容，请核对两端和中继的版本。";
+		else if (event.stage == RDSRelayConnectionStage::TcpConnectingRelayConnectionStage)
+			m_connectionIssue = L"无法连接中继，请检查网络、中继地址和 TCP 端口。";
+		else if (event.stage == RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage)
+			m_connectionIssue = L"中继 TLS 握手失败，请检查服务器证书、客户端信任配置和系统时间。";
+		else if (event.stage == RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage)
+			m_connectionIssue = L"设备配对失败，请核对识别码，并确认对方已上线。";
+	}
+	if (!m_connectionIssue.empty() && (isClosingStage || event.type == RDSRelayEventType::ErrorRelayEventType))
+		setStatus(m_connectionIssue);
+	else if (!m_fileOnly || !isClosingStage)
 		setStatus(event.message);
 	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
 	{
@@ -2305,7 +2272,10 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 		{
 			appendLog(HresultMessage(L"RDP session setup", result));
 			if (IsMissingRdpComponent(result))
-				setStatus(SessionUiText(m_instance, IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable."));
+			{
+				m_connectionIssue = SessionUiText(m_instance, IDS_SESSION_RDP_COMPONENT_MISSING, L"Windows RDP Sharing is unavailable.");
+				setStatus(m_connectionIssue);
+			}
 			else
 				setStatus(result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 				? L"Direct RDP is unavailable. Disconnect, choose Loopback in Session, and pair again."
@@ -2457,6 +2427,10 @@ void RDSRelayAppWindow::handleTaskMessage(
 {
 	if (m_controller == nullptr)
 		return;
+	const bool pendingListing = m_remoteFiles && m_controller->isListingRequest(sessionId, requestId);
+	const bool fileListResult = pendingListing && messageType == RDSRelayMessageType::FileListResultRelayMessageType;
+	const bool fileListError = pendingListing && (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
+		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType);
 	std::wstring status;
 	const HRESULT result = m_controller->onTaskMessage(
 		&m_connection,
@@ -2469,16 +2443,15 @@ void RDSRelayAppWindow::handleTaskMessage(
 	{
 		const std::wstring error = HresultMessage(L"Task message", result);
 		appendLog(error);
-		if (m_remoteFiles && messageType == RDSRelayMessageType::FileListResultRelayMessageType)
+		if (fileListResult || fileListError)
 			m_remoteFiles->requestFailed(error);
 		return;
 	}
-	const bool fileListResult = m_remoteFiles && messageType == RDSRelayMessageType::FileListResultRelayMessageType;
-	const bool fileListError = m_remoteFiles && (messageType == RDSRelayMessageType::TaskErrorRelayMessageType
-		|| messageType == RDSRelayMessageType::FileCancelRelayMessageType)
-		&& requestId != m_controller->fileProgress().requestId;
 	if (!status.empty())
 	{
+		if (!m_deviceAccessToken.empty() && m_role == RDSRelayRole::ClientRelayRole
+			&& messageType == RDSRelayMessageType::KeyRejectRelayMessageType)
+			m_connectionIssue = status;
 		appendLog(status);
 		// The file pane owns its status while a listing refresh is pending.
 		if (fileListResult || fileListError)
@@ -2495,6 +2468,7 @@ void RDSRelayAppWindow::handleTaskMessage(
 	if (result == S_OK && messageType == RDSRelayMessageType::StreamingRelayMessageType
 		&& m_role == RDSRelayRole::ClientRelayRole)
 	{
+		m_connectionIssue.clear();
 		m_authenticatedSession = true;
 		m_didAuthenticateSession = true;
 	}
@@ -2548,13 +2522,15 @@ void RDSRelayAppWindow::handleControlLeaseTimer()
 		&status,
 		&nextButtonLabel);
 	--m_dispatchDepth;
-	updateWhiteboardControls();
 	if (m_remoteFiles)
 		m_remoteFiles->tick();
 	if (result == S_FALSE)
 		return;
+	updateWhiteboardControls();
 	if (status.empty() && FAILED(result))
 		status = HresultMessage(L"Session background task", result);
+	if (m_role == RDSRelayRole::ClientRelayRole && status.rfind(L"[Transport Failed] ", 0) == 0)
+		m_connectionIssue = status.substr(std::size(L"[Transport Failed] ") - 1);
 	appendLog(status);
 	setStatus(status);
 	if (!nextButtonLabel.empty())
@@ -2720,7 +2696,7 @@ void RDSRelayAppWindow::toggleRecording()
 			RDSApplicationAction::ToggleRecordingApplicationAction))
 		return;
 	std::wstring path;
-	if (!m_recordingActive)
+	if (!m_controller->hasPendingRecording())
 	{
 		std::vector<wchar_t> buffer(32768, L'\0');
 		OPENFILENAMEW dialog = {};
@@ -2742,10 +2718,12 @@ void RDSRelayAppWindow::toggleRecording()
 		&status);
 	if (FAILED(result))
 	{
-		appendLog(HresultMessage(L"Session recording", result));
-		return;
+		if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+			return;
+		if (status.empty())
+			status = HresultMessage(L"录屏", result);
 	}
-	m_recordingActive = !m_recordingActive;
+
 	appendLog(status);
 	setStatus(status);
 }

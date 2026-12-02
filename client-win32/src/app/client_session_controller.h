@@ -81,6 +81,7 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) override;
+	bool isListingRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId) const override;
 	virtual bool supportsManagedFiles() const override;
 	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status) override;
 	virtual RDSFileProgress fileProgress() const override;
@@ -174,6 +175,7 @@ private:
 	std::uint64_t m_activeTerminalTaskId;
 	bool m_terminalReady;
 	std::uint64_t m_activeFileBrowseTaskId;
+	bool m_listingRequested = false;
 	RDSFileTaskController m_fileTasks;
 };
 }

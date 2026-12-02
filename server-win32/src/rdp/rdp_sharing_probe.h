@@ -96,6 +96,8 @@ private:
 	long m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
 	RDSRdpDisplayOptionsChannel m_displayOptionsChannel;
 	long m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+	HCURSOR m_classifiedCursor = nullptr;
+	std::chrono::steady_clock::time_point m_cursorRecheckAt{};
 	bool m_hasSentHostCursor = false;
 	RDSDisplayOptionOperation m_lastSentHostCursor = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
 	ANIMATIONINFO m_savedAnimation{};

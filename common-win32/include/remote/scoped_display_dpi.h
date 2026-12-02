@@ -13,6 +13,22 @@
 
 namespace remote
 {
+inline int DisplayDpiForWindow(HWND window)
+{
+	using RDSGetDpi = UINT (WINAPI *)(HWND);
+	static const auto getDpi = reinterpret_cast<RDSGetDpi>(
+		GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+	const UINT dpi = getDpi != nullptr ? getDpi(window) : 0;
+	if (dpi != 0)
+		return static_cast<int>(dpi);
+	const HDC context = GetDC(window);
+	if (context == nullptr)
+		return 96;
+	const int fallback = GetDeviceCaps(context, LOGPIXELSY);
+	ReleaseDC(window, context);
+	return fallback > 0 ? fallback : 96;
+}
+
 class RDSScopedDisplayDpi
 {
 public:

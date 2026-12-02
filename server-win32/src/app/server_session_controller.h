@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -101,6 +102,7 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) override;
+	bool hasPendingRecording() const override { return m_recordingPending; }
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
@@ -127,6 +129,14 @@ private:
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
 	};
+	struct RDSPendingDirectoryList
+	{
+		RDSRelaySessionId sessionId;
+		std::uint64_t requestId;
+		std::weak_ptr<RDSFileTaskController> owner;
+		std::future<std::vector<std::uint8_t>> response;
+	};
+	HRESULT pollDirectoryLists(std::wstring *status);
 	struct RDSPendingSecureSession
 	{
 		RDSDataOffer offer;
@@ -250,6 +260,7 @@ private:
 	RECT m_whiteboardBounds{};
 	RDSRelaySessionId m_whiteboardSessionId{};
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
+	std::vector<RDSPendingDirectoryList> m_directoryLists;
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;
 	std::map<RDSRelaySessionId, std::chrono::steady_clock::time_point> m_recoveringSessions;

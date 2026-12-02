@@ -54,6 +54,7 @@ public:
 	bool canRevokeControl() const;
 	void revokeControl();
 	std::wstring status() const;
+	const std::wstring &connectionIssue() const { return m_connectionIssue; }
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
 		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent, bool fileOnly = false);
@@ -91,6 +92,7 @@ private:
 	bool createRemoteFilesPanel();
 	void showConnectionDetails();
 	void layoutControls(int width, int height);
+	int layoutViewerToolbar(int width);
 	void layoutFullscreen(int width, int height);
 	void updateWhiteboardControls();
 	void updateViewerOptionControls();
@@ -191,7 +193,6 @@ private:
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
-	bool m_recordingActive;
 	bool m_autoConnect;
 	RDSRdpBackendPolicy m_backendPolicy;
 	bool m_isElevated;
@@ -199,6 +200,7 @@ private:
 	bool m_elevationPending;
 	bool m_stoppingSession;
 	bool m_connectionActive;
+	std::wstring m_connectionIssue;
 	bool m_authenticatedSession = false;
 	bool m_didAuthenticateSession = false;
 	bool m_registered;

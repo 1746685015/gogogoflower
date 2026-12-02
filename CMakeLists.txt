@@ -250,6 +250,14 @@ target_compile_options(remote_file_browser_tests PRIVATE /W4 /permissive- /utf-8
 target_link_libraries(remote_file_browser_tests PRIVATE remote_relay)
 add_test(NAME remote_file_browser_tests COMMAND remote_file_browser_tests)
 
+add_executable(remote_files_panel_tests
+	tests/protocol/remote_files_panel_tests.cpp
+	desktop-win32/resources/remote_files_panel.rc
+)
+target_compile_options(remote_files_panel_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(remote_files_panel_tests PRIVATE remote_ui)
+add_test(NAME remote_files_panel_tests COMMAND remote_files_panel_tests)
+
 add_executable(command_task_runner_tests
 	server-win32/src/command/command_task_runner.cpp
 	server-win32/src/command/terminal_task_runner.cpp

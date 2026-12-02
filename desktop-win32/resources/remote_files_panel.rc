@@ -95,8 +95,8 @@ BEGIN
 	IDS_FILES_TAB_UPLOAD "上传文件（本机 → 远程）"
 	IDS_FILES_TAB_DOWNLOAD "下载文件（远程 → 本机）"
 	IDS_FILES_TAB_QUEUE "传输队列"
-	IDS_FILES_UPLOAD_TARGET_TITLE "步骤 2：选择上传到的远程目标目录"
-	IDS_FILES_DOWNLOAD_TARGET_TITLE "步骤 2：选择保存到本机的目标目录"
+	IDS_FILES_UPLOAD_TARGET_TITLE "步骤 2  选择远程目标目录，可将所选项目拖到此处"
+	IDS_FILES_DOWNLOAD_TARGET_TITLE "步骤 2  选择本机目标目录，可将所选项目拖到此处"
 	IDS_FILES_LOCAL_REFRESH "刷新本机"
 	IDS_FILES_REMOTE_UNAVAILABLE "尚未授权远程目录（点击右侧“浏览授权目录”）"
 END

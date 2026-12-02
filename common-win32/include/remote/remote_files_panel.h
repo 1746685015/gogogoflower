@@ -12,7 +12,10 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <functional>
+#include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,8 +41,10 @@ public:
 	RDSRemoteFilesPanel() = default;
 	~RDSRemoteFilesPanel();
 
-	bool init(HWND parent, const std::wstring &queueKey, const std::wstring &peerCode, RDSRemoteFileActions actions);
+	bool init(HWND parent, const std::wstring &queueKey, const std::wstring &peerCode, RDSRemoteFileActions actions,
+		const std::wstring &initialLocalDirectory = {});
 	void resize();
+	void setDpi(int dpi);
 	void handleShellDrop(HWND receiver, HDROP drop);
 	void setReady(bool ready, bool managed);
 	void setStatus(const std::wstring &status);
@@ -53,6 +58,12 @@ private:
 		std::wstring name;
 		std::wstring size;
 		bool directory = false;
+	};
+
+	struct RDSLocalListing
+	{
+		std::vector<RDSFileEntry> entries;
+		bool complete = false;
 	};
 
 	struct RDSFilePane
@@ -96,6 +107,8 @@ private:
 	void updateProgressBar();
 	void chooseLocalFolder();
 	void refreshLocal(const std::wstring &path);
+	static RDSLocalListing readLocalDirectory(const std::wstring &path, const std::atomic<bool> &cancelled);
+	void pollLocalDirectory();
 	void browse(const std::wstring &path);
 	void browsePage(const std::wstring &path, const std::wstring &after, bool automatic);
 	void browseUp(RDSFilePane &pane);
@@ -104,8 +117,8 @@ private:
 	std::vector<RDSFileJob> selectedJobs(bool upload) const;
 	void enqueueJobs(std::vector<RDSFileJob> jobs, const std::wstring &directory);
 	bool canDrop() const;
-	bool dropDirectory(const RDSFilePane &pane, POINT point, std::wstring *directory, int *folderRow) const;
-	void highlightDropTarget(HWND list, int row);
+	bool isTransferDropTarget(bool upload, POINT point) const;
+	void setDropTargetHovered(bool hovered);
 	void beginDrag(bool upload);
 	void endDrag();
 	void acceptDrop(POINT point);
@@ -136,6 +149,10 @@ private:
 	HWND m_progressBar = nullptr;
 	int m_activeTab = 0;
 	bool m_updatingCombos = false;
+	std::future<RDSLocalListing> m_localScan;
+	std::shared_ptr<std::atomic<bool>> m_cancelLocalScan;
+	std::wstring m_requestedLocalDirectory;
+	std::wstring m_refreshLocalDirectory;
 	RDSFilePane m_local{};
 	RDSFilePane m_remote{};
 	HWND m_nextPage = nullptr;
@@ -160,8 +177,7 @@ private:
 	RDSFileQueueStore m_store;
 	std::vector<RDSQueuedFile> m_queue;
 	std::vector<RDSFileJob> m_dragJobs;
-	HWND m_dropHighlightList = nullptr;
-	int m_dropHighlightRow = -1;
+	bool m_dropTargetHovered = false;
 	std::size_t m_activeRow = 0;
 	std::uint64_t m_activeId = 0;
 	int m_dpi = 96;

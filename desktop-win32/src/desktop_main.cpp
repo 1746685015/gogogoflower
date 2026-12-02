@@ -189,6 +189,13 @@ bool ApplyRelayPin(const std::wstring &pin)
 	return SetEnvironmentVariableW(RELAY_PIN_ENVIRONMENT, pin.empty() ? nullptr : pin.c_str()) != FALSE;
 }
 
+void ApplyBundledRelayPin(RDSRelaySettings *settings)
+{
+	if (settings->pin.empty() && settings->port == RDS_DEFAULT_RELAY_PORT
+		&& _wcsicmp(settings->address.c_str(), RDS_DEFAULT_RELAY_ADDRESS) == 0)
+		settings->pin = RDS_DEFAULT_RELAY_PIN;
+}
+
 void LoadRelaySettings(RDSRelaySettings *settings)
 {
 	std::array<wchar_t, MAX_ADDRESS_LENGTH + MAX_RELAY_PIN_LENGTH + 9> buffer{};
@@ -209,6 +216,8 @@ void LoadRelaySettings(RDSRelaySettings *settings)
 			{
 				settings->address = address;
 				settings->pin = pin;
+				if (pinSeparator == std::wstring::npos)
+					ApplyBundledRelayPin(settings);
 				return;
 			}
 		}
@@ -228,14 +237,14 @@ void LoadRelaySettings(RDSRelaySettings *settings)
 		{
 			settings->address = saved.address;
 			settings->port = saved.port;
+			ApplyBundledRelayPin(settings);
 			return;
 		}
 	}
 
 	settings->address = RDS_DEFAULT_RELAY_ADDRESS;
 	settings->port = RDS_DEFAULT_RELAY_PORT;
-	if (settings->pin.empty())
-		settings->pin = RDS_DEFAULT_RELAY_PIN;
+	ApplyBundledRelayPin(settings);
 }
 
 bool SaveRelaySettings(const RDSRelaySettings &settings)
@@ -1105,13 +1114,11 @@ void RDSDesktopWindow::updateControls()
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
 	else if (!hostActive)
 	{
-		const std::wstring hostStatus = m_host->window.status();
-		if (hostStatus.find(L"需要更新") != std::wstring::npos
-			|| hostStatus.find(L"归属冲突") != std::wstring::npos
-			|| hostStatus.find(L"版本过旧") != std::wstring::npos)
+		const auto &issue = m_host->window.connectionIssue();
+		if (!issue.empty())
 		{
-			if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != hostStatus)
-				SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, hostStatus.c_str());
+			if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != issue)
+				SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, issue.c_str());
 		}
 		else
 			setText(IDC_LOCAL_STATUS, IDS_LOCAL_ENDED);
@@ -1136,8 +1143,16 @@ void RDSDesktopWindow::updateControls()
 	}
 	else
 		setText(IDC_LOCAL_STATUS, m_persistent ? IDS_LOCAL_ACTIVE : IDS_TEMPORARY_ONLINE);
-	setText(IDC_TARGET_STATUS, clientActive ? IDS_TARGET_STARTED
-		: (clientIsOpen ? IDS_TARGET_ENDED : IDS_TARGET_IDLE));
+	if (clientIsOpen && !m_client->window.connectionIssue().empty())
+	{
+		const auto &issue = m_client->window.connectionIssue();
+		if (ReadControl(m_dialog, IDC_TARGET_STATUS) != issue)
+			SetDlgItemTextW(m_dialog, IDC_TARGET_STATUS, issue.c_str());
+	}
+	else if (clientActive && m_client->window.hasAuthenticatedSession())
+		setText(IDC_TARGET_STATUS, IDS_TARGET_CONNECTED);
+	else
+		setText(IDC_TARGET_STATUS, clientActive ? IDS_TARGET_STARTED : (clientIsOpen ? IDS_TARGET_ENDED : IDS_TARGET_IDLE));
 }
 
 void RDSDesktopWindow::setText(int control, UINT resource) const

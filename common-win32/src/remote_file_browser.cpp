@@ -15,6 +15,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -211,21 +212,34 @@ static HRESULT BuildListing(
 	const std::wstring &directory,
 	const std::wstring &relativePath,
 	const std::wstring *after,
-	std::wstring *listing)
+	std::wstring *listing,
+	const std::function<bool()> &cancelled)
 {
 	if (listing == nullptr)
 		return E_POINTER;
+	if (cancelled && cancelled())
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (!HasSafePathComponents(directory, false))
 		return E_ACCESSDENIED;
 	WIN32_FIND_DATAW data = {};
 	HANDLE search = FindFirstFileW((directory + L"\\*").c_str(), &data);
 	if (search == INVALID_HANDLE_VALUE)
-		return HRESULT_FROM_WIN32(GetLastError());
+	{
+		const DWORD error = GetLastError();
+		const DWORD attributes = GetFileAttributesW(directory.c_str());
+		if (error != ERROR_FILE_NOT_FOUND || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+			return HRESULT_FROM_WIN32(error);
+		*listing = L"Approved remote folder: /" + relativePath + L"\r\n";
+		return S_OK;
+	}
+	const std::unique_ptr<void, decltype(&FindClose)> closeSearch(search, &FindClose);
 	constexpr std::size_t PAGE_SIZE = 256;
 	std::map<std::wstring, std::wstring> entries;
 	bool limited = false;
 	do
 	{
+		if (cancelled && cancelled())
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		const std::wstring name = data.cFileName;
 		if (name == L"." || name == L".."
 			|| IsUnsafeReparseTag(data.dwFileAttributes, data.dwReserved0)
@@ -246,7 +260,6 @@ static HRESULT BuildListing(
 		}
 	} while (FindNextFileW(search, &data));
 	const DWORD error = GetLastError();
-	FindClose(search);
 	if (error != ERROR_NO_MORE_FILES && !(limited && after == nullptr))
 		return HRESULT_FROM_WIN32(error);
 	std::wostringstream output;
@@ -279,16 +292,16 @@ static HRESULT BuildListing(
 }
 
 HRESULT BuildRemoteDirectoryListing(const std::wstring &directory, const std::wstring &relativePath,
-	std::wstring *listing)
+	std::wstring *listing, const std::function<bool()> &cancelled)
 {
-	return BuildListing(directory, relativePath, nullptr, listing);
+	return BuildListing(directory, relativePath, nullptr, listing, cancelled);
 }
 
 HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstring &relativePath,
-	const std::wstring &after, std::wstring *listing)
+	const std::wstring &after, std::wstring *listing, const std::function<bool()> &cancelled)
 {
 	if (!after.empty() && !IsSafeTransferFileName(after))
 		return E_INVALIDARG;
-	return BuildListing(directory, relativePath, &after, listing);
+	return BuildListing(directory, relativePath, &after, listing, cancelled);
 }
 }

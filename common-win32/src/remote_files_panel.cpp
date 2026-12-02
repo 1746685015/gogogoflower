@@ -8,6 +8,7 @@
 
 #include "remote/remote_files_panel.h"
 #include "remote/shell_path.h"
+#include "remote/scoped_display_dpi.h"
 
 #include <commctrl.h>
 #include <shlobj.h>
@@ -17,11 +18,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cwchar>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "remote/dialog_owner.h"
@@ -77,7 +80,7 @@ constexpr COLORREF DOWNLOAD_CTA_PRESSED = RGB(29, 78, 216);
 std::wstring KnownFolder(const KNOWNFOLDERID &id)
 {
 	PWSTR value = nullptr;
-	if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &value)))
+	if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &value)))
 		return {};
 	const std::wstring result(value);
 	CoTaskMemFree(value);
@@ -191,6 +194,8 @@ namespace remote
 {
 RDSRemoteFilesPanel::~RDSRemoteFilesPanel()
 {
+	if (m_cancelLocalScan)
+		m_cancelLocalScan->store(true);
 	if (m_window != nullptr)
 		DestroyWindow(m_window);
 	if (m_font != nullptr)
@@ -204,14 +209,14 @@ RDSRemoteFilesPanel::~RDSRemoteFilesPanel()
 }
 
 bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
-	const std::wstring &peerCode, RDSRemoteFileActions actions)
+	const std::wstring &peerCode, RDSRemoteFileActions actions, const std::wstring &initialLocalDirectory)
 {
 	if (parent == nullptr || m_window != nullptr)
 		return false;
 	m_instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(parent, GWLP_HINSTANCE));
 	m_actions = std::move(actions);
 	INITCOMMONCONTROLSEX controls{sizeof(controls),
-		ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+		ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS};
 	if (!InitCommonControlsEx(&controls))
 		return false;
 	WNDCLASSW windowClass{};
@@ -223,12 +228,7 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
 	if (!RegisterClassW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 		return false;
 
-	const HDC context = GetDC(parent);
-	if (context != nullptr)
-	{
-		m_dpi = GetDeviceCaps(context, LOGPIXELSY);
-		ReleaseDC(parent, context);
-	}
+	m_dpi = DisplayDpiForWindow(parent);
 	m_font = CreatePanelFont(9, m_dpi, FW_NORMAL);
 	m_boldFont = CreatePanelFont(9, m_dpi, FW_SEMIBOLD);
 	m_canvasBrush = CreateSolidBrush(PANEL_CANVAS_COLOR);
@@ -264,14 +264,41 @@ bool RDSRemoteFilesPanel::init(HWND parent, const std::wstring &queueKey,
 	}
 	updateQueueList();
 	populateRemoteCombo();
-	const auto localFolder = KnownFolder(FOLDERID_Downloads);
-	if (!localFolder.empty() && HasSafePathComponents(localFolder, false))
+	const auto localFolder = initialLocalDirectory.empty() ? KnownFolder(FOLDERID_Downloads) : initialLocalDirectory;
+	if (!localFolder.empty())
 		refreshLocal(localFolder);
 	else
 		populateLocalCombo();
 	switchTab(TAB_UPLOAD);
 	resize();
 	return true;
+}
+
+void RDSRemoteFilesPanel::setDpi(int dpi)
+{
+	if (dpi <= 0 || dpi == m_dpi)
+		return;
+	const HFONT regular = CreatePanelFont(9, dpi, FW_NORMAL);
+	const HFONT bold = CreatePanelFont(9, dpi, FW_SEMIBOLD);
+	if (regular == nullptr || bold == nullptr)
+	{
+		if (regular != nullptr)
+			DeleteObject(regular);
+		if (bold != nullptr)
+			DeleteObject(bold);
+		return;
+	}
+	m_dpi = dpi;
+	for (HWND child = GetWindow(m_window, GW_CHILD); child != nullptr; child = GetWindow(child, GW_HWNDNEXT))
+		SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(regular), FALSE);
+	for (HWND heading : {m_local.title, m_remote.title, m_targetTitle, m_queueTitle, m_sendButton, m_downloadButton})
+		SendMessageW(heading, WM_SETFONT, reinterpret_cast<WPARAM>(bold), FALSE);
+	DeleteObject(std::exchange(m_font, regular));
+	DeleteObject(std::exchange(m_boldFont, bold));
+	RECT client{};
+	if (GetClientRect(m_window, &client))
+		layout(client.right, client.bottom);
+	RedrawWindow(m_window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void RDSRemoteFilesPanel::resize()
@@ -316,12 +343,9 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 	case WM_MOUSEMOVE:
 		if (!m_dragJobs.empty())
 		{
-			const auto &target = m_dragJobs.front().upload ? m_remote : m_local;
 			const POINT point{GET_X_LPARAM(parameter), GET_Y_LPARAM(parameter)};
-			std::wstring directory;
-			int folderRow = -1;
-			const bool allowed = canDrop() && dropDirectory(target, point, &directory, &folderRow);
-			highlightDropTarget(target.list, folderRow);
+			const bool allowed = isTransferDropTarget(m_dragJobs.front().upload, point);
+			setDropTargetHovered(allowed);
 			SetCursor(LoadCursorW(nullptr, allowed ? IDC_HAND : IDC_NO));
 		}
 		return 0;
@@ -330,7 +354,7 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		return 0;
 	case WM_CAPTURECHANGED:
 		m_dragJobs.clear();
-		highlightDropTarget(nullptr, -1);
+		setDropTargetHovered(false);
 		return 0;
 	case WM_CANCELMODE:
 		endDrag();
@@ -363,7 +387,9 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 		const bool isTitle = control == m_local.title || control == m_remote.title
 			|| control == m_targetTitle || control == m_queueTitle;
 		const bool onCanvas = control == m_statusLabel;
-		SetTextColor(context, isTitle ? PANEL_TEXT_COLOR : PANEL_MUTED_TEXT_COLOR);
+		const bool dropTarget = control == m_targetTitle && m_dropTargetHovered;
+		SetTextColor(context, dropTarget ? GetSysColor(COLOR_HOTLIGHT)
+			: (isTitle ? PANEL_TEXT_COLOR : PANEL_MUTED_TEXT_COLOR));
 		SetBkColor(context, onCanvas ? PANEL_CANVAS_COLOR : PANEL_CARD_COLOR);
 		return reinterpret_cast<LRESULT>(onCanvas
 			? (m_canvasBrush != nullptr ? m_canvasBrush : GetSysColorBrush(COLOR_WINDOW))
@@ -421,7 +447,49 @@ LRESULT RDSRemoteFilesPanel::handleMessage(UINT message, WPARAM word, LPARAM par
 			return 0;
 		}
 		if (notification->code == LVN_ITEMCHANGED)
+		{
+			const auto *change = reinterpret_cast<const NMLISTVIEW *>(parameter);
+			if ((change->uChanged & LVIF_STATE) != 0 && ((change->uNewState ^ change->uOldState) & LVIS_SELECTED) != 0)
+				updateControls();
+		}
+		if (notification->hwndFrom == m_local.list && notification->code == LVN_ODSTATECHANGED)
 			updateControls();
+		if (notification->hwndFrom == m_local.list && notification->code == LVN_ODFINDITEMW)
+		{
+			const auto &search = *reinterpret_cast<const NMLVFINDITEMW *>(parameter);
+			const UINT flags = search.lvfi.flags;
+			const bool partial = (flags & (LVFI_PARTIAL | LVFI_SUBSTRING)) != 0;
+			const std::size_t count = m_local.entries.size();
+			if (!(flags & (LVFI_STRING | LVFI_PARTIAL | LVFI_SUBSTRING | LVFI_WRAP))
+				|| (flags & LVFI_NEARESTXY) || !search.lvfi.psz || count == 0)
+				return -1;
+			const auto start = (std::min)(static_cast<std::size_t>((std::max)(search.iStart, 0)), count);
+			const auto searchCount = (flags & LVFI_WRAP) != 0 ? count : count - start;
+			const auto prefixLength = std::wcslen(search.lvfi.psz);
+			for (std::size_t offset = 0; offset < searchCount; ++offset)
+			{
+				const auto row = (start + offset) % count;
+				const auto *name = m_local.entries[row].name.c_str();
+				const int comparison = partial ? _wcsnicmp(name, search.lvfi.psz, prefixLength)
+					: _wcsicmp(name, search.lvfi.psz);
+				if (comparison == 0)
+					return static_cast<LRESULT>(row);
+			}
+			return -1;
+		}
+		if (notification->hwndFrom == m_local.list && notification->code == LVN_GETDISPINFOW)
+		{
+			auto &item = reinterpret_cast<NMLVDISPINFOW *>(parameter)->item;
+			if ((item.mask & LVIF_TEXT) && item.iItem >= 0 && static_cast<std::size_t>(item.iItem) < m_local.entries.size())
+			{
+				const auto &entry = m_local.entries[item.iItem];
+				const std::wstring value = item.iSubItem == 0 ? entry.name : (item.iSubItem == 1
+					? text(entry.directory ? IDS_FILES_DIRECTORY : IDS_FILES_FILE) : entry.size);
+				if (item.pszText != nullptr && item.cchTextMax > 0)
+					lstrcpynW(item.pszText, value.c_str(), item.cchTextMax);
+			}
+			return 0;
+		}
 		auto *pane = notification->hwndFrom == m_local.list ? &m_local
 			: (notification->hwndFrom == m_remote.list ? &m_remote : nullptr);
 		if (pane == nullptr)
@@ -494,7 +562,7 @@ bool RDSRemoteFilesPanel::createControls()
 	m_local.up = createControl(L"Button", IDS_FILES_UP, BUTTON_STYLE, LOCAL_UP_ID);
 	m_local.refresh = createControl(L"Button", IDS_FILES_LOCAL_REFRESH, BUTTON_STYLE, LOCAL_REFRESH_ID);
 	m_local.path = createControl(L"Static", IDS_FILES_LOCAL_NO_FOLDER, PATH_STYLE, 0);
-	m_local.list = createControl(WC_LISTVIEWW, 0, LIST_STYLE, LOCAL_LIST_ID);
+	m_local.list = createControl(WC_LISTVIEWW, 0, LIST_STYLE | LVS_OWNERDATA, LOCAL_LIST_ID);
 
 	m_remote.title = createControl(L"Static", IDS_FILES_REMOTE_TITLE, SS_NOPREFIX, 0);
 	m_remote.combo = createControl(L"ComboBox", 0, COMBO_STYLE, REMOTE_COMBO_ID);
@@ -577,8 +645,9 @@ void RDSRemoteFilesPanel::paintPanelBackground(HDC context) const
 void RDSRemoteFilesPanel::drawActionButton(const DRAWITEMSTRUCT &item) const
 {
 	const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-	const bool pressed = (item.itemState & ODS_SELECTED) != 0;
 	const bool isUpload = item.CtlID == UPLOAD_ID;
+	const bool pressed = (item.itemState & ODS_SELECTED) != 0
+		|| (m_dropTargetHovered && m_activeTab == (isUpload ? TAB_UPLOAD : TAB_DOWNLOAD));
 	COLORREF bg = isUpload
 		? (disabled ? RGB(203, 213, 225) : (pressed ? UPLOAD_CTA_PRESSED : UPLOAD_CTA_COLOR))
 		: (disabled ? RGB(203, 213, 225) : (pressed ? DOWNLOAD_CTA_PRESSED : DOWNLOAD_CTA_COLOR));
@@ -908,7 +977,7 @@ void RDSRemoteFilesPanel::populateLocalCombo()
 
 	auto addItem = [this](const std::wstring &label, const std::wstring &path) -> int
 	{
-		if (path.empty() || !HasSafePathComponents(path, false))
+		if (path.empty())
 			return -1;
 		for (std::size_t index = 0; index < m_local.comboPaths.size(); ++index)
 		{
@@ -929,8 +998,8 @@ void RDSRemoteFilesPanel::populateLocalCombo()
 	std::size_t subfolderCount = 0;
 	for (const auto &entry : m_local.entries)
 	{
-		if (!entry.directory || subfolderCount >= MAXIMUM_COMBO_SUBFOLDERS)
-			continue;
+		if (subfolderCount >= MAXIMUM_COMBO_SUBFOLDERS || !entry.directory)
+			break;
 		addItem(L"    └ [文件夹] " + entry.name, ChildPath(m_local.directory, entry.name));
 		++subfolderCount;
 	}
@@ -961,9 +1030,7 @@ void RDSRemoteFilesPanel::populateLocalCombo()
 		while (*cursor != L'\0')
 		{
 			const std::wstring drive(cursor);
-			const UINT driveType = GetDriveTypeW(drive.c_str());
-			if (driveType == DRIVE_FIXED || driveType == DRIVE_REMOVABLE || driveType == DRIVE_REMOTE)
-				addItem(L"磁盘 " + drive, drive);
+			addItem(L"磁盘 " + drive, drive);
 			cursor += drive.size() + 1;
 		}
 	}
@@ -1114,52 +1181,111 @@ void RDSRemoteFilesPanel::chooseLocalFolder()
 		refreshLocal(picked);
 }
 
-void RDSRemoteFilesPanel::refreshLocal(const std::wstring &path)
+RDSRemoteFilesPanel::RDSLocalListing RDSRemoteFilesPanel::readLocalDirectory(
+	const std::wstring &path, const std::atomic<bool> &cancelled)
 {
-	if (!HasSafePathComponents(path, false))
+	RDSLocalListing listing;
+	if (cancelled.load() || !HasSafePathComponents(path, false))
+		return listing;
+	const DWORD attributes = GetFileAttributesW(path.c_str());
+	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+		return listing;
+	WIN32_FIND_DATAW data{};
+	const HANDLE search = FindFirstFileW(ChildPath(path, L"*").c_str(), &data);
+	if (search == INVALID_HANDLE_VALUE)
 	{
-		setStatus(text(IDS_FILES_INVALID_LIST));
-		return;
+		listing.complete = GetLastError() == ERROR_FILE_NOT_FOUND;
+		return listing;
 	}
-	std::error_code error;
-	std::filesystem::directory_iterator entry(path, error);
-	const std::filesystem::directory_iterator end;
-	std::vector<RDSFileEntry> entries;
-	while (!error && entry != end)
+	const std::unique_ptr<void, decltype(&FindClose)> closeSearch(search, &FindClose);
+	do
 	{
-		const auto filename = entry->path().filename().wstring();
-		const DWORD attributes = GetFileAttributesW(entry->path().c_str());
-		if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-			&& IsSafeRemoteRelativePath(filename, false))
-		{
-			RDSFileEntry listed{};
-			listed.name = filename;
-			listed.directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-			if (!listed.directory)
-			{
-				std::error_code sizeError;
-				const auto size = entry->file_size(sizeError);
-				if (!sizeError)
-					listed.size = std::to_wstring(size);
-			}
-			entries.push_back(std::move(listed));
-		}
-		entry.increment(error);
-	}
-	if (error)
-	{
-		setStatus(text(IDS_FILES_INVALID_LIST));
-		return;
-	}
-	std::sort(entries.begin(), entries.end(), [](const RDSFileEntry &lhs, const RDSFileEntry &rhs)
+		if (cancelled.load())
+			return {};
+		if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+			|| !IsSafeRemoteRelativePath(data.cFileName, false))
+			continue;
+		RDSFileEntry entry{};
+		entry.name = data.cFileName;
+		entry.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		if (!entry.directory)
+			entry.size = FormatByteCount((static_cast<std::uint64_t>(data.nFileSizeHigh) << 32U) | data.nFileSizeLow);
+		listing.entries.push_back(std::move(entry));
+	} while (FindNextFileW(search, &data));
+	if (GetLastError() != ERROR_NO_MORE_FILES || cancelled.load())
+		return {};
+	std::sort(listing.entries.begin(), listing.entries.end(), [](const RDSFileEntry &lhs, const RDSFileEntry &rhs)
 	{
 		return lhs.directory != rhs.directory ? lhs.directory : _wcsicmp(lhs.name.c_str(), rhs.name.c_str()) < 0;
 	});
-	m_local.directory = path;
-	m_local.entries = std::move(entries);
-	SetWindowTextW(m_local.path, path.c_str());
+	listing.complete = true;
+	return listing;
+}
+
+void RDSRemoteFilesPanel::refreshLocal(const std::wstring &path)
+{
+	if (path.empty())
+		return;
+	if (m_localScan.valid())
+	{
+		if (!SamePathInsensitive(path, m_requestedLocalDirectory))
+		{
+			m_requestedLocalDirectory = path;
+			m_cancelLocalScan->store(true);
+		}
+		return;
+	}
+	m_requestedLocalDirectory = path;
+	try
+	{
+		auto cancelled = std::make_shared<std::atomic<bool>>(false);
+		std::packaged_task<RDSLocalListing()> task([path, cancelled]() { return readLocalDirectory(path, *cancelled); });
+		auto pending = task.get_future();
+		std::thread(std::move(task)).detach();
+		m_localScan = std::move(pending);
+		m_cancelLocalScan = std::move(cancelled);
+		SetWindowTextW(m_local.path, (text(IDS_FILES_READING) + L" " + path).c_str());
+	}
+	catch (const std::exception &)
+	{
+		setStatus(text(IDS_FILES_INVALID_LIST));
+	}
+	updateControls();
+}
+
+void RDSRemoteFilesPanel::pollLocalDirectory()
+{
+	if (!m_localScan.valid() || m_localScan.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		return;
+	RDSLocalListing listing;
+	try
+	{
+		listing = m_localScan.get();
+	}
+	catch (const std::exception &)
+	{
+		listing.complete = false;
+	}
+	if (std::exchange(m_cancelLocalScan, nullptr)->load())
+	{
+		refreshLocal(m_requestedLocalDirectory);
+		return;
+	}
+	if (listing.complete)
+	{
+		ListView_SetItemState(m_local.list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+		m_local.directory = m_requestedLocalDirectory;
+		m_local.entries = std::move(listing.entries);
+		ListView_SetItemCountEx(m_local.list, static_cast<int>(m_local.entries.size()), 0);
+		InvalidateRect(m_local.list, nullptr, FALSE);
+	}
+	else
+	{
+		setStatus(text(IDS_FILES_INVALID_LIST));
+	}
+	SetWindowTextW(m_local.path, m_local.directory.empty() ? text(IDS_FILES_LOCAL_NO_FOLDER).c_str() : m_local.directory.c_str());
 	populateLocalCombo();
-	showEntries(m_local);
+	updateControls();
 }
 
 void RDSRemoteFilesPanel::showListing(const std::wstring &rawListing)
@@ -1198,9 +1324,9 @@ void RDSRemoteFilesPanel::showListing(const std::wstring &rawListing)
 
 void RDSRemoteFilesPanel::showEntries(RDSFilePane &pane)
 {
-	if (m_dropHighlightList == pane.list)
-		highlightDropTarget(nullptr, -1);
-	SendMessageW(pane.list, WM_SETREDRAW, FALSE, 0);
+	const bool redraw = (GetWindowLongPtrW(pane.list, GWL_STYLE) & WS_VISIBLE) != 0;
+	if (redraw)
+		SendMessageW(pane.list, WM_SETREDRAW, FALSE, 0);
 	ListView_DeleteAllItems(pane.list);
 	std::wstring folder = text(IDS_FILES_DIRECTORY);
 	std::wstring file = text(IDS_FILES_FILE);
@@ -1221,8 +1347,11 @@ void RDSRemoteFilesPanel::showEntries(RDSFilePane &pane)
 			ListView_SetItemText(pane.list, row, 2, formattedSize.data());
 		}
 	}
-	SendMessageW(pane.list, WM_SETREDRAW, TRUE, 0);
-	InvalidateRect(pane.list, nullptr, TRUE);
+	if (redraw)
+	{
+		SendMessageW(pane.list, WM_SETREDRAW, TRUE, 0);
+		InvalidateRect(pane.list, nullptr, TRUE);
+	}
 	updateControls();
 }
 
@@ -1313,7 +1442,7 @@ void RDSRemoteFilesPanel::updateControls()
 	EnableWindow(m_local.up, !m_local.directory.empty()
 		&& std::filesystem::path(m_local.directory).has_relative_path());
 	EnableWindow(m_local.refresh, !m_local.directory.empty());
-	const bool canTransfer = m_ready && !m_browsePending;
+	const bool canTransfer = m_ready && !m_browsePending && !m_localScan.valid();
 	EnableWindow(m_downloadButton, canTransfer && selectedRemote != 0
 		&& (m_managed ? canQueue && !m_local.directory.empty() : selectedRemote == 1));
 	EnableWindow(m_sendButton, canTransfer && selectedLocal != 0 && (m_managed ? canQueue : selectedLocal == 1));
@@ -1382,7 +1511,7 @@ void RDSRemoteFilesPanel::openSelectedFolder(RDSFilePane &pane)
 
 void RDSRemoteFilesPanel::enqueueSelected(bool upload)
 {
-	if (!m_ready || m_browsePending)
+	if (!m_ready || m_browsePending || m_localScan.valid())
 		return;
 	const auto &source = upload ? m_local : m_remote;
 	const auto &destination = upload ? m_remote : m_local;
@@ -1482,45 +1611,33 @@ void RDSRemoteFilesPanel::enqueueJobs(std::vector<RDSFileJob> jobs, const std::w
 
 bool RDSRemoteFilesPanel::canDrop() const
 {
-	return m_ready && m_managed && m_canSaveQueue && !m_remoteScope.empty() && !m_browsePending;
+	return m_ready && m_managed && m_canSaveQueue && !m_remoteScope.empty() && !m_browsePending && !m_localScan.valid();
 }
 
-bool RDSRemoteFilesPanel::dropDirectory(const RDSFilePane &pane, POINT point,
-	std::wstring *directory, int *folderRow) const
+bool RDSRemoteFilesPanel::isTransferDropTarget(bool upload, POINT point) const
 {
-	if (&pane == &m_local && pane.directory.empty())
+	const auto &destination = upload ? m_remote : m_local;
+	if (!canDrop() || m_activeTab != (upload ? TAB_UPLOAD : TAB_DOWNLOAD)
+		|| (!upload && destination.directory.empty()))
 		return false;
-	MapWindowPoints(m_window, pane.list, &point, 1);
-	RECT bounds{};
-	if (!GetClientRect(pane.list, &bounds) || !PtInRect(&bounds, point))
+
+	const HWND action = upload ? m_sendButton : m_downloadButton;
+	RECT title{}, button{}, target{};
+	if (!GetWindowRect(m_targetTitle, &title) || !GetWindowRect(action, &button))
 		return false;
-	LVHITTESTINFO hit{};
-	hit.pt = point;
-	const int row = ListView_SubItemHitTest(pane.list, &hit);
-	*directory = pane.directory;
-	if (row >= 0 && static_cast<std::size_t>(row) < pane.entries.size() && pane.entries[row].directory)
-	{
-		*directory = ChildPath(pane.directory, pane.entries[row].name);
-		if (folderRow != nullptr)
-			*folderRow = row;
-	}
-	return true;
+	UnionRect(&target, &title, &button);
+	ClientToScreen(m_window, &point);
+	return PtInRect(&target, point) != FALSE;
 }
 
-void RDSRemoteFilesPanel::highlightDropTarget(HWND list, int row)
+void RDSRemoteFilesPanel::setDropTargetHovered(bool hovered)
 {
-	if (row < 0)
-		list = nullptr;
-	if (m_dropHighlightList == list && m_dropHighlightRow == row)
+	if (m_dropTargetHovered == hovered)
 		return;
-	const HWND previousList = m_dropHighlightList;
-	const int previousRow = m_dropHighlightRow;
-	m_dropHighlightList = list;
-	m_dropHighlightRow = row;
-	if (previousList != nullptr)
-		ListView_SetItemState(previousList, previousRow, 0, LVIS_DROPHILITED);
-	if (list != nullptr)
-		ListView_SetItemState(list, row, LVIS_DROPHILITED, LVIS_DROPHILITED);
+	m_dropTargetHovered = hovered;
+	InvalidateRect(m_targetTitle, nullptr, TRUE);
+	InvalidateRect(m_sendButton, nullptr, FALSE);
+	InvalidateRect(m_downloadButton, nullptr, FALSE);
 }
 
 void RDSRemoteFilesPanel::beginDrag(bool upload)
@@ -1544,7 +1661,7 @@ void RDSRemoteFilesPanel::beginDrag(bool upload)
 void RDSRemoteFilesPanel::endDrag()
 {
 	m_dragJobs.clear();
-	highlightDropTarget(nullptr, -1);
+	setDropTargetHovered(false);
 	if (GetCapture() == m_window)
 		ReleaseCapture();
 }
@@ -1555,9 +1672,12 @@ void RDSRemoteFilesPanel::acceptDrop(POINT point)
 		return;
 	auto jobs = std::move(m_dragJobs);
 	endDrag();
-	std::wstring directory;
-	if (canDrop() && dropDirectory(jobs.front().upload ? m_remote : m_local, point, &directory, nullptr))
+	const bool upload = jobs.front().upload;
+	if (isTransferDropTarget(upload, point))
+	{
+		const auto directory = upload ? m_remote.directory : m_local.directory;
 		enqueueJobs(std::move(jobs), directory);
+	}
 }
 
 void RDSRemoteFilesPanel::handleShellDrop(HWND receiver, HDROP drop)
@@ -1585,9 +1705,12 @@ void RDSRemoteFilesPanel::acceptShellDrop(HDROP drop, POINT point)
 	std::wstring directory = m_remote.directory;
 	if (IsWindowVisible(m_remote.list))
 	{
-		std::wstring hoveredDirectory;
-		if (dropDirectory(m_remote, point, &hoveredDirectory, nullptr))
-			directory = std::move(hoveredDirectory);
+		LVHITTESTINFO hit{};
+		hit.pt = point;
+		MapWindowPoints(m_window, m_remote.list, &hit.pt, 1);
+		const int row = ListView_SubItemHitTest(m_remote.list, &hit);
+		if (row >= 0 && static_cast<std::size_t>(row) < m_remote.entries.size() && m_remote.entries[row].directory)
+			directory = ChildPath(directory, m_remote.entries[row].name);
 	}
 	const UINT count = DragQueryFileW(drop, 0xFFFFFFFFU, nullptr, 0);
 	if (count == 0 || count > MAXIMUM_FILE_QUEUE_JOBS)
@@ -1726,8 +1849,6 @@ void RDSRemoteFilesPanel::updateQueueRow(std::size_t row)
 		break;
 	}
 	ListView_SetItemText(m_queueList, static_cast<int>(row), 3, state.data());
-	updateTabLabels();
-	updateProgressBar();
 }
 
 int RDSRemoteFilesPanel::selectedFailedJob() const
@@ -1782,6 +1903,7 @@ void RDSRemoteFilesPanel::pauseQueue()
 		updateQueueRow(m_activeRow);
 		setStatus(text(IDS_FILES_QUEUE_PAUSED));
 	}
+	updateProgressBar();
 	updateControls();
 }
 
@@ -1805,7 +1927,10 @@ void RDSRemoteFilesPanel::removeSelectedJob()
 
 void RDSRemoteFilesPanel::tick()
 {
-	if (!m_ready || !m_managed)
+	pollLocalDirectory();
+	if (!m_ready || !m_managed || (!m_queueRunning && m_activeId == 0
+		&& (!m_refreshRemoteListing || m_browsePending || !m_hasListing)
+		&& (m_refreshLocalDirectory.empty() || m_localScan.valid())))
 		return;
 	bool justFailed = false;
 	if (m_activeId != 0)
@@ -1822,8 +1947,15 @@ void RDSRemoteFilesPanel::tick()
 		}
 		else
 		{
-			m_queue[m_activeRow].progress = progress;
-			updateQueueRow(m_activeRow);
+			auto &previous = m_queue[m_activeRow].progress;
+			if (previous.state != progress.state || previous.confirmedBytes != progress.confirmedBytes
+				|| previous.totalBytes != progress.totalBytes)
+			{
+				previous = progress;
+				updateQueueRow(m_activeRow);
+				updateProgressBar();
+			}
+			return;
 		}
 	}
 	if (m_queueRunning && m_activeId == 0)
@@ -1882,11 +2014,18 @@ void RDSRemoteFilesPanel::tick()
 			}
 		}
 	}
+	if (!m_refreshLocalDirectory.empty() && !m_queueRunning && m_activeId == 0 && !m_localScan.valid())
+	{
+		const auto directory = std::exchange(m_refreshLocalDirectory, {});
+		if (SamePathInsensitive(directory, m_local.directory))
+			refreshLocal(directory);
+	}
 	if (m_refreshRemoteListing && m_hasListing && !m_queueRunning && m_activeId == 0 && !m_browsePending)
 	{
 		m_refreshRemoteListing = false;
 		browsePage(m_remote.directory, m_pageCursor, true);
 	}
+	updateProgressBar();
 	updateControls();
 }
 
@@ -1895,6 +2034,7 @@ void RDSRemoteFilesPanel::finishQueueJob(std::size_t row, const RDSFileProgress 
 	auto &entry = m_queue[row];
 	entry.progress = progress;
 	updateQueueRow(row);
+	updateTabLabels();
 	if (!AppendFileTransferRecord(m_peerCode, entry.job, progress))
 		m_historyWriteFailed = true;
 	if (progress.state == RDSFileProgressState::FailedFileProgressState)
@@ -1907,8 +2047,8 @@ void RDSRemoteFilesPanel::finishQueueJob(std::size_t row, const RDSFileProgress 
 	if (progress.state != RDSFileProgressState::CompletedFileProgressState)
 		return;
 	const auto &job = entry.job;
-	if (!job.upload && job.destination == m_local.directory)
-		refreshLocal(m_local.directory);
+	if (!job.upload && SamePathInsensitive(job.destination, m_local.directory))
+		m_refreshLocalDirectory = m_local.directory;
 	else if (job.upload && m_hasListing && job.scope == m_remoteScope
 		&& _wcsicmp(m_remote.directory.c_str(), job.destination.c_str()) == 0)
 	{

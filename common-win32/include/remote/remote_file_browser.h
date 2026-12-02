@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <functional>
 #include <string>
 
 namespace remote
@@ -34,9 +35,10 @@ constexpr wchar_t MANAGED_FILE_PULL_PREFIX[] = L"RDS2\n";
 HRESULT BuildRemoteDirectoryListing(
 	const std::wstring &directory,
 	const std::wstring &relativePath,
-	std::wstring *listing);
+	std::wstring *listing,
+	const std::function<bool()> &cancelled = {});
 HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstring &relativePath,
-	const std::wstring &after, std::wstring *listing);
+	const std::wstring &after, std::wstring *listing, const std::function<bool()> &cancelled = {});
 }
 
 #endif // REMOTE_REMOTE_FILE_BROWSER_H_

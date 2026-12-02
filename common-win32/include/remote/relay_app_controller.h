@@ -105,6 +105,7 @@ public:
 	virtual HRESULT offerFile(
 		const std::wstring &path,
 		std::wstring *status) = 0;
+	virtual bool isListingRequest(const RDSRelaySessionId &, std::uint64_t) const { return false; }
 	virtual bool supportsManagedFiles() const;
 	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status);
 	virtual RDSFileProgress fileProgress() const;
@@ -118,6 +119,7 @@ public:
 	virtual unsigned int authLockoutRemainingSeconds() const;
 	virtual bool hasAuthenticatedDeviceSession() const;
 	virtual bool isTemporaryAccessConsumed() const;
+	virtual bool hasPendingRecording() const { return false; }
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const = 0;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,

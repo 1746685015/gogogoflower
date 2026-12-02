@@ -48,7 +48,12 @@ bool TestPagedListing(const std::wstring &directory)
 	std::wstring first;
 	std::wstring second;
 	const std::wstring cursor = L"1255.txt";
-	const bool paged = created && SUCCEEDED(remote::BuildRemoteDirectoryPage(directory, L"nested", L"", &first))
+	unsigned int checked = 0;
+	std::wstring cancelledListing;
+	const HRESULT cancelled = remote::BuildRemoteDirectoryPage(directory, L"nested", L"", &cancelledListing,
+		[&checked]() { return ++checked >= 5; });
+	const bool paged = created && cancelled == HRESULT_FROM_WIN32(ERROR_CANCELLED) && cancelledListing.empty()
+		&& SUCCEEDED(remote::BuildRemoteDirectoryPage(directory, L"nested", L"", &first))
 		&& first.find(L"C\t" + cursor + L"\r\n") != std::wstring::npos
 		&& first.find(L"1256.txt") == std::wstring::npos
 		&& SUCCEEDED(remote::BuildRemoteDirectoryPage(directory, L"nested", cursor, &second))

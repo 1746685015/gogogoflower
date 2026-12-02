@@ -721,8 +721,6 @@ HRESULT RDSServerSessionController::openParticipant(
 	participant.controlPending = false;
 	participant.authorizedFileRoot.clear();
 	participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
-	if (!participant.fileTasks)
-		result = E_OUTOFMEMORY;
 	participant.kcpSession = std::move(kcpSession);
 	participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 	if (participant.kcpSession)
@@ -737,11 +735,13 @@ HRESULT RDSServerSessionController::openParticipant(
 			sessionId);
 	}
 	if (SUCCEEDED(result))
+	{
 		participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
 		participant.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
 		{
 			return withRemoteInputPaused(action);
 		});
+	}
 	if (SUCCEEDED(result) && !participant.stream)
 		result = E_OUTOFMEMORY;
 	if (SUCCEEDED(result))
@@ -1567,69 +1567,47 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			}
 			participant->second.authorizedFileRoot = std::move(root);
 		}
-		std::wstring directory;
-		if (!ResolveRemotePath(
-			participant->second.authorizedFileRoot,
-			relativePath,
-			true,
-			&directory))
+		constexpr std::size_t MAX_DIRECTORY_READS = 4;
+		const bool alreadyReading = std::any_of(m_directoryLists.begin(), m_directoryLists.end(),
+			[&sessionId](const RDSPendingDirectoryList &pending) { return pending.sessionId == sessionId; });
+		if (alreadyReading || m_directoryLists.size() >= MAX_DIRECTORY_READS)
+			return SendTaskFailure(connection, requestId, sessionId, L"文件目录正在读取，请稍后重试。", status);
+		std::weak_ptr<RDSFileTaskController> owner = participant->second.fileTasks;
+		const auto root = participant->second.authorizedFileRoot;
+		try
 		{
-			return SendTaskFailure(
-				connection,
-				requestId,
-				sessionId,
-				L"Remote directory escapes the authorized root.",
-				status);
+			std::packaged_task<std::vector<std::uint8_t>()> task([root, relativePath, after, managed, owner]()
+			{
+				const auto cancelled = [&owner]() { return owner.expired(); };
+				std::vector<std::uint8_t> response;
+				std::wstring directory;
+				if (cancelled() || !ResolveRemotePath(root, relativePath, true, &directory))
+					return response;
+				std::wstring listing;
+				const HRESULT result = managed ? BuildRemoteDirectoryPage(directory, relativePath, after, &listing, cancelled)
+					: BuildRemoteDirectoryListing(directory, relativePath, &listing, cancelled);
+				if (FAILED(result) || cancelled())
+					return response;
+				if (managed)
+				{
+					const auto scope = FileDirectoryScope(root);
+					if (scope.empty())
+						return response;
+					listing.insert(listing.find(L"\r\n") + 2, L"R\t" + scope + L"\r\n");
+				}
+				if (EncodeTaskText(listing, &response) != RDSTaskDecodeResult::SuccessTaskDecodeResult)
+					response.clear();
+				return response;
+			});
+			auto response = task.get_future();
+			std::thread(std::move(task)).detach();
+			m_directoryLists.push_back({sessionId, requestId, owner, std::move(response)});
 		}
-		const DWORD attributes = GetFileAttributesW(directory.c_str());
-		if (attributes == INVALID_FILE_ATTRIBUTES
-			|| (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-			|| !HasSafePathComponents(directory, false))
+		catch (const std::exception &)
 		{
-			return SendTaskFailure(
-				connection,
-				requestId,
-				sessionId,
-				L"Remote directory is unavailable or not authorized.",
-				status);
+			return SendTaskFailure(connection, requestId, sessionId, L"无法开始读取已授权目录。", status);
 		}
-		std::wstring listing;
-		HRESULT result = managed ? BuildRemoteDirectoryPage(directory, relativePath, after, &listing)
-			: BuildRemoteDirectoryListing(directory, relativePath, &listing);
-		if (SUCCEEDED(result) && managed)
-		{
-			const auto scope = FileDirectoryScope(participant->second.authorizedFileRoot);
-			if (scope.empty())
-				result = E_ACCESSDENIED;
-			else
-				listing.insert(listing.find(L"\r\n") + 2, L"R\t" + scope + L"\r\n");
-		}
-		std::vector<std::uint8_t> response;
-		if (SUCCEEDED(result) && EncodeTaskText(listing, &response)
-			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
-			result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-		if (FAILED(result))
-		{
-			return SendTaskFailure(
-				connection,
-				requestId,
-				sessionId,
-				L"Remote directory listing could not be created.",
-				status);
-		}
-		const int sendResult = connection->sendTaskMessage(
-			RDSRelayMessageType::FileListResultRelayMessageType,
-			requestId,
-			sessionId,
-			response);
-		*status = L"Returned a bounded listing from the explicitly authorized folder.";
-		AppendTaskAuditRecord(
-			L"server",
-			L"file-list-returned",
-			sessionId,
-			requestId,
-			L"approved-root");
-		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
+		return S_FALSE;
 	}
 	if (messageType == RDSRelayMessageType::FilePullRequestRelayMessageType)
 	{
@@ -2558,7 +2536,7 @@ HRESULT RDSServerSessionController::recoverTransport(
 	if (m_deviceAccessBinding != RDSSha256Digest{})
 	{
 		m_connection->closeSession(sessionId);
-		*status = ParticipantName(sessionId) + L" requires the authenticated KCP path. Session closed.";
+		*status = ParticipantName(sessionId) + L" 的桌面数据通道未连通。请检查两端至中继的 UDP 端口，然后重新连接。";
 		return S_OK;
 	}
 	const int result = m_connection->requestTlsFallback(sessionId, reason);
@@ -2573,6 +2551,43 @@ HRESULT RDSServerSessionController::recoverTransport(
 	return S_OK;
 }
 
+HRESULT RDSServerSessionController::pollDirectoryLists(std::wstring *status)
+{
+	for (auto it = m_directoryLists.begin(); it != m_directoryLists.end();)
+	{
+		if (it->response.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+		{
+			++it;
+			continue;
+		}
+		auto completed = std::move(*it);
+		it = m_directoryLists.erase(it);
+		const auto participant = m_participants.find(completed.sessionId);
+		if (m_connection == nullptr || participant == m_participants.end()
+			|| completed.owner.lock() != participant->second.fileTasks)
+			continue;
+		std::vector<std::uint8_t> payload;
+		try
+		{
+			payload = completed.response.get();
+		}
+		catch (const std::exception &)
+		{
+			return SendTaskFailure(m_connection, completed.requestId, completed.sessionId, L"读取已授权目录时发生错误。", status);
+		}
+		if (payload.empty())
+			return SendTaskFailure(m_connection, completed.requestId, completed.sessionId, L"授权目录已不可用或无法读取。", status);
+		const int result = m_connection->sendTaskMessage(RDSRelayMessageType::FileListResultRelayMessageType,
+			completed.requestId, completed.sessionId, payload);
+		if (result != ERROR_SUCCESS)
+			return HRESULT_FROM_WIN32(result);
+		AppendTaskAuditRecord(L"server", L"file-list-returned", completed.sessionId, completed.requestId, L"approved-root");
+		*status = L"已返回授权目录中的文件列表。";
+		return S_OK;
+	}
+	return S_FALSE;
+}
+
 HRESULT RDSServerSessionController::updateControlLease(
 	std::wstring *status,
 	std::wstring *nextButtonLabel)
@@ -2580,6 +2595,14 @@ HRESULT RDSServerSessionController::updateControlLease(
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
 	updateWhiteboard();
+	if (m_recordingPending && !m_screenRecorder.isRecording())
+	{
+		const HRESULT stopped = stopRecording();
+		*status = FAILED(stopped)
+			? L"录屏已中断，请检查目标磁盘空间和写入权限。错误码 " + std::to_wstring(static_cast<unsigned long>(stopped))
+			: L"录屏已结束。";
+		return FAILED(stopped) ? stopped : S_OK;
+	}
 	std::uint64_t queuedMilliseconds = 0;
 	for (const auto &entry : m_participants)
 	{
@@ -2746,7 +2769,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 		}
 	}
 	if (!controlLeaseExpired)
-		return S_FALSE;
+		return pollDirectoryLists(status);
 
 	const auto controller = m_participants.find(m_controllerSessionId);
 	if (controller == m_participants.end())
@@ -2950,8 +2973,11 @@ HRESULT RDSServerSessionController::performApplicationAction(
 		{
 			const HRESULT result = stopRecording();
 			if (FAILED(result))
+			{
+				*status = L"录屏已中断，无法完成 AVI 文件写入。";
 				return result;
-			*status = L"Visible session recording stopped and the AVI file was finalized.";
+			}
+			*status = L"录屏已停止，AVI 文件已保存。";
 			return S_OK;
 		}
 		if (argument.empty())
@@ -2975,7 +3001,7 @@ HRESULT RDSServerSessionController::performApplicationAction(
 		m_recordingSessionId = m_controllerSessionId;
 		++m_recordingAuditId;
 		m_recordingPending = true;
-		*status = L"RECORDING ACTIVE: the shared desktop region is being saved visibly.";
+		*status = L"正在录制共享桌面，可在工具菜单中停止录屏。";
 		AppendTaskAuditRecord(
 			L"server",
 			L"recording-started",

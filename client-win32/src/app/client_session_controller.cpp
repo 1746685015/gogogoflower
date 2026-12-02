@@ -921,13 +921,13 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	}
 	if (messageType == RDSRelayMessageType::FileListResultRelayMessageType)
 	{
-		if (requestId != m_activeFileBrowseTaskId)
-			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+		if (!isListingRequest(sessionId, requestId))
+			return S_FALSE;
+		m_activeFileBrowseTaskId = 0;
 		std::wstring listing;
 		if (DecodeTaskText(payload, &listing)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		m_activeFileBrowseTaskId = 0;
 		*status = L"Remote file listing (D=folder, F=size):\r\n" + listing
 			+ L"Enter a relative file path in the command box, then choose "
 				L"Tools > Download listed remote file.";
@@ -941,18 +941,18 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	}
 	if ((messageType == RDSRelayMessageType::TaskErrorRelayMessageType
 			|| (m_fileOnlySession && messageType == RDSRelayMessageType::FileCancelRelayMessageType))
-		&& requestId == m_activeFileBrowseTaskId)
+		&& m_activeFileBrowseTaskId != 0 && requestId == m_activeFileBrowseTaskId)
 	{
+		m_activeFileBrowseTaskId = 0;
 		std::wstring reason;
 		if (DecodeTaskText(payload, &reason)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-		m_activeFileBrowseTaskId = 0;
 		*status = L"Remote file request denied or failed: " + reason;
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::FileOfferRelayMessageType
-		&& m_activeFileBrowseTaskId != 0 && (!m_fileOnlySession || requestId == m_activeFileBrowseTaskId))
+		&& !m_listingRequested && m_activeFileBrowseTaskId != 0 && (!m_fileOnlySession || requestId == m_activeFileBrowseTaskId))
 		m_activeFileBrowseTaskId = 0;
 	if (m_managedPullId != 0 && requestId == m_managedPullId && messageType == RDSRelayMessageType::FileOfferRelayMessageType)
 	{
@@ -1091,7 +1091,7 @@ HRESULT RDSClientSessionController::recoverTransport(
 	if (requireDeviceProof)
 	{
 		connection->closeSession(sessionId);
-		*status = L"[Transport Failed] Device access requires the authenticated KCP path. Session closed.";
+		*status = L"[Transport Failed] 桌面数据通道未连通。请检查两端到中继的 UDP 端口，然后重新连接。独立远程文件使用 TCP，可单独连接。";
 		return S_OK;
 	}
 	const int result = connection->requestTlsFallback(sessionId, reason);
@@ -1369,6 +1369,11 @@ HRESULT RDSClientSessionController::offerFile(
 	if (m_deviceAccessSession && !(m_fileOnlySession ? m_fileSessionReady : m_transportReadiness.isStreaming()))
 		return E_PENDING;
 	return m_fileTasks.offerFile(path, status);
+}
+
+bool RDSClientSessionController::isListingRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId) const
+{
+	return sessionId == m_sessionId && m_listingRequested && requestId != 0 && requestId == m_activeFileBrowseTaskId;
 }
 
 bool RDSClientSessionController::supportsManagedFiles() const
@@ -1829,6 +1834,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		if (sendResult != ERROR_SUCCESS)
 			return HRESULT_FROM_WIN32(sendResult);
 		m_activeFileBrowseTaskId = requestId;
+		m_listingRequested = action == RDSApplicationAction::BrowseRemoteFilesApplicationAction;
 		*status = action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 			? L"Remote file listing requested; the Server user must authorize one folder."
 			: L"Remote file download requested; explicit Server approval is required.";

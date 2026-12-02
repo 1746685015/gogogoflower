@@ -130,78 +130,56 @@ struct RDSCapturePacingProfile
 	long severeMs;
 };
 
-bool ClassifyHostCursorOperation(RDSDisplayOptionOperation *operation)
+RDSDisplayOptionOperation ClassifyHostCursor(HCURSOR active)
 {
-	if (operation == nullptr)
-		return false;
-	CURSORINFO cursorInfo{};
-	cursorInfo.cbSize = sizeof(cursorInfo);
-	if (!GetCursorInfo(&cursorInfo))
-		return false;
-	if ((cursorInfo.flags & CURSOR_SHOWING) == 0 || cursorInfo.hCursor == nullptr)
-	{
-		*operation = RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
-		return true;
-	}
-
-	const HCURSOR active = cursorInfo.hCursor;
+	if (active == nullptr)
+		return RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
 	if (active == LoadCursorW(nullptr, IDC_ARROW)
 		|| active == LoadCursorW(nullptr, IDC_APPSTARTING))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_IBEAM))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorIBeamDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorIBeamDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_HAND))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorHandDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorHandDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_SIZEWE))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorSizeWEDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorSizeWEDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_SIZENS))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorSizeNSDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorSizeNSDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_SIZENWSE))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorSizeNWSEDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorSizeNWSEDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_SIZENESW))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorSizeNESWDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorSizeNESWDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_WAIT))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorWaitDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorWaitDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_SIZEALL))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorSizeAllDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorSizeAllDisplayOption;
 	}
 	if (active == LoadCursorW(nullptr, IDC_CROSS))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorCrossDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorCrossDisplayOption;
 	}
 
 	ICONINFO iconInfo{};
 	if (!GetIconInfo(active, &iconInfo))
 	{
-		*operation = RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
-		return true;
+		return RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
 	}
 	bool isOpaqueArrow = false;
 	if (iconInfo.hbmColor != nullptr)
@@ -218,10 +196,9 @@ bool ClassifyHostCursorOperation(RDSDisplayOptionOperation *operation)
 		DeleteObject(iconInfo.hbmMask);
 	if (iconInfo.hbmColor != nullptr)
 		DeleteObject(iconInfo.hbmColor);
-	*operation = isOpaqueArrow
+	return isOpaqueArrow
 		? RDSDisplayOptionOperation::HostCursorArrowDisplayOption
 		: RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
-	return true;
 }
 
 RDSCapturePacingProfile PacingProfileForMode(RDSDisplayQualityMode mode)
@@ -1087,15 +1064,27 @@ void RDSSharingProbe::syncHostCursorShape()
 {
 	if (!m_isOpen || m_displayOptionsAttendee <= CONST_ATTENDEE_ID_HOST || !m_displayOptionsChannel.isOpen())
 		return;
-	RDSDisplayOptionOperation current = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
-	if (!ClassifyHostCursorOperation(&current))
+	CURSORINFO cursor{sizeof(cursor)};
+	if (!GetCursorInfo(&cursor))
 		return;
+	const HCURSOR active = (cursor.flags & CURSOR_SHOWING) ? cursor.hCursor : nullptr;
+	const auto now = std::chrono::steady_clock::now();
+	// A custom shape needs GDI bitmap inspection. Recheck periodically in case Windows recycles its handle.
+	if (m_hasSentHostCursor && active == m_classifiedCursor && now < m_cursorRecheckAt)
+		return;
+	const auto current = ClassifyHostCursor(active);
+	m_classifiedCursor = active;
+	m_cursorRecheckAt = now + std::chrono::seconds(1);
 	if (m_hasSentHostCursor && current == m_lastSentHostCursor)
 		return;
 	if (SUCCEEDED(m_displayOptionsChannel.send(m_displayOptionsAttendee, current)))
 	{
 		m_lastSentHostCursor = current;
 		m_hasSentHostCursor = true;
+	}
+	else
+	{
+		m_hasSentHostCursor = false;
 	}
 }
 

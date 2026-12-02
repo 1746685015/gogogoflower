@@ -7,6 +7,7 @@
  */
 
 #include <windows.h>
+#include <vfw.h>
 
 #include <chrono>
 #include <iostream>
@@ -18,6 +19,34 @@
 
 namespace
 {
+bool ReadLastFrame(const std::wstring &path, LONG minimumFrames)
+{
+	AVIFileInit();
+	PAVIFILE file = nullptr;
+	PAVISTREAM stream = nullptr;
+	bool valid = false;
+	if (AVIFileOpenW(&file, path.c_str(), OF_READ, nullptr) == AVIERR_OK
+		&& AVIFileGetStream(file, &stream, streamtypeVIDEO, 0) == AVIERR_OK)
+	{
+		const LONG count = AVIStreamLength(stream);
+		BITMAPINFOHEADER format{};
+		LONG size = sizeof(format);
+		std::vector<BYTE> pixels(64 * 64 * 4);
+		LONG bytes = 0;
+		LONG samples = 0;
+		valid = count >= minimumFrames && AVIStreamReadFormat(stream, 0, &format, &size) == AVIERR_OK
+			&& format.biWidth == 64 && format.biHeight == 64 && format.biBitCount == 32
+			&& AVIStreamRead(stream, count - 1, 1, pixels.data(), static_cast<LONG>(pixels.size()), &bytes, &samples) == AVIERR_OK
+			&& bytes == static_cast<LONG>(pixels.size()) && samples == 1;
+	}
+	if (stream != nullptr)
+		AVIStreamRelease(stream);
+	if (file != nullptr)
+		AVIFileRelease(file);
+	AVIFileExit();
+	return valid;
+}
+
 std::wstring TestPath()
 {
 	std::vector<wchar_t> directory(32768, L'\0');
@@ -59,19 +88,23 @@ int main()
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(450));
 	const HRESULT stopResult = recorder.stop();
-	WIN32_FILE_ATTRIBUTE_DATA information = {};
-	const bool validFile = SUCCEEDED(stopResult)
-		&& GetFileAttributesExW(
-			path.c_str(),
-			GetFileExInfoStandard,
-			&information) != FALSE
-		&& information.nFileSizeLow > 1024;
+	const bool validFile = SUCCEEDED(stopResult) && ReadLastFrame(path, 2);
 	DeleteFileW(path.c_str());
 	if (!validFile || recorder.isRecording())
 	{
 		std::cerr << "Recorder did not finalize a valid AVI file.\n";
 		return 4;
 	}
+	// A single-frame, low-rate recording must be immediately usable after start returns.
+	if (FAILED(recorder.start(path, bounds, 1)))
+		return 5;
+	const auto before = std::chrono::steady_clock::now();
+	const HRESULT stopped = recorder.stop();
+	const auto stopTime = std::chrono::steady_clock::now() - before;
+	const bool readable = SUCCEEDED(stopped) && ReadLastFrame(path, 1);
+	DeleteFileW(path.c_str());
+	if (!readable || stopTime >= std::chrono::milliseconds(900))
+		return 6;
 	std::cout << "Screen recorder tests passed.\n";
 	return 0;
 }
