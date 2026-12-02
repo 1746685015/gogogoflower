@@ -1,0 +1,6 @@
+﻿"sample","transport","backend","workload","source_to_viewer_us","updates","input_us","rx_before_hide","rx_from_hide","observed_peak_pending_read"
+"1","kcp","loopback","scroll-and-hide","833936","24","846370","455328","507617","0"
+"2","kcp","loopback","scroll-and-hide","917056","24","844663","459244","558860","1116"
+"3","kcp","loopback","scroll-and-hide","619562","24","844289","468374","340866","0"
+"4","kcp","loopback","scroll-and-hide","707863","24","846112","461648","441705","0"
+"5","kcp","loopback","scroll-and-hide","771508","24","841937","461029","465135","1116"
