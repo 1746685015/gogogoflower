@@ -88,6 +88,7 @@ public:
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
 	void setActivityCallback(std::function<void()> callback);
+	void setTargetUnsentQueueMilliseconds(std::uint64_t milliseconds);
 	RDSKcpUdpSessionMetrics metrics() const;
 	RDSConnectionCounters connectionCounters() const;
 

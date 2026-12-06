@@ -53,11 +53,14 @@ public:
 	unsigned int authLockoutRemainingSeconds() const;
 	bool canRevokeControl() const;
 	void revokeControl();
+	void setRequireControlApproval(bool requireApproval);
+	std::size_t activeParticipantCount() const;
 	std::wstring status() const;
 	const std::wstring &connectionIssue() const { return m_connectionIssue; }
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
-		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent, bool fileOnly = false);
+		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent,
+		bool fileOnly = false, bool fileRequireHostAuth = false, bool terminalOnly = false);
 	virtual void onRelayEvent(const RDSRelayEvent &event) override;
 	virtual void onRelayDataOffer(
 		const RDSRelaySessionId &sessionId,
@@ -83,6 +86,16 @@ private:
 		UINT message,
 		WPARAM wordParameter,
 		LPARAM longParameter);
+	static LRESULT CALLBACK filesPopupProcedure(
+		HWND window,
+		UINT message,
+		WPARAM wordParameter,
+		LPARAM longParameter);
+	static LRESULT CALLBACK fullscreenBasketProcedure(
+		HWND window,
+		UINT message,
+		WPARAM wordParameter,
+		LPARAM longParameter);
 	LRESULT handleMessage(
 		UINT message,
 		WPARAM wordParameter,
@@ -90,21 +103,47 @@ private:
 	bool createControls();
 	bool createApplicationMenu();
 	bool createRemoteFilesPanel();
+	void openInSessionFilesWindow();
+	void closeInSessionFilesWindow();
+	void ensureFullscreenBasketWindow();
+	void updateFullscreenBasketWindow();
+	void destroyFullscreenBasketWindow();
+	void paintFullscreenBasket(HDC dc) const;
+	void drawViewerToolbarButton(const DRAWITEMSTRUCT &item) const;
 	void showConnectionDetails();
 	void layoutControls(int width, int height);
 	int layoutViewerToolbar(int width);
+	void syncViewerToolbarLayout();
 	void layoutFullscreen(int width, int height);
 	void updateWhiteboardControls();
 	void updateViewerOptionControls();
+	void syncRecordingCaptureExclusions();
+	void refreshNoticeBanner();
+	void updateCommandControls();
 	void setControlButtonLabel(const wchar_t *label);
 	void toggleFullscreen();
 	void setFullscreen(bool fullscreen);
 	void toggleDrawer(bool forceExpand = false);
 	void updateDrawerVisibility();
+	void toggleWindowedBasket();
+	void updateWindowedBasketVisibility();
+	void showOwnerLauncher();
 	void resizeFullscreenToMonitor();
 	void updateFullscreenShortcut(bool active);
 	void stopViewerPresentation();
+	bool isManagedSessionUi() const;
+	bool isTerminalOnlyWindow() const;
 	bool isManagedViewer() const;
+	void applyTerminalOnlyLayoutMode();
+	void copyAiTroubleshootingPrompt();
+	void showBatchScriptMenu();
+	void navigateCommandHistory(int delta);
+	void appendTerminalRaw(const std::wstring &rawChunk);
+	void setLogViewMode(bool showTerminal);
+	void updateTerminalContextFromOutput(const std::wstring &chunk);
+	void refreshTerminalStatusContext();
+	void sendLocalBatchFile();
+	void updateAiCopyButtonLabel();
 	bool isTemporaryAccessAvailable() const;
 	void toggleConnection();
 	void connectToRelay();
@@ -179,17 +218,46 @@ private:
 	HWND m_quickFileButton = nullptr;
 	HWND m_quickDisplayButton = nullptr;
 	HWND m_quickTerminalButton = nullptr;
+	HWND m_quickDiagnosticsButton = nullptr;
+	HWND m_copyAiPromptButton = nullptr;
+	HWND m_quickBatchButton = nullptr;
+	HWND m_logViewSwitchButton = nullptr;
+	HWND m_quickRecordButton = nullptr;
 	HWND m_qualityButton = nullptr;
 	HWND m_wallpaperButton = nullptr;
+	HWND m_audioButton = nullptr;
 	HWND m_cursorButton = nullptr;
+	HWND m_scaleModeButton = nullptr;
 	HWND m_drawerButton = nullptr;
+	HWND m_windowedBasketButton = nullptr;
+	HWND m_showLauncherButton = nullptr;
+	HWND m_noticeBanner = nullptr;
+	HBRUSH m_noticeAmberBrush = nullptr;
+	HBRUSH m_noticeBlueBrush = nullptr;
+	HBRUSH m_noticeGreenBrush = nullptr;
+	HBRUSH m_noticeRedBrush = nullptr;
+	HBRUSH m_viewerCanvasBrush = nullptr;
+	HBRUSH m_terminalBgBrush = nullptr;
+	std::wstring m_sessionLogBuffer;
+	std::wstring m_terminalBuffer;
+	std::wstring m_terminalRemoteIdentity;
+	std::wstring m_terminalRemoteCwd;
+	bool m_showingTerminalView = false;
+	std::vector<std::wstring> m_commandHistory;
+	std::size_t m_commandHistoryIndex = 0;
+	std::wstring m_commandHistoryDraft;
+	RDSBannerTone m_noticeBannerTone = RDSBannerTone::NoneBannerTone;
+	bool m_noticeBannerVisible = false;
+	bool m_wasTerminalReady = false;
 	bool m_drawerExpanded = false;
+	bool m_windowedBasketExpanded = false;
 	HMENU m_sessionMenu;
 	HMENU m_windowedMenu;
 	WINDOWPLACEMENT m_windowedPlacement;
 	LONG_PTR m_windowedStyle;
 	LONG_PTR m_sessionHostStyle;
 	HFONT m_uiFont = nullptr;
+	HFONT m_monoFont = nullptr;
 	int m_dpi;
 	RDSRelayConnection m_connection;
 	IRDSRelayApplicationController *m_controller;
@@ -218,9 +286,37 @@ private:
 	std::wstring m_filePeerCode;
 	bool m_deviceAccessPersistent;
 	bool m_fileOnly;
+	bool m_fileRequireHostAuth = false;
+	bool m_terminalOnly = false;
+	bool m_terminalOnlyWelcomeShown = false;
+	std::wstring m_lastDiagnosticReport;
+	ULONGLONG m_aiPromptCopiedUntil = 0;
 	bool m_temporaryAccessConsumed;
 	unsigned int m_dispatchDepth = 0;
 	std::chrono::steady_clock::time_point m_deviceAccessEnabledAt;
+	struct RDSFullscreenBasketItem
+	{
+		int commandId = 0;
+		std::wstring label;
+		RECT rect{};
+		bool active = false;
+		bool danger = false;
+		bool primary = false;
+	};
+
+	HWND m_filesPopupWindow = nullptr;
+	HWND m_fsToolbarWindow = nullptr;
+	bool m_fsBasketExpanded = false;
+	bool m_fsBasketPinned = false;
+	int m_fsBasketHoveredIndex = -1;
+	int m_fsBasketPressedIndex = -1;
+	bool m_fsBasketTrackingLeave = false;
+	RECT m_fsBasketLastRect{};
+	bool m_fsBasketLastExpanded = false;
+	bool m_fsBasketLastVisible = false;
+	std::wstring m_fsBasketLastSignature;
+	int m_viewerToolbarHeight = 0;
+	std::vector<RDSFullscreenBasketItem> m_fsBasketItems;
 	std::unique_ptr<RDSRemoteFilesPanel> m_remoteFiles;
 	std::unique_ptr<RDSConnectionDetails> m_connectionDetails;
 };

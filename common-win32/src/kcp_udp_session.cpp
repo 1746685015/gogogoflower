@@ -50,7 +50,14 @@ namespace
 #endif
 
 constexpr std::size_t KCP_WORKER_READ_CHUNK_SIZE = 32U * 1024U;
-constexpr std::size_t KCP_WORKER_WRITE_CHUNK_SIZE = 32U * 1024U;
+constexpr std::size_t KCP_WORKER_WRITE_CHUNK_SIZE = 16U * 1024U;
+constexpr std::size_t KCP_MINIMUM_UNSENT_BUDGET_BYTES = 16U * 1024U;
+constexpr std::size_t KCP_INITIAL_UNSENT_BUDGET_BYTES = 32U * 1024U;
+constexpr std::size_t KCP_MAXIMUM_UNSENT_BUDGET_BYTES = 192U * 1024U;
+constexpr std::uint64_t KCP_TARGET_UNSENT_QUEUE_MS = 40ULL;
+constexpr std::size_t KCP_SEGMENT_PAYLOAD_MSS = remote::KCP_MAXIMUM_DATAGRAM_SIZE - 24U;
+constexpr std::size_t KCP_RECEIVE_STAGING_BYTES = 32U * 1024U;
+constexpr std::size_t KCP_RECEIVE_PRESSURE_DIVISOR = 8U;
 constexpr std::size_t KCP_MAXIMUM_RECEIVE_BATCH = 256;
 constexpr int KCP_UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024;
 constexpr auto KCP_FAST_REBIND_PROBE_IDLE = std::chrono::milliseconds(2000);
@@ -314,9 +321,9 @@ namespace remote
 
 RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
 	: maximumPendingWriteBytes(256U * 1024U)
-	, maximumPendingReadBytes(1024U * 1024U)
+	, maximumPendingReadBytes(KCP_RECEIVE_STAGING_BYTES)
 	, helloIntervalMilliseconds(500)
-	, pollIntervalMilliseconds(10)
+	, pollIntervalMilliseconds(5)
 	, bindingTimeoutMilliseconds(15000)
 	, acknowledgementTimeoutMilliseconds(15000)
 	, keepaliveIntervalMilliseconds(5000)
@@ -397,6 +404,7 @@ public:
 	std::size_t pendingWriteBytes() const;
 	std::size_t pendingReadBytes() const;
 	void setActivityCallback(std::function<void()> callback);
+	void setTargetUnsentQueueMilliseconds(std::uint64_t milliseconds);
 	RDSKcpUdpSessionMetrics metrics() const;
 
 private:
@@ -414,6 +422,7 @@ private:
 	void notifyActivity();
 	void setState(RDSKcpUdpSessionState stateValue, int errorCode);
 	bool offerExpired() const;
+	std::size_t unsentBackpressureBudgetLocked() const;
 	std::int64_t estimatedRelayNowUnixLocked(std::int64_t nowMs) const;
 	int startInternal(
 		const RDSDataOffer &offer,
@@ -447,6 +456,7 @@ private:
 	std::int64_t m_serverTimeBaseUnix;
 	std::int64_t m_serverTimeBaseSteadyMs;
 	std::atomic<std::int64_t> m_leaseDeadlineMs;
+	std::atomic<std::uint64_t> m_targetUnsentQueueMs{KCP_TARGET_UNSENT_QUEUE_MS};
 };
 
 RDSKcpUdpSession::RDSKcpUdpSessionData::RDSKcpUdpSessionData(
@@ -602,6 +612,44 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::lastError() const
 	return m_lastError.load();
 }
 
+std::size_t RDSKcpUdpSession::RDSKcpUdpSessionData::unsentBackpressureBudgetLocked() const
+{
+	// Keep enough unsent staging data queued so KCP never starves between worker ticks
+	// while strictly preventing multi-second video bufferbloat (especially on legacy Win7
+	// hosts without FrameCaptureIntervalInMs, where immediate transport backpressure forces
+	// rdpencom to coalesce stale scroll regions instead of building a 6-7s backlog).
+	const std::size_t hardCap = (std::min)(
+		m_configuration.maximumPendingWriteBytes,
+		KCP_MAXIMUM_UNSENT_BUDGET_BYTES);
+	std::size_t budget = KCP_INITIAL_UNSENT_BUDGET_BYTES;
+	if (m_kcpMetrics.estimatedBandwidthBytesPerSecond > 0)
+	{
+		// Respect targetMs directly instead of scaling upward with smoothedRtt (which includes
+		// standing router queueing and would expand the staging buffer during congestion).
+		const std::uint64_t targetMs = m_targetUnsentQueueMs.load(std::memory_order_relaxed);
+		const std::uint64_t targetBytes =
+			(m_kcpMetrics.estimatedBandwidthBytesPerSecond * targetMs) / 1000ULL;
+		budget = static_cast<std::size_t>((std::min<std::uint64_t>)(
+			hardCap,
+			(std::max<std::uint64_t>)(KCP_MINIMUM_UNSENT_BUDGET_BYTES, targetBytes)));
+	}
+	else
+	{
+		const std::uint32_t window = (std::min)(
+			m_kcpMetrics.congestionWindow,
+			m_kcpMetrics.remoteWindow);
+		if (window > 0)
+		{
+			const std::uint64_t windowBytes =
+				static_cast<std::uint64_t>(window) * KCP_MAXIMUM_DATAGRAM_SIZE;
+			budget = static_cast<std::size_t>((std::min<std::uint64_t>)(
+				hardCap,
+				(std::max<std::uint64_t>)(KCP_INITIAL_UNSENT_BUDGET_BYTES, windowBytes)));
+		}
+	}
+	return (std::min)(budget, m_configuration.maximumPendingWriteBytes);
+}
+
 int RDSKcpUdpSession::RDSKcpUdpSessionData::write(
 	const std::uint8_t *data,
 	std::size_t length)
@@ -615,6 +663,21 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::write(
 	std::lock_guard<std::mutex> lock(m_mutex);
 	if (m_pendingWriteBytes + length
 		> m_configuration.maximumPendingWriteBytes)
+		return WSAEWOULDBLOCK;
+	const std::uint32_t activeWindow = (std::min)(
+		m_kcpMetrics.congestionWindow,
+		m_kcpMetrics.remoteWindow);
+	const std::size_t pendingOverflowSegments =
+		(activeWindow > 0 && m_kcpMetrics.pendingSendSegments > static_cast<int>(activeWindow))
+			? static_cast<std::size_t>(m_kcpMetrics.pendingSendSegments) - activeWindow
+			: 0U;
+	const std::size_t kcpUnsentSegments = (std::max)(
+		static_cast<std::size_t>((std::max)(0, m_kcpMetrics.queuedSendSegments)),
+		pendingOverflowSegments);
+	const std::size_t kcpUnsentBytes = kcpUnsentSegments * KCP_MAXIMUM_DATAGRAM_SIZE;
+	const std::size_t totalUnsentBytes = m_pendingWriteBytes + kcpUnsentBytes;
+	const std::size_t budget = unsentBackpressureBudgetLocked();
+	if (totalUnsentBytes > 0 && (totalUnsentBytes >= budget || totalUnsentBytes + length > budget))
 		return WSAEWOULDBLOCK;
 	std::size_t offset = 0;
 	while (offset < length)
@@ -665,6 +728,8 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::read(
 			? lastError()
 			: WSA_OPERATION_ABORTED;
 
+	const bool wasReadBackpressured =
+		m_pendingReadBytes > m_configuration.maximumPendingReadBytes / KCP_RECEIVE_PRESSURE_DIVISOR;
 	std::size_t copied = 0;
 	while (copied < capacity && !m_pendingReads.empty())
 	{
@@ -681,8 +746,20 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::read(
 			m_pendingReadOffset = 0;
 		}
 	}
+	// Wake the KCP worker immediately whenever draining frees receive buffer space so
+	// pullReads() empties KCP rcv_queue and reopens rmt_wnd in <1 ms instead of stalling.
+	if (copied > 0 && wasReadBackpressured && m_wakeEvent != nullptr)
+		SetEvent(m_wakeEvent);
 	*bytesRead = copied;
 	return ERROR_SUCCESS;
+}
+
+void RDSKcpUdpSession::RDSKcpUdpSessionData::setTargetUnsentQueueMilliseconds(std::uint64_t milliseconds)
+{
+	const std::uint64_t clamped = (std::max<std::uint64_t>)(12ULL, (std::min<std::uint64_t>)(milliseconds, 120ULL));
+	m_targetUnsentQueueMs.store(clamped, std::memory_order_relaxed);
+	if (m_wakeEvent != nullptr)
+		SetEvent(m_wakeEvent);
 }
 
 std::size_t RDSKcpUdpSession::RDSKcpUdpSessionData::pendingWriteBytes() const
@@ -735,6 +812,8 @@ RDSKcpUdpSessionMetrics RDSKcpUdpSession::RDSKcpUdpSessionData::metrics() const
 
 void RDSKcpUdpSession::RDSKcpUdpSessionData::run()
 {
+	// Keep KCP pacing and input forwarding responsive even when the local RDP encoder/decoder is busy.
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	const RDSScopedHighResolutionTimer highResolutionTimer;
 	WSADATA winsockData = {};
 	int result = WSAStartup(MAKEWORD(2, 2), &winsockData);
@@ -874,6 +953,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 		TIMER_ALL_ACCESS));
 
 	auto nextHello = std::chrono::steady_clock::time_point::min();
+	std::uint32_t bindingHelloAttempts = 0;
 	auto nextFastProbe = std::chrono::steady_clock::time_point::min();
 	auto nextSocketRecreate = std::chrono::steady_clock::time_point::min();
 	const auto bindingDeadline = std::chrono::steady_clock::now()
@@ -886,6 +966,8 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 	bool hasTinyBatchDeadline = false;
 	std::uint32_t tinyBatchDeadlineMs = 0;
 	std::uint32_t lastDataFlushMs = 0;
+	std::uint32_t receiveWindowRampSegments = 0U;
+	std::chrono::steady_clock::time_point lastReceiveWindowRampAt{};
 	while (!m_stopRequested.load())
 	{
 		if (offerExpired())
@@ -907,8 +989,21 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 						WSAEventSelect(socketHolder->get(), socketEvent.get(), FD_READ);
 				}
 			}
-			const auto interval = channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState
-				? m_configuration.helloIntervalMilliseconds : m_configuration.keepaliveIntervalMilliseconds;
+			std::uint32_t interval = m_configuration.keepaliveIntervalMilliseconds;
+			if (channel->state() == RDSKcpChannelState::WaitingForReadyKcpChannelState)
+			{
+				// Probe aggressively at <=80 ms for the first ~0.8 s so cross-WAN peers whose
+				// DATA_OFFERs arrive slightly staggered complete UDP route binding immediately
+				// instead of idling for a full 500 ms interval.
+				interval = bindingHelloAttempts < 10U
+					? (std::min<std::uint32_t>)(m_configuration.helloIntervalMilliseconds, 80U)
+					: m_configuration.helloIntervalMilliseconds;
+				++bindingHelloAttempts;
+			}
+			else
+			{
+				bindingHelloAttempts = 0;
+			}
 			nextHello = now + std::chrono::milliseconds(interval);
 		}
 
@@ -974,6 +1069,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 					{
 						WSAEventSelect(socketHolder->get(), socketEvent.get(), FD_READ);
 						nextHello = std::chrono::steady_clock::time_point::min();
+						bindingHelloAttempts = 0;
 					}
 				}
 			}
@@ -1008,22 +1104,70 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 		if (channelResult != RDSKcpChannelResult::SuccessKcpChannelResult
 			&& channelResult != RDSKcpChannelResult::NoDataKcpChannelResult)
 			return WSAEPROTONOSUPPORT;
+		{
+			std::size_t queuedReadBytes = 0;
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				queuedReadBytes = m_pendingReadBytes;
+			}
+			// Keep the full flight window while the viewer drains smoothly. Apply backpressure
+			// early when decoding falls behind, and ramp the receive window back up progressively
+			// (8 -> 16 -> 32 -> 64 -> 128 -> unlimited) instead of snapping open to 192 segments at once.
+			if (queuedReadBytes <= m_configuration.maximumPendingReadBytes / KCP_RECEIVE_PRESSURE_DIVISOR)
+			{
+				if (receiveWindowRampSegments == 0U)
+				{
+					channel->setAdvertisedReceiveWindowLimit(std::nullopt);
+				}
+				else
+				{
+					const int kcpRecvQueued = channel->metrics().receiveQueueSegments;
+					if (kcpRecvQueued == 0
+						&& (activeNow - lastReceiveWindowRampAt) >= std::chrono::milliseconds(40))
+					{
+						if (receiveWindowRampSegments >= 128U)
+							receiveWindowRampSegments = 0U;
+						else
+							receiveWindowRampSegments = (std::min)(
+								std::uint32_t{128U}, receiveWindowRampSegments * 2U);
+						lastReceiveWindowRampAt = activeNow;
+					}
+					channel->setAdvertisedReceiveWindowLimit(
+						receiveWindowRampSegments == 0U
+							? std::nullopt
+							: std::optional<std::uint32_t>(receiveWindowRampSegments));
+				}
+			}
+			else
+			{
+				const std::size_t freeBytes = queuedReadBytes < m_configuration.maximumPendingReadBytes
+					? (m_configuration.maximumPendingReadBytes - queuedReadBytes)
+					: 0U;
+				const std::uint32_t freeSegments = freeBytes == 0U
+					? 0U
+					: static_cast<std::uint32_t>((std::max<std::size_t>)(
+						1U, (freeBytes + KCP_SEGMENT_PAYLOAD_MSS - 1U) / KCP_SEGMENT_PAYLOAD_MSS));
+				receiveWindowRampSegments = (std::max)(std::uint32_t{8U}, freeSegments);
+				lastReceiveWindowRampAt = activeNow;
+				channel->setAdvertisedReceiveWindowLimit(freeSegments);
+			}
+		}
 		const std::uint32_t kcpNowMs = MonotonicMilliseconds();
 		bool flushNow = false;
 		if (pushedBytes > 0)
 		{
-			// Coalesce rapid high-polling-rate mouse moves (<= 96 bytes) for up to 3 ms when
+			// Coalesce rapid high-polling-rate mouse moves (<= 96 bytes) for up to 2 ms when
 			// an active flight is already in progress, slashing 500-1000 Hz mouse UDP overhead
 			// while keeping first moves, clicks, and video frames at 0 ms flush latency.
 			const bool deferTinyMouseMove = pushedBytes <= 96U
 				&& channel->metrics().pendingSendSegments > 1
-				&& static_cast<std::int32_t>(kcpNowMs - lastDataFlushMs) < 3;
+				&& static_cast<std::int32_t>(kcpNowMs - lastDataFlushMs) < 2;
 			if (deferTinyMouseMove)
 			{
 				if (!hasTinyBatchDeadline)
 				{
 					hasTinyBatchDeadline = true;
-					tinyBatchDeadlineMs = lastDataFlushMs + 3U;
+					tinyBatchDeadlineMs = lastDataFlushMs + 2U;
 				}
 			}
 			else
@@ -1066,16 +1210,27 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 					{
 						WSAEventSelect(socketHolder->get(), socketEvent.get(), FD_READ);
 						nextHello = std::chrono::steady_clock::time_point::min();
+						bindingHelloAttempts = 0;
 					}
 				}
 				break;
 			}
 		}
 		const RDSKcpMetrics metrics = channel->metrics();
+		bool writeHeadroomOpened = false;
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
+			const bool drainedSegments = metrics.queuedSendSegments < m_kcpMetrics.queuedSendSegments
+				|| metrics.pendingSendSegments < m_kcpMetrics.pendingSendSegments;
 			m_kcpMetrics = metrics;
+			const std::size_t kcpUnsentBytes =
+				static_cast<std::size_t>((std::max)(0, m_kcpMetrics.queuedSendSegments))
+				* KCP_MAXIMUM_DATAGRAM_SIZE;
+			writeHeadroomOpened = (drainedSegments || pushedBytes > 0)
+				&& (m_pendingWriteBytes + kcpUnsentBytes < unsentBackpressureBudgetLocked());
 		}
+		if (writeHeadroomOpened)
+			notifyActivity();
 		// Trigger an early NAT-rebind probe if outgoing segments see no inbound reply for 2s.
 		if (metrics.pendingSendSegments > 0
 			&& activeNow - lastInboundAt >= KCP_FAST_REBIND_PROBE_IDLE
@@ -1221,13 +1376,15 @@ RDSKcpChannelResult RDSKcpUdpSession::RDSKcpUdpSessionData::pushWrites(
 			m_pendingWriteBytes -= front.size();
 			m_pendingWrites.pop_front();
 		}
+		if (drainedBytes > 0)
+		{
+			// Atomically reflect newly queued KCP segments before releasing m_mutex so
+			// concurrent write() calls cannot observe a stale queuedSendSegments==0 window.
+			m_kcpMetrics = channel->metrics();
+		}
 	}
-	if (drainedBytes > 0)
-	{
-		if (pushedBytes != nullptr)
-			*pushedBytes = drainedBytes;
-		notifyActivity();
-	}
+	if (drainedBytes > 0 && pushedBytes != nullptr)
+		*pushedBytes = drainedBytes;
 	return finalResult;
 }
 
@@ -1398,6 +1555,11 @@ void RDSKcpUdpSession::setActivityCallback(std::function<void()> callback)
 	m_data->setActivityCallback(std::move(callback));
 }
 
+void RDSKcpUdpSession::setTargetUnsentQueueMilliseconds(std::uint64_t milliseconds)
+{
+	m_data->setTargetUnsentQueueMilliseconds(milliseconds);
+}
+
 RDSKcpUdpSessionMetrics RDSKcpUdpSession::metrics() const
 {
 	return m_data->metrics();
@@ -1411,6 +1573,11 @@ RDSConnectionCounters RDSKcpUdpSession::connectionCounters() const
 		return counters;
 	counters.transport = RDSConnectionTransport::KcpConnectionTransport;
 	counters.rttMilliseconds = values.kcp.smoothedRttMilliseconds > 0 ? values.kcp.smoothedRttMilliseconds : -1;
+	const std::uint64_t sendQueueMs = values.estimatedSendQueueMilliseconds();
+	counters.sendQueueMilliseconds = static_cast<int>((std::min<std::uint64_t>)(sendQueueMs, 60000ULL));
+	counters.pendingReceiveBytes = values.pendingReadBytes;
+	counters.kcpReceiveQueueBytes = static_cast<std::size_t>((std::max)(0, values.kcp.receiveQueueSegments))
+		* KCP_SEGMENT_PAYLOAD_MSS;
 	counters.hasByteCounters = true;
 	counters.uploadBytes = values.sentBytes;
 	counters.downloadBytes = values.receivedBytes;

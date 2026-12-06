@@ -10,7 +10,9 @@
 
 #include <windows.h>
 #include <commdlg.h>
+#include <knownfolders.h>
 #include <objbase.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <array>
@@ -18,7 +20,10 @@
 #include <cstdint>
 #include <chrono>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -28,6 +33,7 @@
 #include "remote/dialog_owner.h"
 #include "remote/persistent_config.h"
 #include "remote/session_ui_text.h"
+#include "remote/shell_path.h"
 
 namespace
 {
@@ -43,6 +49,178 @@ std::wstring MakeFolderArchivePath()
 		return {};
 	}
 	return (std::filesystem::path(path.data()) / (std::wstring(L"rds-folder-") + token + L".rdbak")).wstring();
+}
+
+std::wstring FormatByteSize(std::uint64_t bytes)
+{
+	std::wostringstream out;
+	out << std::fixed << std::setprecision(1);
+	if (bytes >= 1024ULL * 1024ULL * 1024ULL)
+		out << (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) << L" GB";
+	else if (bytes >= 1024ULL * 1024ULL)
+		out << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << L" MB";
+	else if (bytes >= 1024ULL)
+		out << (static_cast<double>(bytes) / 1024.0) << L" KB";
+	else
+		return std::to_wstring(bytes) + L" B";
+	return out.str();
+}
+
+std::wstring FormatHexHresult(HRESULT hr)
+{
+	std::wostringstream out;
+	out << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0')
+		<< static_cast<unsigned long>(hr);
+	return out.str();
+}
+
+std::wstring FormatReceiverCancelReason(HRESULT hr, bool preparing)
+{
+	if (preparing && hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS))
+		return L"the destination already exists; existing data was preserved";
+	const DWORD win32 = (hr == E_ACCESSDENIED)
+		? ERROR_ACCESS_DENIED
+		: (HRESULT_FACILITY(hr) == FACILITY_WIN32 ? static_cast<DWORD>(HRESULT_CODE(hr)) : 0UL);
+	if (win32 == ERROR_ACCESS_DENIED || win32 == ERROR_PRIVILEGE_NOT_HELD)
+		return L"receiver access denied writing destination (win32=5)";
+	if (win32 == ERROR_DISK_FULL || win32 == ERROR_HANDLE_DISK_FULL)
+		return L"receiver disk full (win32=112)";
+	if (win32 == ERROR_WRITE_PROTECT)
+		return L"receiver drive is write-protected (win32=19)";
+	if (win32 == ERROR_SHARING_VIOLATION || win32 == ERROR_LOCK_VIOLATION)
+		return L"receiver target file is in use (win32=32)";
+	if (win32 == ERROR_PATH_NOT_FOUND || win32 == ERROR_FILE_NOT_FOUND)
+		return L"receiver destination folder not found (win32=3)";
+	if (win32 == ERROR_NOT_READY || win32 == ERROR_DEVICE_NOT_CONNECTED)
+		return L"receiver drive is not ready (win32=21)";
+	if (win32 == ERROR_FILENAME_EXCED_RANGE)
+		return L"receiver path too long (win32=206)";
+	if (win32 == ERROR_INVALID_NAME || win32 == ERROR_BAD_PATHNAME)
+		return L"receiver destination path is invalid (win32=123)";
+	return (preparing
+		? L"the receiver could not prepare the selected destination (hr="
+		: L"invalid chunk offset or file write failure (hr=")
+		+ FormatHexHresult(hr) + L")";
+}
+
+std::wstring LocalizeFileCancelReason(const std::wstring &reason)
+{
+	if (reason.empty())
+		return L"传输已取消";
+	if (reason == L"receiver denied the file offer")
+		return L"接收端拒绝或取消了本次上传授权";
+	if (reason == L"select a target drive folder before uploading")
+		return L"请先选择一个远程磁盘目录（如 D:\\ 或 C:\\）后再上传";
+	if (reason == L"cancelled by the local user")
+		return L"对方已主动取消传输";
+	if (reason == L"paused by the local user")
+		return L"传输已暂停（已保留断点续传数据）";
+	if (reason == L"another incoming file task is active")
+		return L"对方正在接收另一个文件，请稍后重试";
+	if (reason == L"the destination already exists; existing data was preserved")
+		return L"目标位置已存在同名文件，原有数据已保留";
+	if (reason == L"receiver access denied writing destination (win32=5)")
+	{
+		return L"接收端无权限写入该目录（拒绝访问 Win32=5）：被控端为标准权限时写入 C:\\Program Files 等系统目录会被 UAC 拦截；请改传到桌面/文档等用户目录，或以管理员身份重启被控端";
+	}
+	if (reason == L"receiver disk full (win32=112)")
+		return L"接收端目标磁盘空间不足（Win32=112），请清理磁盘空间或更换保存盘符后重试";
+	if (reason == L"receiver drive is write-protected (win32=19)")
+		return L"接收端目标磁盘为只读/写保护状态（Win32=19），无法写入";
+	if (reason == L"receiver target file is in use (win32=32)")
+		return L"接收端目标文件正被其他程序占用（Win32=32），请关闭占用程序后重试";
+	if (reason == L"receiver destination folder not found (win32=3)")
+		return L"接收端目标文件夹不存在或已被移动（Win32=3），请刷新远程目录后重试";
+	if (reason == L"receiver drive is not ready (win32=21)")
+		return L"接收端目标驱动器未就绪（Win32=21，可能是空光驱或已拔出的移动设备）";
+	if (reason == L"receiver path too long (win32=206)")
+		return L"接收端目标路径过长（Win32=206），请改选更浅的目录后重试";
+	if (reason == L"receiver destination path is invalid (win32=123)")
+		return L"接收端目标路径或文件名无效（Win32=123）";
+	if (reason == L"the receiver could not prepare the selected destination")
+	{
+		return L"接收端无法写入所选保存路径（若为 C:\\Program Files 等系统目录，可能被 UAC 拒绝；请改传到桌面/文档或以管理员身份重启被控端）";
+	}
+	constexpr std::wstring_view PREPARE_PREFIX = L"the receiver could not prepare the selected destination (";
+	if (reason.size() > PREPARE_PREFIX.size() && reason.compare(0, PREPARE_PREFIX.size(), PREPARE_PREFIX) == 0
+		&& reason.back() == L')')
+	{
+		const std::wstring code = reason.substr(PREPARE_PREFIX.size(), reason.size() - PREPARE_PREFIX.size() - 1U);
+		return L"接收端无法写入所选保存路径（" + code + L"），请检查目录权限与磁盘空间";
+	}
+	if (reason == L"file transfer timed out waiting for data")
+		return L"等待文件数据超时";
+	if (reason == L"invalid chunk offset or file write failure")
+		return L"文件写入失败或分块偏移异常";
+	constexpr std::wstring_view WRITE_PREFIX = L"invalid chunk offset or file write failure (";
+	if (reason.size() > WRITE_PREFIX.size() && reason.compare(0, WRITE_PREFIX.size(), WRITE_PREFIX) == 0
+		&& reason.back() == L')')
+	{
+		const std::wstring code = reason.substr(WRITE_PREFIX.size(), reason.size() - WRITE_PREFIX.size() - 1U);
+		return L"接收端写入文件数据失败（" + code + L"），请检查磁盘空间与权限";
+	}
+	return reason;
+}
+
+std::wstring DefaultSessionReceiveDirectory()
+{
+	PWSTR knownPath = nullptr;
+	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &knownPath)) && knownPath != nullptr)
+	{
+		const std::wstring base(knownPath);
+		CoTaskMemFree(knownPath);
+		return (std::filesystem::path(base) / L"RemoteDesktopReceived").wstring();
+	}
+	if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &knownPath)) && knownPath != nullptr)
+	{
+		const std::wstring base(knownPath);
+		CoTaskMemFree(knownPath);
+		return (std::filesystem::path(base) / L"RemoteDesktopReceived").wstring();
+	}
+	std::array<wchar_t, MAX_PATH> tempDir{};
+	if (GetTempPathW(static_cast<DWORD>(tempDir.size()), tempDir.data()) != 0)
+		return (std::filesystem::path(tempDir.data()) / L"RemoteDesktopReceived").wstring();
+	return {};
+}
+
+bool IsUsableReceiveDirectory(const std::wstring &directory)
+{
+	if (directory.empty())
+		return false;
+	const DWORD attributes = GetFileAttributesW(directory.c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES
+		&& (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+		&& (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+		&& remote::HasSafePathComponents(directory, false);
+}
+
+std::wstring ResolveNonOverwritingPath(const std::wstring &directory, const std::wstring &fileName)
+{
+	const std::filesystem::path baseDir(directory);
+	const std::filesystem::path direct = baseDir / fileName;
+	if (GetFileAttributesW(direct.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return direct.wstring();
+	const std::filesystem::path original(fileName);
+	const std::wstring stem = original.stem().wstring();
+	const std::wstring ext = original.extension().wstring();
+	for (unsigned int index = 1U; index <= 999U; ++index)
+	{
+		const std::filesystem::path candidate = baseDir / (stem + L" (" + std::to_wstring(index) + L")" + ext);
+		if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES)
+			return candidate.wstring();
+	}
+	return {};
+}
+
+std::wstring FolderDisplayName(const std::wstring &directory)
+{
+	const std::filesystem::path path(directory);
+	std::wstring leaf = path.filename().wstring();
+	if (leaf.empty())
+		leaf = directory;
+	if (leaf.size() > 64U)
+		leaf.resize(64U);
+	return leaf;
 }
 }
 
@@ -169,6 +347,15 @@ void RDSFileTaskController::stop()
 	m_connection = nullptr;
 	m_sessionId = RDSRelaySessionId();
 	m_senderRequestId = 0;
+	m_awaitingOfferApproval = false;
+	m_pendingOfferName.clear();
+	m_bannerStage = RDSFileBannerStage::NoneFileBannerStage;
+	m_bannerFileName.clear();
+	m_bannerTotalBytes = 0;
+	m_bannerDetail.clear();
+	m_bannerExpiresAt = {};
+	m_senderVerifying.store(false);
+	m_authorizedReceiveDir.clear();
 	m_senderConfirmedOffset = 0;
 	m_senderSubmittedOffset.store(0);
 	m_senderError.store(ERROR_SUCCESS);
@@ -184,11 +371,17 @@ void RDSFileTaskController::stop()
 	m_senderPlacement = RDSFileOffer();
 	m_managedDestination = {};
 	m_localApproval = {};
+	m_receiveFolderCallback = {};
 }
 
 void RDSFileTaskController::setLocalApproval(std::function<HRESULT(const std::function<HRESULT()> &)> approve)
 {
 	m_localApproval = std::move(approve);
+}
+
+void RDSFileTaskController::setReceiveFolderCallback(std::function<void(const std::wstring &)> onAuthorizedFolder)
+{
+	m_receiveFolderCallback = std::move(onAuthorizedFolder);
 }
 
 HRESULT RDSFileTaskController::runLocalApproval(const std::function<HRESULT()> &action) const
@@ -235,9 +428,17 @@ HRESULT RDSFileTaskController::prepareOffer(const std::wstring &path, const RDSF
 	m_senderConfirmedOffset = 0;
 	m_senderSubmittedOffset.store(0);
 	m_preparationPath = path;
+	m_awaitingOfferApproval = false;
+	m_pendingOfferName = std::filesystem::path(path).filename().wstring();
+	m_bannerStage = RDSFileBannerStage::PreparingFileBannerStage;
+	m_bannerFileName = m_pendingOfferName;
+	m_bannerTotalBytes = 0;
+	m_bannerDetail.clear();
+	m_bannerExpiresAt = {};
+	m_senderVerifying.store(false);
 	m_backupRoot.clear();
 	m_backupPlan = {};
-	*status = L"Preparing file and computing SHA-256 in the background. File / Cancel transfer stops this task.";
+	*status = L"正在准备文件「" + m_pendingOfferName + L"」并计算 SHA-256 校验值…";
 	const HRESULT result = startPreparation(false);
 	if (SUCCEEDED(result) && placement.kind != RDSFileOfferKind::LegacyFileOfferKind)
 		expectManagedFile(*requestId);
@@ -291,6 +492,69 @@ RDSFileProgress RDSFileTaskController::fileProgress() const
 			progress.confirmedBytes = m_receiverConfirmedOffset.load();
 	}
 	return progress;
+}
+
+bool RDSFileTaskController::isWaitingForApproval() const
+{
+	return m_senderRequestId != 0 && m_awaitingOfferApproval;
+}
+
+std::wstring RDSFileTaskController::pendingOfferName() const
+{
+	return m_pendingOfferName;
+}
+
+RDSFileBannerStage RDSFileTaskController::bannerStage() const
+{
+	if (m_bannerStage == RDSFileBannerStage::TransferringFileBannerStage && m_senderVerifying.load())
+		return RDSFileBannerStage::VerifyingFileBannerStage;
+	if ((m_bannerStage == RDSFileBannerStage::CompletedFileBannerStage
+			|| m_bannerStage == RDSFileBannerStage::FailedFileBannerStage)
+		&& m_bannerExpiresAt != std::chrono::steady_clock::time_point{}
+		&& std::chrono::steady_clock::now() >= m_bannerExpiresAt)
+	{
+		return RDSFileBannerStage::NoneFileBannerStage;
+	}
+	return m_bannerStage;
+}
+
+std::wstring RDSFileTaskController::bannerSummary(const std::wstring &remoteFolderLabel) const
+{
+	const RDSFileBannerStage stage = bannerStage();
+	const std::wstring targetSuffix = remoteFolderLabel.empty()
+		? std::wstring{}
+		: L" → 被控端「" + remoteFolderLabel + L"」";
+	switch (stage)
+	{
+	case RDSFileBannerStage::PreparingFileBannerStage:
+		return L"正在准备文件「" + m_bannerFileName + L"」并计算 SHA-256 校验值…";
+	case RDSFileBannerStage::WaitingApprovalFileBannerStage:
+		return L"等待被控端本机授权接收目录以保存「" + m_bannerFileName + L"」（"
+			+ FormatByteSize(m_bannerTotalBytes)
+			+ L"）——确认期间远程键鼠已暂停，首次授权后本会话后续文件自动保存。";
+	case RDSFileBannerStage::TransferringFileBannerStage:
+	{
+		const std::uint64_t confirmed = m_senderConfirmedOffset.load();
+		const unsigned int percent = m_bannerTotalBytes > 0
+			? static_cast<unsigned int>((std::min<std::uint64_t>)(100ULL, (confirmed * 100ULL) / m_bannerTotalBytes))
+			: 100U;
+		return L"文件上传中：「" + m_bannerFileName + L"」" + std::to_wstring(percent) + L"%（"
+			+ FormatByteSize(confirmed) + L" / " + FormatByteSize(m_bannerTotalBytes) + L"）"
+			+ targetSuffix;
+	}
+	case RDSFileBannerStage::VerifyingFileBannerStage:
+		return L"文件上传完成，正在等待被控端完成 SHA-256 完整性校验：「" + m_bannerFileName + L"」…";
+	case RDSFileBannerStage::CompletedFileBannerStage:
+		return L"✓ 文件传输完成：「" + m_bannerFileName + L"」（"
+			+ FormatByteSize(m_bannerTotalBytes) + L"，SHA-256 校验通过）" + targetSuffix;
+	case RDSFileBannerStage::FailedFileBannerStage:
+		return L"✕ 文件传输未完成"
+			+ (m_bannerFileName.empty() ? std::wstring{} : L"（「" + m_bannerFileName + L"」）")
+			+ (m_bannerDetail.empty() ? L"。" : L"：" + m_bannerDetail);
+	case RDSFileBannerStage::NoneFileBannerStage:
+	default:
+		return {};
+	}
 }
 
 void RDSFileTaskController::closeSource()
@@ -424,7 +688,11 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 	{
 		if (m_senderWorker.joinable())
 			m_senderWorker.join();
-		*status = L"File transmission stopped with error " + std::to_wstring(senderError) + L".";
+		*status = L"文件传输中断（错误码 " + std::to_wstring(senderError) + L"）。";
+		m_bannerStage = RDSFileBannerStage::FailedFileBannerStage;
+		m_bannerDetail = L"传输连接中断（错误码 " + std::to_wstring(senderError) + L"）";
+		m_bannerExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+		m_senderVerifying.store(false);
 		finishManagedFile(m_senderRequestId, false, *status);
 		m_senderRequestId = 0;
 		closeSource();
@@ -436,9 +704,13 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 		if (m_senderRequestId != 0 && m_senderWorker.joinable() && confirmed != m_reportedOffset)
 		{
 			m_reportedOffset = confirmed;
-			*status = L"File upload confirmed " + std::to_wstring(confirmed) + L"/"
-				+ std::to_wstring(m_source.offer().fileSize) + L" bytes, in flight "
-				+ std::to_wstring(pendingWriteBytes()) + L" bytes.";
+			const std::uint64_t total = m_source.offer().fileSize;
+			const unsigned int percent = total > 0
+				? static_cast<unsigned int>((std::min<std::uint64_t>)(100ULL, (confirmed * 100ULL) / total))
+				: 100U;
+			*status = L"文件上传中：「" + m_source.offer().fileName + L"」"
+				+ std::to_wstring(percent) + L"%（" + FormatByteSize(confirmed)
+				+ L" / " + FormatByteSize(total) + L"）";
 			return S_OK;
 		}
 		return S_FALSE;
@@ -454,7 +726,10 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 	{
 		if (m_correlatedOffer)
 			sendCancel(m_senderRequestId, L"file preparation failed");
-		*status = L"File preparation failed. Error " + std::to_wstring(static_cast<unsigned long>(m_preparationResult));
+		*status = L"文件准备失败（错误码 " + std::to_wstring(static_cast<unsigned long>(m_preparationResult)) + L"）。";
+		m_bannerStage = RDSFileBannerStage::FailedFileBannerStage;
+		m_bannerDetail = L"读取本地文件或校验计算失败";
+		m_bannerExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 		finishManagedFile(m_senderRequestId, false, *status);
 		m_senderRequestId = 0;
 		closeSource();
@@ -494,8 +769,16 @@ HRESULT RDSFileTaskController::pollPreparation(std::wstring *status)
 		*status = L"Creating the approved backup in the background. File / Cancel transfer stops this task.";
 		return startPreparation(false);
 	}
-	*status = L"File offered: " + m_source.offer().fileName + L" ("
-		+ std::to_wstring(m_source.offer().fileSize) + L" bytes); receiver approval required.";
+	m_awaitingOfferApproval = true;
+	m_pendingOfferName = m_source.offer().fileName;
+	m_bannerStage = RDSFileBannerStage::WaitingApprovalFileBannerStage;
+	m_bannerFileName = m_source.offer().fileName;
+	m_bannerTotalBytes = m_source.offer().fileSize;
+	m_bannerDetail.clear();
+	m_bannerExpiresAt = {};
+	*status = L"已发送文件请求「" + m_source.offer().fileName + L"」（"
+		+ FormatByteSize(m_source.offer().fileSize)
+		+ L"），等待被控端确认接收目录（首次授权后本会话后续文件自动保存，不覆盖同名文件）。";
 	AppendTaskAuditRecord(m_auditRole, L"file-offered", m_sessionId, m_senderRequestId, L"pending");
 	return S_OK;
 }
@@ -543,13 +826,19 @@ HRESULT RDSFileTaskController::cancel(std::wstring *status)
 	m_sink.cancel(true);
 	m_backupPlan = {};
 	m_senderRequestId = 0;
+	m_awaitingOfferApproval = false;
+	m_pendingOfferName.clear();
+	m_bannerStage = RDSFileBannerStage::FailedFileBannerStage;
+	m_bannerDetail = L"已在本地取消传输";
+	m_bannerExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	m_senderVerifying.store(false);
 	m_receiverRequestId = 0;
 	m_senderSubmittedOffset.store(0);
 	m_senderConfirmedOffset.store(0);
 	m_senderError.store(ERROR_SUCCESS);
 	m_preparationStage = RDSPreparationStage::IdlePreparationStage;
 	m_sourceReady.store(false);
-	*status = L"File and backup tasks cancelled. Resumable incoming partial files were retained.";
+	*status = L"已取消文件／备份传输任务（未完成接收的断点数据已保留）。";
 	return S_OK;
 }
 
@@ -612,20 +901,36 @@ HRESULT RDSFileTaskController::handleMessage(
 		}
 		else
 		{
-			approval = runLocalApproval([&]()
+			const auto ext = std::filesystem::path(offer.fileName).extension().wstring();
+			const bool reuseAuthorizedDir = _wcsicmp(ext.c_str(), L".rdsbackup") != 0
+				&& IsUsableReceiveDirectory(m_authorizedReceiveDir);
+			if (reuseAuthorizedDir)
 			{
 				targetPath = chooseTargetPath(offer, &overwriteApproved);
-				return targetPath.empty() ? S_FALSE : S_OK;
-			});
+				approval = targetPath.empty() ? S_FALSE : S_OK;
+			}
+			else
+			{
+				approval = runLocalApproval([&]()
+				{
+					targetPath = chooseTargetPath(offer, &overwriteApproved);
+					return targetPath.empty() ? S_FALSE : S_OK;
+				});
+			}
 		}
 		if (m_connection != connection || m_sessionId != sessionId || m_receiverRequestId != requestId)
 			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 		if (FAILED(approval) || targetPath.empty())
 		{
 			m_receiverRequestId = 0;
-			*status = L"Incoming file was denied by the local user.";
+			const bool missingDriveDir = approval == HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+			*status = missingDriveDir
+				? L"上传已取消：请先选择一个远程磁盘目录。"
+				: L"本机已取消或拒绝接收文件「" + offer.fileName + L"」。";
 			finishManagedFile(requestId, false, *status);
-			return sendCancel(requestId, L"receiver denied the file offer");
+			return sendCancel(requestId, missingDriveDir
+				? L"select a target drive folder before uploading"
+				: L"receiver denied the file offer");
 		}
 		m_receiverOffer = offer;
 		m_receiverConfirmedOffset.store(0);
@@ -652,7 +957,7 @@ HRESULT RDSFileTaskController::handleMessage(
 			sendCancel(requestId, L"receiver could not start the file worker");
 			return E_OUTOFMEMORY;
 		}
-		*status = L"Incoming file approved. Preparing the destination in the background.";
+		*status = L"已确认接收文件「" + offer.fileName + L"」（" + FormatByteSize(offer.fileSize) + L"），正在后台写入…";
 		if (m_fileProgress.requestId == requestId)
 		{
 			m_fileProgress.state = RDSFileProgressState::TransferringFileProgressState;
@@ -680,6 +985,13 @@ HRESULT RDSFileTaskController::handleMessage(
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		if (m_senderWorker.joinable())
 			return offset <= m_senderSubmittedOffset.load() ? S_FALSE : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		m_awaitingOfferApproval = false;
+		m_bannerStage = RDSFileBannerStage::TransferringFileBannerStage;
+		m_bannerFileName = m_source.offer().fileName;
+		m_bannerTotalBytes = m_source.offer().fileSize;
+		m_bannerDetail.clear();
+		m_bannerExpiresAt = {};
+		m_senderVerifying.store(false);
 		m_senderConfirmedOffset.store(offset);
 		m_reportedOffset = offset;
 		m_senderSubmittedOffset.store(offset);
@@ -700,7 +1012,8 @@ HRESULT RDSFileTaskController::handleMessage(
 			m_fileProgress.state = RDSFileProgressState::TransferringFileProgressState;
 			m_fileProgress.totalBytes = m_source.offer().fileSize;
 		}
-		*status = L"Receiver approved the file; streaming from offset " + std::to_wstring(offset) + L".";
+		*status = L"对方已确认接收「" + m_source.offer().fileName + L"」（共 "
+			+ FormatByteSize(m_source.offer().fileSize) + L"），正在上传…";
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::FileChunkRelayMessageType)
@@ -768,9 +1081,18 @@ HRESULT RDSFileTaskController::handleMessage(
 				!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		verified = verified && digest == m_source.offer().sha256;
+		m_bannerStage = verified
+			? RDSFileBannerStage::CompletedFileBannerStage
+			: RDSFileBannerStage::FailedFileBannerStage;
+		m_bannerFileName = m_source.offer().fileName;
+		m_bannerTotalBytes = m_source.offer().fileSize;
+		m_bannerDetail = verified ? L"" : L"SHA-256 校验未通过，请重试";
+		m_bannerExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+		m_senderVerifying.store(false);
 		*status = verified
-			? L"Receiver verified the complete file with SHA-256."
-			: L"Receiver reported a file verification failure.";
+			? L"文件传输完成：「" + m_source.offer().fileName + L"」（"
+				+ FormatByteSize(m_source.offer().fileSize) + L"，SHA-256 校验通过）。"
+			: L"文件「" + m_source.offer().fileName + L"」校验失败，请重试传输。";
 		AppendTaskAuditRecord(
 			m_auditRole,
 			L"file-complete",
@@ -781,6 +1103,8 @@ HRESULT RDSFileTaskController::handleMessage(
 		m_stopRequested.store(true);
 		m_senderAckAvailable.notify_all();
 		m_senderRequestId = 0;
+		m_awaitingOfferApproval = false;
+		m_pendingOfferName.clear();
 		if (m_senderWorker.joinable())
 			m_senderWorker.join();
 		m_senderError.store(ERROR_SUCCESS);
@@ -809,6 +1133,12 @@ HRESULT RDSFileTaskController::handleMessage(
 			m_sourceReady.store(false);
 			m_senderError.store(ERROR_SUCCESS);
 			m_senderRequestId = 0;
+			m_awaitingOfferApproval = false;
+			m_bannerStage = RDSFileBannerStage::FailedFileBannerStage;
+			m_bannerDetail = LocalizeFileCancelReason(reason);
+			m_bannerExpiresAt = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+			m_senderVerifying.store(false);
+			m_pendingOfferName.clear();
 			closeSource();
 		}
 		if (requestId == m_receiverRequestId)
@@ -817,7 +1147,7 @@ HRESULT RDSFileTaskController::handleMessage(
 			m_sink.cancel(true);
 			m_receiverRequestId = 0;
 		}
-		*status = L"File task cancelled: " + reason;
+		*status = L"文件传输已中止：" + LocalizeFileCancelReason(reason) + L"。";
 		finishManagedFile(requestId, false, *status);
 		AppendTaskAuditRecord(m_auditRole, L"file-cancelled", m_sessionId, requestId, L"cancelled");
 		return S_OK;
@@ -865,11 +1195,11 @@ HRESULT RDSFileTaskController::pollReceiver(std::wstring *status)
 	else
 	{
 		*status = result == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)
-			? L"A file or folder already exists at the destination. Existing data was preserved."
+			? L"目标位置已存在同名文件或文件夹，原有数据已保留。"
 			: m_receiverVerified
-			? L"Incoming file committed after SHA-256 verification."
-			: L"Incoming file task failed. Error " + std::to_wstring(static_cast<unsigned long>(result))
-				+ L". Unfinished data is retained when valid.";
+			? L"文件接收完成（SHA-256 校验通过）。"
+			: L"文件接收失败：" + LocalizeFileCancelReason(FormatReceiverCancelReason(result, !m_receiverReady.load()))
+				+ L"（" + FormatHexHresult(result) + L"）。";
 	}
 	finishManagedFile(m_receiverRequestId, m_receiverVerified, m_receiverVerified ? L"" : *status);
 	AppendTaskAuditRecord(m_auditRole, L"file-verified", m_sessionId, m_receiverRequestId,
@@ -897,9 +1227,7 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 			return;
 		if (FAILED(m_receiverResult))
 		{
-			sendCancel(requestId, m_receiverResult == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS)
-				? L"the destination already exists; existing data was preserved"
-				: L"the receiver could not prepare the selected destination");
+			sendCancel(requestId, FormatReceiverCancelReason(m_receiverResult, true));
 			m_receiverDone.store(true);
 			return;
 		}
@@ -969,7 +1297,7 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 			if (FAILED(m_receiverResult))
 			{
 				m_receiverDone.store(true);
-				sendCancel(requestId, L"invalid chunk offset or file write failure");
+				sendCancel(requestId, FormatReceiverCancelReason(m_receiverResult, false));
 				return;
 			}
 			m_receiverConfirmedOffset.store(m_sink.confirmedOffset());
@@ -992,7 +1320,7 @@ void RDSFileTaskController::receiveFileWorker(std::uint64_t requestId, RDSFileOf
 	}
 }
 
-std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const
+std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved)
 {
 	*overwriteApproved = false;
 #if defined(RDS_FILE_TASK_TEST_FIXTURE)
@@ -1002,18 +1330,62 @@ std::wstring RDSFileTaskController::chooseTargetPath(const RDSFileOffer &offer, 
 		return AutomaticReceivePath(offer);
 	}
 #endif
+	const auto extension = std::filesystem::path(offer.fileName).extension().wstring();
+	const bool isBackupArchive = _wcsicmp(extension.c_str(), L".rdsbackup") == 0;
+	if (!isBackupArchive)
+	{
+		// Session-scoped authorized receive folder: authorize ONCE per session, then auto-save
+		// subsequent files with safe non-overwriting duplicate naming ("name (1).ext") so
+		// neither repeated save dialogs nor two-layer overwrite popups interrupt workflow.
+		if (!IsUsableReceiveDirectory(m_authorizedReceiveDir))
+		{
+			m_authorizedReceiveDir.clear();
+			const std::wstring defaultDir = DefaultSessionReceiveDirectory();
+			const std::wstring title = L"授权本次会话的文件接收目录";
+			const std::wstring prompt = L"远控端请求发送文件：「" + offer.fileName + L"」（"
+				+ FormatByteSize(offer.fileSize) + L"）\n\n"
+				+ L"默认接收目录：\n" + defaultDir + L"\n\n"
+				+ L"• 点击「是」：授权该目录，本次会话后续发送的文件将自动保存并自动重命名同名文件（绝不覆盖原文件），无需重复确认。\n"
+				+ L"• 点击「否」：手动选择其他接收目录（本次会话同样自动复用）。\n"
+				+ L"• 点击「取消」：拒绝接收此文件。";
+			const int decision = ShowSessionMessageBox(
+				m_owner,
+				prompt.c_str(),
+				title.c_str(),
+				MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
+			std::wstring chosenDir;
+			if (decision == IDYES)
+			{
+				std::error_code ec;
+				std::filesystem::create_directories(defaultDir, ec);
+				chosenDir = defaultDir;
+			}
+			else if (decision == IDNO)
+			{
+				if (!ChooseFileSystemFolder(DialogOwner(m_owner), L"选择本次会话的文件接收目录", &chosenDir))
+					return {};
+			}
+			else
+			{
+				return {};
+			}
+			if (!IsUsableReceiveDirectory(chosenDir))
+				return {};
+			m_authorizedReceiveDir = chosenDir;
+			if (m_receiveFolderCallback)
+				m_receiveFolderCallback(FolderDisplayName(m_authorizedReceiveDir));
+		}
+		return ResolveNonOverwritingPath(m_authorizedReceiveDir, offer.fileName);
+	}
+
 	std::vector<wchar_t> path(32768, L'\0');
 	if (offer.fileName.size() >= path.size())
 		return std::wstring();
 	std::copy(offer.fileName.begin(), offer.fileName.end(), path.begin());
-	const auto extension = std::filesystem::path(offer.fileName).extension().wstring();
-	const bool isBackupArchive = _wcsicmp(extension.c_str(), L".rdsbackup") == 0;
-	const std::wstring backupDirectory = isBackupArchive ? LoadBackupStorageDirectory() : std::wstring{};
+	const std::wstring backupDirectory = LoadBackupStorageDirectory();
 	const HINSTANCE instance = GetModuleHandleW(nullptr);
-	const auto title = (isBackupArchive
-		? SessionUiText(instance, IDS_SESSION_BACKUP_RECEIVE, L"Confirm backup storage destination")
-		: SessionUiText(instance, IDS_SESSION_FILE_RECEIVE_PROMPT, L"Choose where to save the incoming file"))
-		+ L" (" + std::to_wstring(offer.fileSize) + L" " + SessionUiText(instance, IDS_SESSION_FILE_BYTES, L"bytes") + L")";
+	const auto title = SessionUiText(instance, IDS_SESSION_BACKUP_RECEIVE, L"Confirm backup storage destination")
+		+ L" (" + FormatByteSize(offer.fileSize) + L")";
 	std::wstring destination;
 	if (!backupDirectory.empty())
 	{
@@ -1120,6 +1492,7 @@ void RDSFileTaskController::sendFileWorker(
 	}
 	if (!m_stopRequested.load())
 	{
+		m_senderVerifying.store(true);
 		const int result = m_connection->sendTaskMessage(
 			RDSRelayMessageType::FileFinishRelayMessageType,
 			requestId,

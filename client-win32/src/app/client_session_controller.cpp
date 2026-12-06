@@ -22,6 +22,7 @@
 
 #include "remote/backup_archive.h"
 #include "remote/device_access.h"
+#include "remote/diagnostics.h"
 #include "remote/invitation_xml.h"
 #include "remote/remote_file_browser.h"
 #include "remote/task_audit.h"
@@ -31,6 +32,8 @@
 namespace
 {
 constexpr std::uint64_t KEY_EXCHANGE_REQUEST_ID = 1;
+constexpr auto CHANNEL_PROBE_TIMEOUT = std::chrono::seconds(8);
+constexpr auto CHANNEL_PROBE_INTERVAL = std::chrono::seconds(1);
 
 bool IsKeyExchangeMessage(remote::RDSRelayMessageType messageType)
 {
@@ -111,6 +114,24 @@ std::wstring OemOutputToWide(const std::vector<std::uint8_t> &output)
 		requiredSize) != requiredSize)
 		return L"[command output could not be decoded]";
 	return value;
+}
+
+std::wstring DescribeCommandStatus(const remote::RDSCommandResult &result)
+{
+	switch (result.status)
+	{
+	case remote::RDSCommandCompletionStatus::CompletedCommandCompletionStatus:
+		return L"正常完成（退出码 " + std::to_wstring(result.exitCode) + L"）";
+	case remote::RDSCommandCompletionStatus::TimedOutCommandCompletionStatus:
+		return L"执行超时已自动终止";
+	case remote::RDSCommandCompletionStatus::CancelledCommandCompletionStatus:
+		return result.exitCode == ERROR_CANCELLED
+			? L"已主动关闭或取消"
+			: L"已取消（退出码 " + std::to_wstring(result.exitCode) + L"）";
+	case remote::RDSCommandCompletionStatus::FailedCommandCompletionStatus:
+	default:
+		return L"执行失败（退出码 " + std::to_wstring(result.exitCode) + L"）";
+	}
 }
 
 std::wstring KcpStateStatus(const remote::RDSKcpUdpSessionMetrics &metrics)
@@ -234,22 +255,22 @@ HRESULT RDSClientSessionController::onPaired(
 	m_sessionId = sessionId;
 	m_loopback = backend == RDSRdpBackend::LoopbackRdpBackend;
 	m_fileTasks.initialize(GetParent(m_sessionHost), connection, sessionId);
+	m_fileTasks.setManagedDestination([this](std::uint64_t requestId, const RDSFileOffer &offer,
+		std::wstring *target)
+	{
+		const auto expectedKind = m_managedPull.directory ? RDSFileOfferKind::FolderFileOfferKind
+			: RDSFileOfferKind::ManagedFileOfferKind;
+		if (!supportsManagedFiles() || requestId != m_managedPullId || offer.kind != expectedKind
+			|| offer.scope != m_managedPull.scope || !offer.folder.empty()
+			|| offer.fileName != std::filesystem::path(m_managedPull.source).filename().wstring())
+		{
+			return E_ACCESSDENIED;
+		}
+		*target = (std::filesystem::path(m_managedPull.destination) / offer.fileName).wstring();
+		return S_OK;
+	});
 	if (m_fileOnlySession)
 	{
-		m_fileTasks.setManagedDestination([this](std::uint64_t requestId, const RDSFileOffer &offer,
-			std::wstring *target)
-		{
-			const auto expectedKind = m_managedPull.directory ? RDSFileOfferKind::FolderFileOfferKind
-				: RDSFileOfferKind::ManagedFileOfferKind;
-			if (!m_managedFileSession || requestId != m_managedPullId || offer.kind != expectedKind
-				|| offer.scope != m_managedPull.scope || !offer.folder.empty()
-				|| offer.fileName != std::filesystem::path(m_managedPull.source).filename().wstring())
-			{
-				return E_ACCESSDENIED;
-			}
-			*target = (std::filesystem::path(m_managedPull.destination) / offer.fileName).wstring();
-			return S_OK;
-		});
 		m_fileHandshakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(TRANSPORT_READY_TIMEOUT_SECONDS);
 		const HRESULT result = beginKeyExchange(connection, sessionId);
 		if (FAILED(result))
@@ -506,6 +527,33 @@ HRESULT RDSClientSessionController::completeKeyExchange(std::wstring *status)
 	{
 		return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 	}
+	if (m_terminalOnlySession && m_deviceAccessSession)
+	{
+		m_keyExchange.reset();
+		m_pendingDataOfferSessionId = RDSRelaySessionId();
+		m_hasPendingDataOffer = false;
+		m_pendingPeerFingerprint = peerFingerprint;
+		m_transportReadiness = RDSTransportReadiness();
+		m_transportReadiness.initTls(m_sessionId, RDSDataEndpointRole::ClientDataEndpointRole);
+		const std::vector<std::uint8_t> termReady(TERMINAL_ONLY_READY_TAG.begin(), TERMINAL_ONLY_READY_TAG.end());
+		const int sendResult = m_connection != nullptr
+			? m_connection->sendTaskMessage(
+				RDSRelayMessageType::ViewerReadyRelayMessageType,
+				TRANSPORT_READY_REQUEST_ID,
+				m_sessionId,
+				termReady)
+			: ERROR_INVALID_STATE;
+		if (sendResult != ERROR_SUCCESS)
+		{
+			if (m_connection != nullptr)
+				m_connection->closeSession(m_sessionId);
+			stop();
+			return HRESULT_FROM_WIN32(sendResult);
+		}
+		m_terminalOnlyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		*status = L"设备身份已验证，正在建立纯 TLS 加密终端／AI 排障通道（无需 RDP 与 UDP）…";
+		return S_OK;
+	}
 	RDSAeadKeyMaterial keyMaterial;
 	if (m_keyExchange->takeKeyMaterial(&keyMaterial)
 		!= RDSKeyExchangeResult::SuccessKeyExchangeResult)
@@ -579,6 +627,13 @@ HRESULT RDSClientSessionController::onInvitation(
 		}, [this](long sender, RDSRdpBatchMessage message)
 		{
 			receiveRdpBatchGrant(sender, std::move(message));
+		}, [this](long sender, RDSDisplayTelemetryMessage telemetry)
+		{
+			receiveDisplayTelemetry(sender, std::move(telemetry));
+		}));
+		m_audioChannelReady = SUCCEEDED(m_viewer.enableAudio([this](long sender, const RDSAudioChannelMessage &message)
+		{
+			receiveAudio(sender, message);
 		}));
 		resetDisplayOptionState();
 		if (m_loopback)
@@ -611,6 +666,37 @@ HRESULT RDSClientSessionController::onInvitation(
 	ClearSensitiveString(&connectionString);
 	if (FAILED(result))
 	{
+		if (IsMissingRdpComponent(result) && m_deviceAccessSession && m_connection != nullptr)
+		{
+			if (m_bridge)
+			{
+				m_bridge->stop();
+				m_bridge.reset();
+			}
+			if (m_stream)
+			{
+				m_stream->shutdown();
+				m_stream.Reset();
+			}
+			if (m_kcpSession)
+			{
+				m_kcpSession->stop();
+				m_kcpSession.reset();
+			}
+			m_terminalOnlySession = true;
+			m_rdpDegradedFallback = true;
+			m_terminalOnlyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			const std::vector<std::uint8_t> termReady(TERMINAL_ONLY_READY_TAG.begin(), TERMINAL_ONLY_READY_TAG.end());
+			if (m_connection->sendTaskMessage(
+				RDSRelayMessageType::ViewerReadyRelayMessageType,
+				TRANSPORT_READY_REQUEST_ID,
+				m_sessionId,
+				termReady) == ERROR_SUCCESS)
+			{
+				notifyViewerOptionsState();
+				return S_FALSE;
+			}
+		}
 		connection->closeSession(sessionId);
 		stop();
 		return result;
@@ -631,13 +717,16 @@ HRESULT RDSClientSessionController::onControlMessage(
 		return E_INVALIDARG;
 	if (m_fileOnlySession)
 		return E_ACCESSDENIED;
-	if (m_deviceAccessSession && !m_transportReadiness.isStreaming())
+	if (m_deviceAccessSession && !m_terminalOnlyReady && !m_transportReadiness.isStreaming())
 		return E_PENDING;
 
 	if (messageType == RDSRelayMessageType::ControlGrantedRelayMessageType)
 	{
 		m_controlPending = false;
 		m_controlGranted = true;
+		m_flashBanner = {};
+		m_flashBannerExpiresAt = {};
+		syncViewerControlCursorState();
 		m_viewer.refreshCursorHooks();
 		syncHostCursorVisibility(true);
 		m_viewer.focusViewer();
@@ -652,8 +741,12 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
-		resetDisplayOptionState();
+		resetControlBoundDisplayState();
 		closeWhiteboard();
+		setFlashBanner(
+			RDSBannerTone::BlueBannerTone,
+			L"当前为仅观看模式（被控端需本机同意或已有其他控制者），点击顶部「申请控制」可请求键鼠权限。",
+			std::chrono::seconds(8));
 		notifyViewerOptionsState();
 		*status = L"Control request denied; another controller may be active.";
 		*nextButtonLabel = L"Request control";
@@ -665,8 +758,12 @@ HRESULT RDSClientSessionController::onControlMessage(
 		m_controlGranted = false;
 		if (m_rdpBatchAwaitingApproval)
 			(void)cancelCommandRequest(status);
-		resetDisplayOptionState();
+		resetControlBoundDisplayState();
 		closeWhiteboard();
+		setFlashBanner(
+			RDSBannerTone::AmberBannerTone,
+			L"被控端已收回键鼠控制权，当前为仅观看模式（如需继续操作可点击「申请控制」）。",
+			std::chrono::seconds(6));
 		notifyViewerOptionsState();
 		*status = L"Server revoked control; this Client remains view-only.";
 		*nextButtonLabel = L"Request control";
@@ -734,6 +831,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	}
 	if (messageType == RDSRelayMessageType::TransportReadyRelayMessageType)
 	{
+		if (m_terminalOnlySession || m_terminalOnlyReady)
+			return S_FALSE;
 		if (requestId != TRANSPORT_READY_REQUEST_ID
 			|| !m_transportReadiness.receivePeerReady(payload))
 		{
@@ -744,6 +843,41 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	}
 	if (messageType == RDSRelayMessageType::StreamingRelayMessageType)
 	{
+		const bool isTermReady = requestId == TRANSPORT_READY_REQUEST_ID
+			&& payload.size() == TERMINAL_ONLY_READY_TAG.size()
+			&& std::equal(payload.begin(), payload.end(), TERMINAL_ONLY_READY_TAG.begin());
+		const bool isRdpDegraded = requestId == TRANSPORT_READY_REQUEST_ID
+			&& payload.size() == RDP_DEGRADED_TERM_TAG.size()
+			&& std::equal(payload.begin(), payload.end(), RDP_DEGRADED_TERM_TAG.begin());
+		if (isTermReady || isRdpDegraded)
+		{
+			if (m_bridge)
+			{
+				m_bridge->stop();
+				m_bridge.reset();
+			}
+			if (m_stream)
+			{
+				m_stream->shutdown();
+				m_stream.Reset();
+			}
+			if (m_kcpSession)
+			{
+				m_kcpSession->stop();
+				m_kcpSession.reset();
+			}
+			m_terminalOnlySession = true;
+			m_terminalOnlyReady = true;
+			m_rdpDegradedFallback = m_rdpDegradedFallback || isRdpDegraded;
+			m_terminalOnlyDeadline = {};
+			m_fileSessionReady = true;
+			m_managedFileSession = true;
+			notifyViewerOptionsState();
+			*status = m_rdpDegradedFallback
+				? L"RDP 桌面组件不可用，已自动切换为「无桌面纯终端 + AI 诊断 + 文件传输」应急通道。"
+				: L"纯 TLS 加密终端／AI 排障通道已就绪（无需 RDP 与 UDP）。可点击「开终端」或「AI诊断」。";
+			return S_OK;
+		}
 		if (requestId != TRANSPORT_READY_REQUEST_ID || !m_transportReadiness.receiveStreaming(payload))
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		*status = m_kcpSession
@@ -766,14 +900,16 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		}
 		return S_OK;
 	}
-	if (m_deviceAccessSession && !m_fileOnlySession && !m_transportReadiness.isStreaming())
+	if (m_deviceAccessSession && !m_fileOnlySession && !m_terminalOnlyReady && !m_transportReadiness.isStreaming())
 		return E_PENDING;
 	if (messageType == RDSRelayMessageType::CommandAcceptRelayMessageType)
 	{
 		if (requestId != m_activeCommandTaskId)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 		m_rdpBatchAwaitingApproval = false;
-		*status = L"Command task approved by the Server; execution started.";
+		m_commandAwaitingApproval = false;
+		notifyViewerOptionsState();
+		*status = L"被控端已批准命令，正在执行…";
 		AppendTaskAuditRecord(L"client", L"command-accepted", sessionId, requestId, L"running");
 		return S_OK;
 	}
@@ -788,7 +924,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		clearCommandTask();
-		*status = L"Command task rejected: " + reason;
+		notifyViewerOptionsState();
+		*status = L"远程命令已被拒绝或中止：" + reason + L"。";
 		AppendTaskAuditRecord(L"client", L"command-rejected", sessionId, requestId, L"rejected");
 		return S_OK;
 	}
@@ -796,7 +933,7 @@ HRESULT RDSClientSessionController::onTaskMessage(
 	{
 		if (requestId != m_activeCommandTaskId)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		*status = L"Command output: " + OemOutputToWide(payload);
+		*status = OemOutputToWide(payload);
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::CommandResultRelayMessageType)
@@ -807,11 +944,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 				!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		clearCommandTask();
-		*status = L"Command task finished with exit code "
-			+ std::to_wstring(commandResult.exitCode)
-			+ L" and status "
-			+ std::to_wstring(static_cast<unsigned int>(commandResult.status))
-			+ L".";
+		notifyViewerOptionsState();
+		*status = L"远程命令结束：" + DescribeCommandStatus(commandResult) + L"。";
 		AppendTaskAuditRecord(
 			L"client",
 			L"command-finished",
@@ -829,8 +963,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		m_activeDiagnosticTaskId = 0;
-		*status = L"Approved diagnostic report (review before sharing with an AI tool):\r\n"
-			+ report;
+		notifyViewerOptionsState();
+		*status = L"已收到被控端诊断摘要：\r\n" + report;
 		AppendTaskAuditRecord(
 			L"client",
 			L"diagnostic-received",
@@ -847,7 +981,8 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		m_activeDiagnosticTaskId = 0;
-		*status = L"Diagnostic request was not completed: " + reason;
+		notifyViewerOptionsState();
+		*status = L"诊断信息采集未完成：" + reason + L"。";
 		AppendTaskAuditRecord(
 			L"client",
 			L"diagnostic-rejected",
@@ -861,8 +996,15 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		if (requestId != m_activeTerminalTaskId)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 		m_terminalReady = true;
-		*status = L"Interactive terminal approved. Enter one command in the command "
-			L"box and press Submit for each input; use Tools to close it.";
+		m_terminalState = RDSTerminalState::ReadyTerminalState;
+		m_terminalRequestDeadline = {};
+		m_terminalCloseDeadline = {};
+		syncViewerControlCursorState();
+		setFlashBanner(RDSBannerTone::GreenBannerTone,
+			L"✓ 交互终端已就绪：请直接在下方输入框键入指令按回车发送（点击「关终端」可结束）。",
+			std::chrono::seconds(5));
+		notifyViewerOptionsState();
+		*status = L"交互终端已就绪！请直接在下方输入框输入命令并按回车（如 dir / ipconfig / ver）；点击「关终端」可结束会话。";
 		AppendTaskAuditRecord(
 			L"client",
 			L"terminal-accepted",
@@ -883,20 +1025,40 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		m_activeTerminalTaskId = 0;
 		m_terminalReady = false;
-		*status = L"Interactive terminal rejected or failed: " + reason;
+		m_terminalState = RDSTerminalState::IdleTerminalState;
+		m_terminalRequestDeadline = {};
+		m_terminalCloseDeadline = {};
+		syncViewerControlCursorState();
+		const bool isTimeout = reason.find(L"超时") != std::wstring::npos;
+		const bool isCancelled = reason.find(L"取消") != std::wstring::npos;
+		if (isTimeout)
+		{
+			setFlashBanner(RDSBannerTone::RedBannerTone,
+				L"✕ 交互终端申请已超时（被控端 30 秒内未点击允许），可重新点击「开终端」发起。",
+				std::chrono::seconds(6));
+		}
+		else if (!isCancelled)
+		{
+			setFlashBanner(RDSBannerTone::RedBannerTone,
+				L"✕ 交互终端申请未获批准：" + reason + L"。",
+				std::chrono::seconds(6));
+		}
+		notifyViewerOptionsState();
+		*status = isTimeout ? L"交互终端申请已超时：" + reason + L"。"
+			: L"交互终端未开启：" + reason + L"。";
 		AppendTaskAuditRecord(
 			L"client",
-			L"terminal-rejected",
+			isTimeout ? L"terminal-timeout" : L"terminal-rejected",
 			sessionId,
 			requestId,
-			L"rejected");
+			isTimeout ? L"timeout" : L"rejected");
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::TerminalOutputRelayMessageType)
 	{
 		if (requestId != m_activeTerminalTaskId)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		*status = L"Terminal output: " + OemOutputToWide(payload);
+		*status = OemOutputToWide(payload);
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::TerminalResultRelayMessageType)
@@ -908,9 +1070,12 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		m_activeTerminalTaskId = 0;
 		m_terminalReady = false;
-		*status = L"Interactive terminal finished with exit code "
-			+ std::to_wstring(terminalResult.exitCode) + L" and status "
-			+ std::to_wstring(static_cast<unsigned int>(terminalResult.status)) + L".";
+		m_terminalState = RDSTerminalState::IdleTerminalState;
+		m_terminalRequestDeadline = {};
+		m_terminalCloseDeadline = {};
+		syncViewerControlCursorState();
+		notifyViewerOptionsState();
+		*status = L"交互终端已关闭：" + DescribeCommandStatus(terminalResult) + L"。";
 		AppendTaskAuditRecord(
 			L"client",
 			L"terminal-finished",
@@ -940,7 +1105,7 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		return S_OK;
 	}
 	if ((messageType == RDSRelayMessageType::TaskErrorRelayMessageType
-			|| (m_fileOnlySession && messageType == RDSRelayMessageType::FileCancelRelayMessageType))
+			|| (supportsManagedFiles() && messageType == RDSRelayMessageType::FileCancelRelayMessageType))
 		&& m_activeFileBrowseTaskId != 0 && requestId == m_activeFileBrowseTaskId)
 	{
 		m_activeFileBrowseTaskId = 0;
@@ -952,7 +1117,7 @@ HRESULT RDSClientSessionController::onTaskMessage(
 		return S_OK;
 	}
 	if (messageType == RDSRelayMessageType::FileOfferRelayMessageType
-		&& !m_listingRequested && m_activeFileBrowseTaskId != 0 && (!m_fileOnlySession || requestId == m_activeFileBrowseTaskId))
+		&& !m_listingRequested && m_activeFileBrowseTaskId != 0 && (!supportsManagedFiles() || requestId == m_activeFileBrowseTaskId))
 		m_activeFileBrowseTaskId = 0;
 	if (m_managedPullId != 0 && requestId == m_managedPullId && messageType == RDSRelayMessageType::FileOfferRelayMessageType)
 	{
@@ -964,16 +1129,21 @@ HRESULT RDSClientSessionController::onTaskMessage(
 			return m_fileTasks.cancelManagedFile(status);
 		}
 	}
-	return m_fileTasks.handleMessage(messageType, requestId, payload, status);
+	const HRESULT fileResult = m_fileTasks.handleMessage(messageType, requestId, payload, status);
+	syncViewerControlCursorState();
+	notifyViewerOptionsState();
+	return fileResult;
 }
 
 void RDSClientSessionController::stop()
 {
+	(void)stopRecording();
 	if (m_connection != nullptr && m_sessionId != RDSRelaySessionId())
 		m_connection->clearSessionTaskCipher(m_sessionId);
 	closeWhiteboard();
 	m_whiteboardChannelReady = false;
 	m_displayOptionsChannelReady = false;
+	m_audioChannelReady = false;
 	resetDisplayOptionState();
 	m_fileTasks.stop();
 	if (m_bridge)
@@ -998,6 +1168,9 @@ void RDSClientSessionController::stop()
 	m_connection = nullptr;
 	m_deviceAccessSession = false;
 	m_fileOnlySession = false;
+	m_terminalOnlyReady = false;
+	m_rdpDegradedFallback = false;
+	m_terminalOnlyDeadline = {};
 	m_fileExchangeAuthenticated = false;
 	m_fileSessionReady = false;
 	m_managedFileSession = false;
@@ -1013,12 +1186,16 @@ void RDSClientSessionController::stop()
 	m_activeDiagnosticTaskId = 0;
 	m_activeTerminalTaskId = 0;
 	m_terminalReady = false;
+	m_terminalState = RDSTerminalState::IdleTerminalState;
+	m_terminalRequestDeadline = {};
+	m_terminalCloseDeadline = {};
 	m_activeFileBrowseTaskId = 0;
 }
 
 void RDSClientSessionController::resize(int width, int height)
 {
 	m_viewer.resize(width, height);
+	m_whiteboard.syncToSurface();
 }
 
 bool RDSClientSessionController::supportsControlToggle() const
@@ -1064,7 +1241,7 @@ HRESULT RDSClientSessionController::toggleControl(
 		m_controlPending = false;
 		if (m_rdpBatchAwaitingApproval)
 			(void)cancelCommandRequest(status);
-		resetDisplayOptionState();
+		resetControlBoundDisplayState();
 		closeWhiteboard();
 		notifyViewerOptionsState();
 		*status = L"Control released; this Client remains view-only.";
@@ -1073,7 +1250,8 @@ HRESULT RDSClientSessionController::toggleControl(
 	else
 	{
 		m_controlPending = true;
-		*status = L"Control requested; waiting for Server approval.";
+		notifyViewerOptionsState();
+		*status = L"已请求键鼠控制权，请在被控端电脑弹出的确认框中点击「是」允许控制。";
 		*nextButtonLabel = L"Request pending";
 	}
 	return S_OK;
@@ -1115,15 +1293,91 @@ HRESULT RDSClientSessionController::updateControlLease(
 {
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
-	if (m_transportReadiness.isStreaming())
-		m_viewer.refreshCursorHooks();
 	*nextButtonLabel = L"Request control";
 	const auto now = std::chrono::steady_clock::now();
+	if (m_transportReadiness.isStreaming()
+		&& (m_nextCursorHookRefreshAt == std::chrono::steady_clock::time_point{}
+			|| now >= m_nextCursorHookRefreshAt))
+	{
+		m_viewer.refreshCursorHooks();
+		m_nextCursorHookRefreshAt = now + std::chrono::milliseconds(500);
+	}
+	if (m_recordingPending && !m_screenRecorder.isRecording())
+	{
+		const HRESULT stopped = stopRecording();
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = FAILED(stopped)
+			? L"录屏已中断，请检查磁盘空间和写入权限。错误码 " + std::to_wstring(static_cast<unsigned long>(stopped))
+			: (L"录屏已完成保存（已达单文件安全上限）：" + m_recordingPath);
+		return FAILED(stopped) ? stopped : S_OK;
+	}
+	syncViewerControlCursorState();
+	pollLatencyProbe(now);
+	bool coalesceWheel = false;
+	if (!m_fileOnlySession && m_transportReadiness.isStreaming() && m_kcpSession)
+	{
+		const RDSConnectionCounters wheelCounters = m_kcpSession->connectionCounters();
+		int pendingProbeMs = 0;
+		if (m_pendingProbeSeq != 0)
+		{
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				now - m_pendingProbeSentAt).count();
+			pendingProbeMs = static_cast<int>((std::min<long long>)(ms, 60000LL));
+		}
+		const std::uint64_t bridgeBlockedMs = m_bridge ? m_bridge->currentSendBlockedMilliseconds() : 0ULL;
+		coalesceWheel = pendingProbeMs >= 250
+			|| m_channelProbeTimedOut
+			|| wheelCounters.pendingReceiveBytes >= 12U * 1024U
+			|| bridgeBlockedMs >= 100ULL;
+	}
+	const UINT wheelWindowMs = (m_hasHostDisplayStatus && !m_hostModernCapture) ? 95U : 45U;
+	m_viewer.setWheelCoalescing(coalesceWheel, wheelWindowMs);
+	if (m_terminalState == RDSTerminalState::RequestingTerminalState
+		&& m_activeTerminalTaskId != 0
+		&& m_terminalRequestDeadline != std::chrono::steady_clock::time_point{}
+		&& now >= m_terminalRequestDeadline)
+	{
+		if (m_connection != nullptr && m_sessionId != RDSRelaySessionId())
+		{
+			(void)m_connection->sendTaskMessage(
+				RDSRelayMessageType::TerminalCloseRelayMessageType,
+				m_activeTerminalTaskId,
+				m_sessionId,
+				{});
+		}
+		m_activeTerminalTaskId = 0;
+		m_terminalReady = false;
+		m_terminalState = RDSTerminalState::IdleTerminalState;
+		m_terminalRequestDeadline = {};
+		syncViewerControlCursorState();
+		setFlashBanner(RDSBannerTone::RedBannerTone,
+			L"✕ 交互终端申请已超时（30 秒内未收到被控端批准），可重新点击「开终端」发起。",
+			std::chrono::seconds(6));
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = L"交互终端申请已超时（被控端未在 30 秒内确认）。";
+		return S_OK;
+	}
+	if (m_terminalState == RDSTerminalState::ClosingTerminalState
+		&& m_terminalCloseDeadline != std::chrono::steady_clock::time_point{}
+		&& now >= m_terminalCloseDeadline)
+	{
+		m_activeTerminalTaskId = 0;
+		m_terminalReady = false;
+		m_terminalState = RDSTerminalState::IdleTerminalState;
+		m_terminalCloseDeadline = {};
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = L"交互终端关闭等待超时，已重置本地终端状态。";
+		return S_OK;
+	}
 	if (m_controlGranted && m_displayOptionsChannelReady && m_transportReadiness.isStreaming())
 	{
-		const bool wantHostHidden = m_viewer.cursorMode() != RDSViewerCursorMode::StandardCursorMode;
+		const bool wantHostHidden = m_viewerWindowActive
+			&& !isAwaitingHostLocalApproval()
+			&& (m_viewer.cursorMode() != RDSViewerCursorMode::HiddenLocalCursorMode);
 		if (wantHostHidden != m_viewer.isHostCursorHidden()
-			&& m_hostCursorSyncAttempts < 6U
 			&& now >= m_hostCursorSyncRetryAt)
 		{
 			syncHostCursorVisibility(false);
@@ -1139,19 +1393,42 @@ HRESULT RDSClientSessionController::updateControlLease(
 		*status = whiteboardTimedOut ? L"对方没有开启白板。请确认双方使用支持白板的版本。" : L"白板同步中断。";
 		return S_OK;
 	}
+	if (m_remoteAudioEnabled && !m_remoteAudioConfirmed
+		&& m_remoteAudioHandshakeDeadline != std::chrono::steady_clock::time_point()
+		&& now >= m_remoteAudioHandshakeDeadline)
+	{
+		(void)m_viewer.sendAudioControl(RDSAudioChannelMessageKind::DisableAudio);
+		stopRemoteAudio();
+		const std::wstring text = L"被控端未响应远程声音通道（请确认两端已更新并重启新版程序）。";
+		setFlashBanner(RDSBannerTone::AmberBannerTone, text, std::chrono::seconds(5));
+		notifyViewerOptionsState();
+		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+		*status = text;
+		return S_OK;
+	}
 	if (m_remoteWallpaperPending
 		&& m_remoteWallpaperDeadline != std::chrono::steady_clock::time_point()
 		&& now >= m_remoteWallpaperDeadline)
 	{
 		m_remoteWallpaperPending = false;
 		m_remoteWallpaperDeadline = {};
+		const auto counters = kcpCounters();
+		const bool highQueue = counters.channelProbeTimedOut || counters.channelProbeWaitMilliseconds >= 500
+			|| counters.channelRttMilliseconds >= 500;
 		notifyViewerOptionsState();
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
-		*status = L"对方未响应壁纸切换，请确认被控端已更新到最新版本。";
+		*status = highQueue
+			? L"壁纸切换确认超时（当前 RDP 通道排队较高，或被控端暂不支持该项切换）。"
+			: L"对方未响应壁纸切换（请稍后重试，或确认被控端版本支持该功能）。";
 		return S_OK;
 	}
 	if (std::exchange(m_displayQualityRejected, false))
 	{
+		if (m_weakNetworkAutoDowngraded && !m_weakNetworkAutoDowngradeConfirmed)
+		{
+			m_weakNetworkAutoDowngraded = false;
+			notifyViewerOptionsState();
+		}
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
 		*status = L"被控端未应用显示模式，继续使用当前模式。";
 		return S_OK;
@@ -1162,9 +1439,16 @@ HRESULT RDSClientSessionController::updateControlLease(
 	{
 		m_displayQualityPending = false;
 		m_displayQualityDeadline = {};
+		if (m_weakNetworkAutoDowngraded && !m_weakNetworkAutoDowngradeConfirmed)
+			m_weakNetworkAutoDowngraded = false;
+		const auto counters = kcpCounters();
+		const bool highQueue = counters.channelProbeTimedOut || counters.channelProbeWaitMilliseconds >= 500
+			|| counters.channelRttMilliseconds >= 500;
 		notifyViewerOptionsState();
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
-		*status = L"对方未响应模式切换，请确认被控端已更新到最新版本。";
+		*status = highQueue
+			? L"模式切换确认超时（当前 RDP 通道排队较高，或旧系统不支持该项切换）。"
+			: L"对方未响应模式切换（请稍后重试，或确认被控端已更新）。";
 		return S_OK;
 	}
 	if (m_fileOnlySession)
@@ -1174,6 +1458,18 @@ HRESULT RDSClientSessionController::updateControlLease(
 			m_connection->closeSession(m_sessionId);
 			stop();
 			*status = L"Remote file authentication timed out.";
+			return S_OK;
+		}
+		return m_fileTasks.pollPreparation(status);
+	}
+	if (m_terminalOnlySession)
+	{
+		if (!m_terminalOnlyReady && m_terminalOnlyDeadline != std::chrono::steady_clock::time_point{}
+			&& now >= m_terminalOnlyDeadline)
+		{
+			m_connection->closeSession(m_sessionId);
+			stop();
+			*status = L"纯终端通道握手超时，请确认被控端已更新至最新版本。";
 			return S_OK;
 		}
 		return m_fileTasks.pollPreparation(status);
@@ -1277,7 +1573,10 @@ HRESULT RDSClientSessionController::updateControlLease(
 	}
 	const HRESULT fileResult = m_fileTasks.pollPreparation(status);
 	if (fileResult != S_FALSE)
+	{
+		notifyViewerOptionsState();
 		*nextButtonLabel = m_controlGranted ? L"Release control" : L"Request control";
+	}
 	return fileResult;
 }
 
@@ -1290,6 +1589,7 @@ void RDSClientSessionController::clearCommandTask()
 {
 	m_activeCommandTaskId = 0;
 	m_rdpBatchAwaitingApproval = false;
+	m_commandAwaitingApproval = false;
 	m_rdpBatchApprovalDeadline = {};
 	m_commandCancellationDeadline = {};
 }
@@ -1306,7 +1606,7 @@ HRESULT RDSClientSessionController::cancelCommandRequest(std::wstring *status)
 		m_activeCommandTaskId, m_sessionId, {});
 	if (result != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(result);
-	*status = L"Command cancellation requested; waiting for final task status.";
+	*status = L"已请求中止当前远程命令，正在等待被控端确认…";
 	AppendTaskAuditRecord(L"client", L"command-cancel", m_sessionId, m_activeCommandTaskId, L"requested");
 	return S_OK;
 }
@@ -1317,14 +1617,22 @@ HRESULT RDSClientSessionController::submitCommand(
 {
 	if (status == nullptr)
 		return E_POINTER;
-	if (m_deviceAccessSession && !m_transportReadiness.isStreaming())
+	if (m_deviceAccessSession && !m_terminalOnlyReady && !m_transportReadiness.isStreaming())
 		return E_PENDING;
 	if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
 		return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 	if (m_activeTerminalTaskId != 0)
 	{
-		if (!m_terminalReady || command.empty())
-			return HRESULT_FROM_WIN32(ERROR_BUSY);
+		if (!m_terminalReady)
+		{
+			// Clicking the action button while awaiting terminal approval cancels the pending request.
+			return performApplicationAction(RDSApplicationAction::ToggleTerminalApplicationAction, L"", status);
+		}
+		if (command.empty())
+		{
+			*status = L"请在输入框中键入指令（如 dir / ipconfig / ver）后按回车发送。";
+			return S_FALSE;
+		}
 		std::vector<std::uint8_t> input;
 		if (EncodeTaskText(command, &input)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
@@ -1336,7 +1644,7 @@ HRESULT RDSClientSessionController::submitCommand(
 			input);
 		if (inputResult != ERROR_SUCCESS)
 			return HRESULT_FROM_WIN32(inputResult);
-		*status = L"Interactive terminal input submitted; waiting for streamed output.";
+		*status = L"> " + command;
 		AppendTaskAuditRecord(
 			L"client",
 			L"terminal-input",
@@ -1347,6 +1655,11 @@ HRESULT RDSClientSessionController::submitCommand(
 	}
 	if (m_activeCommandTaskId != 0)
 		return cancelCommandRequest(status);
+	if (command.empty())
+	{
+		*status = L"请先在输入框中键入要执行的命令。";
+		return S_FALSE;
+	}
 
 	RDSCommandOffer offer;
 	offer.command = command;
@@ -1363,7 +1676,9 @@ HRESULT RDSClientSessionController::submitCommand(
 	if (sendResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(sendResult);
 	m_activeCommandTaskId = requestId;
-	*status = L"Command task submitted; explicit Server approval is required.";
+	m_commandAwaitingApproval = true;
+	notifyViewerOptionsState();
+	*status = L"已提交单条命令「" + command + L"」，等待被控端本机点击「允许」（确认期间远程键鼠已暂停）。";
 	AppendTaskAuditRecord(L"client", L"command-offered", m_sessionId, requestId, L"pending");
 	return S_OK;
 }
@@ -1372,9 +1687,12 @@ HRESULT RDSClientSessionController::offerFile(
 	const std::wstring &path,
 	std::wstring *status)
 {
-	if (m_deviceAccessSession && !(m_fileOnlySession ? m_fileSessionReady : m_transportReadiness.isStreaming()))
+	if (m_deviceAccessSession
+		&& !(m_fileOnlySession ? m_fileSessionReady : (m_terminalOnlyReady || m_transportReadiness.isStreaming())))
 		return E_PENDING;
-	return m_fileTasks.offerFile(path, status);
+	const HRESULT result = m_fileTasks.offerFile(path, status);
+	notifyViewerOptionsState();
+	return result;
 }
 
 bool RDSClientSessionController::isListingRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId) const
@@ -1382,9 +1700,31 @@ bool RDSClientSessionController::isListingRequest(const RDSRelaySessionId &sessi
 	return sessionId == m_sessionId && m_listingRequested && requestId != 0 && requestId == m_activeFileBrowseTaskId;
 }
 
+void RDSClientSessionController::setFileRequireHostAuth(bool requireHostAuth)
+{
+	m_fileRequireHostAuth = requireHostAuth;
+}
+
+void RDSClientSessionController::setTerminalOnlyMode(bool terminalOnly)
+{
+	m_terminalOnlySession = terminalOnly;
+}
+
+bool RDSClientSessionController::isTerminalOnlyMode() const
+{
+	return m_terminalOnlySession;
+}
+
+bool RDSClientSessionController::isRdpDegradedFallback() const
+{
+	return m_rdpDegradedFallback;
+}
+
 bool RDSClientSessionController::supportsManagedFiles() const
 {
-	return m_fileOnlySession && m_fileSessionReady && m_managedFileSession;
+	return (m_fileOnlySession && m_fileSessionReady && m_managedFileSession)
+		|| m_terminalOnlyReady
+		|| (!m_fileOnlySession && m_transportReadiness.isStreaming());
 }
 
 RDSFileProgress RDSClientSessionController::fileProgress() const
@@ -1394,7 +1734,25 @@ RDSFileProgress RDSClientSessionController::fileProgress() const
 
 RDSConnectionCounters RDSClientSessionController::kcpCounters() const
 {
-	return m_kcpSession ? m_kcpSession->connectionCounters() : RDSConnectionCounters{};
+	RDSConnectionCounters counters = m_kcpSession ? m_kcpSession->connectionCounters() : RDSConnectionCounters{};
+	if (m_pendingProbeSeq != 0)
+	{
+		const auto pendingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - m_pendingProbeSentAt).count();
+		counters.channelProbeWaitMilliseconds = static_cast<int>((std::min<long long>)(pendingMs, 60000LL));
+	}
+	counters.channelRttMilliseconds = m_measuredChannelRttMs;
+	counters.peakChannelRttMilliseconds = m_peakChannelRttMs;
+	counters.channelProbeTimedOut = m_channelProbeTimedOut;
+	counters.hostQueueMilliseconds = m_hostReportedQueueMs;
+	counters.hostPendingKb = m_hostReportedPendingKb;
+	counters.clientBridgeBlockedMs = m_bridge
+		? static_cast<int>((std::min<std::uint64_t>)(m_bridge->currentSendBlockedMilliseconds(), 60000ULL))
+		: 0;
+	counters.hasViewerPaintCounter = m_viewer.hasPaintCounter();
+	counters.viewerPaintFrames = m_viewer.paintFrameCount();
+	counters.hostDisplaySummary = buildHostDisplaySummary();
+	return counters;
 }
 
 HWND RDSClientSessionController::viewerSurface() const
@@ -1425,6 +1783,275 @@ RDSViewerCursorMode RDSClientSessionController::cursorMode() const
 bool RDSClientSessionController::isDotCursorEnabled() const
 {
 	return m_viewer.isDotCursorEnabled();
+}
+
+RDSViewerScaleMode RDSClientSessionController::scaleMode() const
+{
+	return m_viewer.scaleMode();
+}
+
+bool RDSClientSessionController::isTerminalPending() const
+{
+	return m_terminalState == RDSTerminalState::RequestingTerminalState;
+}
+
+bool RDSClientSessionController::isTerminalReady() const
+{
+	return m_terminalState == RDSTerminalState::ReadyTerminalState;
+}
+
+RDSTerminalState RDSClientSessionController::terminalState() const
+{
+	return m_terminalState;
+}
+
+bool RDSClientSessionController::isAwaitingHostLocalApproval() const
+{
+	return m_fileTasks.isWaitingForApproval()
+		|| m_terminalState == RDSTerminalState::RequestingTerminalState
+		|| m_rdpBatchAwaitingApproval
+		|| m_commandAwaitingApproval
+		|| (m_activeFileBrowseTaskId != 0 && m_fileRequireHostAuth)
+		|| m_activeDiagnosticTaskId != 0;
+}
+
+void RDSClientSessionController::syncViewerControlCursorState()
+{
+	m_viewer.setControlGranted(m_controlGranted && !isAwaitingHostLocalApproval());
+}
+
+void RDSClientSessionController::setFlashBanner(
+	RDSBannerTone tone, std::wstring text, std::chrono::seconds duration)
+{
+	m_flashBanner.tone = tone;
+	m_flashBanner.text = std::move(text);
+	m_flashBannerExpiresAt = std::chrono::steady_clock::now() + duration;
+}
+
+std::wstring RDSClientSessionController::buildHostDisplaySummary() const
+{
+	std::wstring summary;
+	if (m_hasHostDisplayStatus)
+	{
+		summary = m_hostModernCapture ? L"Win10/11 " : L"Win7/旧系统 ";
+		summary += std::to_wstring(m_hostColorDepth) + L"位色";
+		if (m_hostModernCapture)
+			summary += L" AVC";
+		summary += m_hostAnimationsSuppressed ? L" · 已关动画" : L" · 保留动画";
+		summary += m_hostPacingSupported ? L" · 支持动态限速" : L" · 不支持采集限速";
+	}
+	if (!m_fileOnlySession && m_transportReadiness.isStreaming())
+	{
+		if (!summary.empty())
+			summary += L" · ";
+		summary += m_viewer.isHardwareModeEnabled() ? L"GPU渲染" : L"GDI渲染";
+		if (m_viewer.isSmartSizingActive())
+			summary += L" · 缩放(Smart)";
+		else if (m_viewer.appliedZoomLevel() != 100UL)
+			summary += L" · 缩放(" + std::to_wstring(m_viewer.appliedZoomLevel()) + L"%)";
+		else
+			summary += L" · 真1:1";
+	}
+	return summary;
+}
+
+void RDSClientSessionController::pollLatencyProbe(std::chrono::steady_clock::time_point now)
+{
+	if (!m_displayOptionsChannelReady || !m_transportReadiness.isStreaming())
+		return;
+	if (now >= m_nextWeakNetworkSampleAt)
+	{
+		m_nextWeakNetworkSampleAt = now + CHANNEL_PROBE_INTERVAL;
+		updateWeakNetworkStatus(now);
+	}
+	if (m_pendingProbeSeq != 0)
+	{
+		if (now - m_pendingProbeSentAt < CHANNEL_PROBE_TIMEOUT)
+			return;
+		m_pendingProbeSeq = 0;
+		m_pendingProbeSentAt = {};
+		m_channelProbeTimedOut = true;
+	}
+	if (now < m_nextProbeAt)
+		return;
+	RDSDisplayTelemetryMessage probe;
+	probe.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
+	probe.sequence = m_nextLatencyProbeSeq++;
+	if (SUCCEEDED(m_viewer.sendDisplayTelemetry(probe)))
+	{
+		m_pendingProbeSeq = probe.sequence;
+		m_pendingProbeSentAt = now;
+		m_nextProbeAt = now + CHANNEL_PROBE_INTERVAL;
+	}
+	else
+	{
+		m_nextProbeAt = now + std::chrono::milliseconds(500);
+	}
+}
+
+void RDSClientSessionController::updateWeakNetworkStatus(std::chrono::steady_clock::time_point now)
+{
+	if (!m_transportReadiness.isStreaming() || !m_kcpSession)
+		return;
+	const RDSConnectionCounters counters = kcpCounters();
+	double lossPct = 0.0;
+	if (counters.lossDenominator > m_lastWeakNetLossDen
+		&& counters.lossNumerator >= m_lastWeakNetLossNum)
+	{
+		const double num = static_cast<double>(counters.lossNumerator - m_lastWeakNetLossNum);
+		const double den = static_cast<double>(counters.lossDenominator - m_lastWeakNetLossDen);
+		if (den >= 8.0)
+			lossPct = (std::min)(100.0, num * 100.0 / den);
+	}
+	m_lastWeakNetLossNum = counters.lossNumerator;
+	m_lastWeakNetLossDen = counters.lossDenominator;
+
+	const int rttMs = counters.rttMilliseconds;
+	const int recentRtt = now - m_lastProbeReplyAt < 2 * CHANNEL_PROBE_INTERVAL
+		? counters.channelRttMilliseconds : -1;
+	const int lagMs = (std::max)(recentRtt, counters.channelProbeWaitMilliseconds);
+	const bool severeNow = (rttMs >= 240) || (lossPct >= 6.0) || (lagMs >= 1000) || counters.channelProbeTimedOut;
+	if (severeNow)
+		++m_severeNetworkStreak;
+	else
+		m_severeNetworkStreak = 0;
+
+	// Connection Details shows probe results without resizing the RDP viewport.
+	if (m_severeNetworkStreak < 3U || m_weakNetworkAutoDowngraded
+		|| m_displayQualityPending || m_displayQualityLevel <= 16)
+		return;
+	const RDSDisplayOptionOperation operation = m_displayQualityLevel >= 32
+		? RDSDisplayOptionOperation::QualityBalancedDisplayOption
+		: RDSDisplayOptionOperation::QualityFastDisplayOption;
+	if (SUCCEEDED(m_viewer.sendDisplayOption(operation)))
+	{
+		m_weakNetworkAutoDowngraded = true;
+		m_weakNetworkAutoDowngradeConfirmed = false;
+		m_displayQualityPending = true;
+		m_displayQualityDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+		notifyViewerOptionsState();
+	}
+}
+
+HRESULT RDSClientSessionController::stopRecording()
+{
+	if (!m_recordingPending)
+		return S_FALSE;
+	const HRESULT result = m_screenRecorder.stop();
+	m_recordingPending = false;
+	AppendTaskAuditRecord(L"client", L"recording-stopped", m_sessionId, 0,
+		SUCCEEDED(result) ? L"completed" : L"failed");
+	return result;
+}
+
+RDSViewerBanner RDSClientSessionController::viewerBanner() const
+{
+	const auto now = std::chrono::steady_clock::now();
+	// 1. Highest priority: host-side local approval pause notices (Amber — remote input paused!).
+	if (m_fileTasks.isWaitingForApproval())
+	{
+		return {RDSBannerTone::AmberBannerTone, m_fileTasks.bannerSummary(m_remoteReceiveFolder)};
+	}
+	if (m_terminalState == RDSTerminalState::RequestingTerminalState)
+	{
+		int remaining = 30;
+		if (m_terminalRequestDeadline != std::chrono::steady_clock::time_point{})
+		{
+			const auto ms = m_terminalRequestDeadline > now
+				? std::chrono::duration_cast<std::chrono::milliseconds>(m_terminalRequestDeadline - now).count()
+				: 0LL;
+			remaining = (std::min)(30, static_cast<int>((ms + 999LL) / 1000LL));
+		}
+		return {RDSBannerTone::AmberBannerTone,
+			L"等待被控端本机批准交互终端（剩余 " + std::to_wstring(remaining)
+			+ L" 秒，确认期间远程键鼠已暂停）——点击「取消申请」可中止。"};
+	}
+	if (m_rdpBatchAwaitingApproval || m_commandAwaitingApproval)
+	{
+		return {RDSBannerTone::AmberBannerTone,
+			L"等待被控端本机确认执行命令——确认期间远程键鼠已暂停，请在被控端电脑点击「允许」或「拒绝」。"};
+	}
+	if (m_controlPending && m_transportReadiness.isStreaming() && !m_controlGranted)
+	{
+		return {RDSBannerTone::AmberBannerTone,
+			L"已发送控制权请求，请在被控端电脑弹出的「确认远程控制请求」窗口中点击「是」允许控制。"};
+	}
+	if (m_activeFileBrowseTaskId != 0 && m_fileRequireHostAuth)
+	{
+		return {RDSBannerTone::AmberBannerTone,
+			L"等待被控端本机确认目录／文件授权——确认期间远程键鼠已暂停，请在被控端电脑操作。"};
+	}
+	if (m_activeDiagnosticTaskId != 0)
+	{
+		return {RDSBannerTone::AmberBannerTone,
+			L"等待被控端本机确认采集诊断摘要——确认期间远程键鼠已暂停，请在被控端电脑操作。"};
+	}
+	// 2. Active file transfer progress or verification / recent completion result.
+	const RDSFileBannerStage fileStage = m_fileTasks.bannerStage();
+	if (fileStage != RDSFileBannerStage::NoneFileBannerStage)
+	{
+		RDSBannerTone tone = RDSBannerTone::BlueBannerTone;
+		if (fileStage == RDSFileBannerStage::CompletedFileBannerStage)
+			tone = RDSBannerTone::GreenBannerTone;
+		else if (fileStage == RDSFileBannerStage::FailedFileBannerStage)
+			tone = RDSBannerTone::RedBannerTone;
+		return {tone, m_fileTasks.bannerSummary(m_remoteReceiveFolder)};
+	}
+	// 3. Active visible session recording indicator.
+	if (m_recordingPending)
+	{
+		return {RDSBannerTone::RedBannerTone,
+			L"● 正在录制当前远程桌面（含光标压缩 AVI）— 再次点击顶部「停止录屏」即可保存。"};
+	}
+	// 4. Terminal closing notice.
+	if (m_terminalState == RDSTerminalState::ClosingTerminalState)
+	{
+		return {RDSBannerTone::BlueBannerTone, L"正在关闭远程交互终端，请稍候…"};
+	}
+	// 5. Short-lived confirmation/error flash banner (terminal ready / timeout / rejected).
+	if (m_flashBanner.tone != RDSBannerTone::NoneBannerTone
+		&& !m_flashBanner.text.empty()
+		&& now < m_flashBannerExpiresAt)
+	{
+		return m_flashBanner;
+	}
+	// 6. RDP-missing automatic degraded fallback or explicit Pure Terminal / AI mode banner.
+	if (m_rdpDegradedFallback)
+	{
+		return {RDSBannerTone::AmberBannerTone,
+			L"检测到 RDP 桌面组件不可用，已自动降级为纯 TLS 终端／AI 排障与文件传输应急通道（点击「远程终端」或「AI 诊断」开始）"};
+	}
+	if (m_terminalOnlySession)
+	{
+		if (m_terminalOnlyReady)
+		{
+			return {RDSBannerTone::BlueBannerTone,
+				L"纯 TLS 加密终端／AI 排障通道已就绪 —— 请先点左上角「开终端」一次授权进入持久交互 CMD（原样显示盘符与目录）；或点「AI诊断」「传文件」"};
+		}
+		return {RDSBannerTone::BlueBannerTone,
+			L"正在建立纯 TLS 加密终端／AI 排障通道（无需 RDP 与 UDP）…"};
+	}
+	return {};
+}
+
+std::wstring RDSClientSessionController::hostApprovalBannerText() const
+{
+	return viewerBanner().text;
+}
+
+void RDSClientSessionController::setViewerWindowActive(bool active)
+{
+	if (m_viewerWindowActive == active)
+		return;
+	m_viewerWindowActive = active;
+	if (m_viewer.cursorMode() != RDSViewerCursorMode::HiddenLocalCursorMode)
+		syncHostCursorVisibility(true);
+}
+
+bool RDSClientSessionController::focusViewerInput()
+{
+	m_viewer.focusViewer();
+	return m_viewer.surfaceWindow() != nullptr;
 }
 
 HRESULT RDSClientSessionController::beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status)
@@ -1471,27 +2098,46 @@ HRESULT RDSClientSessionController::beginFileJob(const RDSFileJob &job, std::uin
 bool RDSClientSessionController::supportsApplicationAction(
 	RDSApplicationAction action) const
 {
+	if (action == RDSApplicationAction::ToggleRecordingApplicationAction)
+		return !m_fileOnlySession && !m_terminalOnlySession;
 	if (action == RDSApplicationAction::ToggleWhiteboardApplicationAction)
-		return m_whiteboardChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
+		return !m_terminalOnlySession && m_whiteboardChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::ClearWhiteboardApplicationAction)
-		return m_controlGranted && m_whiteboard.isOpen();
-	if (action == RDSApplicationAction::ToggleDotCursorApplicationAction)
-		return m_transportReadiness.isStreaming();
+		return !m_terminalOnlySession && m_controlGranted && m_whiteboard.isOpen();
+	if (action == RDSApplicationAction::ToggleDotCursorApplicationAction
+		|| action == RDSApplicationAction::CycleScaleModeApplicationAction)
+		return !m_terminalOnlySession && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::CycleColorDepthApplicationAction
 		|| action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction)
-		return m_displayOptionsChannelReady && m_controlGranted && m_transportReadiness.isStreaming();
+		return !m_terminalOnlySession && m_displayOptionsChannelReady && m_transportReadiness.isStreaming();
+	if (action == RDSApplicationAction::ToggleRemoteAudioApplicationAction)
+		return !m_terminalOnlySession && !m_fileOnlySession && m_audioChannelReady && m_transportReadiness.isStreaming();
+	if (action == RDSApplicationAction::SubmitRdpBatchApplicationAction)
+		return !m_terminalOnlySession;
 	return action == RDSApplicationAction::RequestDiagnosticsApplicationAction
 		|| action == RDSApplicationAction::ToggleTerminalApplicationAction
 		|| action == RDSApplicationAction::OfferBackupApplicationAction
 		|| action == RDSApplicationAction::CancelFileTasksApplicationAction
 		|| action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
-		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction
-		|| action == RDSApplicationAction::SubmitRdpBatchApplicationAction;
+		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction;
+}
+
+void RDSClientSessionController::resetControlBoundDisplayState()
+{
+	// Releasing/revoking control preserves viewing quality mode, wallpaper setting,
+	// and host telemetry; only control-bound batch & cursor hide states are cleared.
+	m_rdpBatchGeneration = 0;
+	m_hostCursorSyncRetryAt = {};
+	m_nextCursorHookRefreshAt = {};
+	m_hostCursorSyncAttempts = 0;
+	m_viewer.setControlGranted(false);
+	m_viewer.setHostCursorHidden(false);
 }
 
 void RDSClientSessionController::resetDisplayOptionState()
 {
-	m_rdpBatchGeneration = 0;
+	resetControlBoundDisplayState();
+	stopRemoteAudio();
 	m_remoteWallpaperHidden = false;
 	m_remoteWallpaperPending = false;
 	m_remoteWallpaperDeadline = {};
@@ -1499,9 +2145,31 @@ void RDSClientSessionController::resetDisplayOptionState()
 	m_displayQualityPending = false;
 	m_displayQualityRejected = false;
 	m_displayQualityDeadline = {};
-	m_hostCursorSyncRetryAt = {};
-	m_hostCursorSyncAttempts = 0;
-	m_viewer.setHostCursorHidden(false);
+	m_hasHostDisplayStatus = false;
+	m_hostModernCapture = true;
+	m_hostPacingSupported = true;
+	m_hostColorDepth = 32;
+	m_hostAnimationsSuppressed = false;
+	m_hostMirrorCursorSupported = false;
+	m_remoteReceiveFolder.clear();
+	m_nextLatencyProbeSeq = 1;
+	m_pendingProbeSeq = 0;
+	m_pendingProbeSentAt = {};
+	m_nextProbeAt = {};
+	m_lastProbeReplyAt = {};
+	m_nextWeakNetworkSampleAt = {};
+	m_measuredChannelRttMs = -1;
+	m_peakChannelRttMs = -1;
+	m_channelProbeTimedOut = false;
+	m_hostReportedQueueMs = -1;
+	m_hostReportedPendingKb = 0;
+	m_lastWeakNetLossNum = 0;
+	m_lastWeakNetLossDen = 0;
+	m_severeNetworkStreak = 0;
+	m_weakNetworkAutoDowngraded = false;
+	m_weakNetworkAutoDowngradeConfirmed = false;
+	m_flashBanner = {};
+	m_flashBannerExpiresAt = {};
 	m_viewer.setHostCursorKind(RDSHostCursorKind::UnknownHostCursorKind);
 }
 
@@ -1514,15 +2182,151 @@ void RDSClientSessionController::syncHostCursorVisibility(bool resetAttempts)
 	}
 	if (!m_controlGranted || !m_displayOptionsChannelReady || !m_transportReadiness.isStreaming())
 		return;
-	const bool wantHostHidden = m_viewer.cursorMode() != RDSViewerCursorMode::StandardCursorMode;
+	const bool wantHostHidden = m_viewerWindowActive
+		&& !isAwaitingHostLocalApproval()
+		&& (m_viewer.cursorMode() != RDSViewerCursorMode::HiddenLocalCursorMode);
 	if (!wantHostHidden)
 		m_viewer.setHostCursorHidden(false);
 	const HRESULT result = m_viewer.sendDisplayOption(wantHostHidden
 		? RDSDisplayOptionOperation::HideHostCursorDisplayOption
 		: RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
-	++m_hostCursorSyncAttempts;
+	if (m_hostCursorSyncAttempts < 6U)
+		++m_hostCursorSyncAttempts;
+	const int retryMs = m_hostCursorSyncAttempts < 6U
+		? (SUCCEEDED(result) ? 450 : 250)
+		: 2500;
 	m_hostCursorSyncRetryAt = std::chrono::steady_clock::now()
-		+ std::chrono::milliseconds(SUCCEEDED(result) ? 450 : 250);
+		+ std::chrono::milliseconds(retryMs);
+}
+
+void RDSClientSessionController::stopRemoteAudio()
+{
+	m_remoteAudioEnabled = false;
+	m_remoteAudioConfirmed = false;
+	m_remoteAudioHandshakeDeadline = {};
+	m_audioPlayer.stop();
+	m_audioDecodeBuffer.clear();
+}
+
+void RDSClientSessionController::receiveAudio(long sender, const RDSAudioChannelMessage &message)
+{
+	if (sender != CONST_ATTENDEE_ID_HOST || !m_transportReadiness.isStreaming())
+		return;
+	switch (message.kind)
+	{
+	case RDSAudioChannelMessageKind::AudioData:
+		if (m_remoteAudioEnabled
+			&& DecodeImaAdpcmStereoPacket(
+				message.payload.data(),
+				message.payload.size(),
+				&m_audioDecodeBuffer))
+		{
+			m_remoteAudioConfirmed = true;
+			m_remoteAudioHandshakeDeadline = {};
+			m_audioPlayer.pushPcmStereo24k(
+				m_audioDecodeBuffer.data(),
+				m_audioDecodeBuffer.size() / 2U);
+		}
+		break;
+	case RDSAudioChannelMessageKind::StateStarted:
+		if (m_remoteAudioEnabled)
+		{
+			m_remoteAudioConfirmed = true;
+			m_remoteAudioHandshakeDeadline = {};
+			setFlashBanner(
+				RDSBannerTone::GreenBannerTone,
+				L"♪ 远程声音已开启（24 kHz 立体声，静音时自动停止发送）",
+				std::chrono::seconds(3));
+			notifyViewerOptionsState();
+		}
+		break;
+	case RDSAudioChannelMessageKind::StateStopped:
+		if (m_remoteAudioEnabled)
+		{
+			stopRemoteAudio();
+			notifyViewerOptionsState();
+		}
+		break;
+	case RDSAudioChannelMessageKind::StateError:
+	{
+		stopRemoteAudio();
+		std::wstring text;
+		if (message.errorCode == L"nodevice")
+			text = L"✕ 被控端未检测到可用音频播放设备（请检查虚拟机声卡或输出设备）。";
+		else if (message.errorCode == L"noservice")
+			text = L"✕ 被控端 Windows Audio 服务未运行，无法采集声音。";
+		else if (message.errorCode == L"inuse")
+			text = L"✕ 被控端音频设备正被独占占用，无法共享声音。";
+		else if (message.errorCode == L"unsupported")
+			text = L"✕ 被控端音频混音格式暂不受支持。";
+		else if (message.errorCode == L"sendfail")
+			text = L"✕ 远程声音发送连续失败，已自动关闭（可重新点击「声音:关」开启）。";
+		else
+			text = L"✕ 被控端无法开启音频共享（" + message.errorCode + L"）。";
+		setFlashBanner(RDSBannerTone::RedBannerTone, text, std::chrono::seconds(6));
+		notifyViewerOptionsState();
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void RDSClientSessionController::receiveDisplayTelemetry(long sender, RDSDisplayTelemetryMessage message)
+{
+	if (sender != CONST_ATTENDEE_ID_HOST || !m_transportReadiness.isStreaming())
+		return;
+	if (message.operation == RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry)
+	{
+		const bool mirrorChanged = !m_hasHostDisplayStatus
+			|| (m_hostMirrorCursorSupported != message.mirrorCursorSupported);
+		m_hasHostDisplayStatus = true;
+		m_hostModernCapture = message.modernCapture;
+		m_hostPacingSupported = message.pacingSupported;
+		m_hostColorDepth = message.colorDepth;
+		m_hostAnimationsSuppressed = message.animationsSuppressed;
+		m_hostMirrorCursorSupported = message.mirrorCursorSupported;
+		// Both 16bpp (~70 ms) and 24bpp (~23 ms) incur heavy CPU GDI StretchBlt penalties vs 1:1 BitBlt
+		// (~4.1 ms / ~1.7 ms) on Win10/11 viewers; skip tiny 101%-115% upscale on legacy hosts.
+		m_viewer.setAvoidSmallUpscale(!m_hostModernCapture && m_hostColorDepth <= 24);
+		if (!m_displayQualityPending)
+		{
+			m_displayQualityLevel = message.qualityMode == 0 ? 16
+				: (message.qualityMode == 1 ? 24 : 32);
+		}
+		if (!m_hostModernCapture && (m_hostColorDepth == 16 || m_hostColorDepth == 24 || m_hostColorDepth == 32)
+			&& m_viewer.colorDepth() != m_hostColorDepth)
+		{
+			(void)m_viewer.requestColorDepth(m_hostColorDepth);
+		}
+		if (mirrorChanged && m_controlGranted)
+			syncHostCursorVisibility(true);
+		notifyViewerOptionsState();
+		return;
+	}
+	if (message.operation == RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry)
+	{
+		if (m_pendingProbeSeq == 0 || message.sequence != m_pendingProbeSeq)
+			return;
+		const auto now = std::chrono::steady_clock::now();
+		const auto elapsed = now - m_pendingProbeSentAt;
+		m_pendingProbeSeq = 0;
+		m_pendingProbeSentAt = {};
+		m_channelProbeTimedOut = elapsed >= CHANNEL_PROBE_TIMEOUT;
+		if (m_channelProbeTimedOut)
+			return;
+		m_lastProbeReplyAt = now;
+		m_measuredChannelRttMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+		m_peakChannelRttMs = (std::max)(m_peakChannelRttMs, m_measuredChannelRttMs);
+		m_hostReportedQueueMs = static_cast<int>((std::min<std::uint64_t>)(message.hostQueueMs, 60000ULL));
+		m_hostReportedPendingKb = static_cast<std::size_t>(message.hostPendingKb);
+		return;
+	}
+	if (message.operation == RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry)
+	{
+		m_remoteReceiveFolder = std::move(message.text);
+		notifyViewerOptionsState();
+	}
 }
 
 void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
@@ -1538,6 +2342,10 @@ void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 	case RDSDisplayOptionOperation::ShowHostCursorDisplayOption:
 		m_viewer.setHostCursorHidden(false);
 		m_hostCursorSyncAttempts = 0;
+		// When Win7 auto-restored its cursor due to local physical mouse activity,
+		// give a brief grace window before re-requesting smooth local tracking.
+		if (!m_hostMirrorCursorSupported && m_viewer.cursorMode() != RDSViewerCursorMode::HiddenLocalCursorMode)
+			m_hostCursorSyncRetryAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
 		return;
 	case RDSDisplayOptionOperation::HostCursorArrowDisplayOption:
 		m_viewer.setHostCursorKind(RDSHostCursorKind::ArrowHostCursorKind);
@@ -1590,13 +2398,27 @@ void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 		|| operation == RDSDisplayOptionOperation::QualityBalancedDisplayOption
 		|| operation == RDSDisplayOptionOperation::QualityCrispDisplayOption)
 	{
+		const long previousLevel = m_displayQualityLevel;
 		const long activeLevel = operation == RDSDisplayOptionOperation::QualityFastDisplayOption
 			? 16
 			: (operation == RDSDisplayOptionOperation::QualityCrispDisplayOption ? 32 : 24);
-		m_displayQualityRejected = m_displayQualityPending && activeLevel == m_displayQualityLevel;
+		m_displayQualityRejected = m_displayQualityPending && activeLevel == previousLevel;
 		m_displayQualityPending = false;
 		m_displayQualityDeadline = {};
 		m_displayQualityLevel = activeLevel;
+		if (m_displayQualityRejected && m_weakNetworkAutoDowngraded && !m_weakNetworkAutoDowngradeConfirmed)
+		{
+			m_weakNetworkAutoDowngraded = false;
+		}
+		else if (!m_displayQualityRejected && m_weakNetworkAutoDowngraded && activeLevel < previousLevel)
+		{
+			m_weakNetworkAutoDowngradeConfirmed = true;
+		}
+		else if (activeLevel >= 32)
+		{
+			m_weakNetworkAutoDowngraded = false;
+			m_weakNetworkAutoDowngradeConfirmed = false;
+		}
 	}
 	notifyViewerOptionsState();
 }
@@ -1624,7 +2446,15 @@ void RDSClientSessionController::receiveWhiteboard(long sender, const RDSWhitebo
 		if (surface != nullptr && m_whiteboard.open(GetAncestor(surface, GA_ROOT), surface,
 			[this](const RDSWhiteboardMessage &update) { return m_viewer.sendWhiteboard(update); }))
 		{
+			m_whiteboard.setSurfaceGeometryQuery([this](RECT *clipBounds, RECT *desktopBounds)
+			{
+				return m_viewer.queryWhiteboardGeometry(clipBounds, desktopBounds);
+			});
 			m_whiteboardDeadline = {};
+			// Keep client vector preview persistent until clear()/close() (0 ms = no auto-expiry):
+			// coordinates are pixel-locked to UIContainerClass, and retiring early caused strokes
+			// to briefly disappear before slow Win7 RDP video frames echoed back.
+			m_whiteboard.setPreviewHoldMilliseconds(0U);
 			notifyWhiteboardState();
 		}
 	}
@@ -1657,7 +2487,7 @@ HRESULT RDSClientSessionController::performWhiteboardAction(RDSApplicationAction
 		*status = L"已结束白板演示。";
 		return result;
 	}
-	m_whiteboardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	m_whiteboardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	const HRESULT result = m_viewer.sendWhiteboard({RDSWhiteboardOperation::OpenWhiteboardOperation, {}});
 	if (FAILED(result))
 		closeWhiteboard();
@@ -1688,6 +2518,62 @@ HRESULT RDSClientSessionController::performApplicationAction(
 {
 	if (status == nullptr)
 		return E_POINTER;
+	if (action == RDSApplicationAction::ToggleRecordingApplicationAction)
+	{
+		if (m_recordingPending)
+		{
+			const HRESULT stopped = stopRecording();
+			notifyViewerOptionsState();
+			if (FAILED(stopped))
+			{
+				*status = L"录屏已中断，无法完成视频文件写入。";
+				return stopped;
+			}
+			setFlashBanner(RDSBannerTone::GreenBannerTone,
+				L"✓ 录屏已保存至：" + m_recordingPath,
+				std::chrono::seconds(5));
+			notifyViewerOptionsState();
+			*status = L"录屏已停止，视频已保存：" + m_recordingPath;
+			return S_OK;
+		}
+		if (!m_transportReadiness.isStreaming())
+		{
+			*status = L"请等待远程桌面画面连接成功后再开始录屏。";
+			return E_PENDING;
+		}
+		if (argument.empty())
+			return E_INVALIDARG;
+		const HWND surface = m_viewer.surfaceWindow();
+		const HWND captureTarget = (surface != nullptr && IsWindowVisible(surface)) ? surface : m_sessionHost;
+		RECT bounds{};
+		if (captureTarget == nullptr || !GetWindowRect(captureTarget, &bounds)
+			|| bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+		{
+			*status = L"当前远程桌面窗口未可见，无法开始录屏。";
+			return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+		}
+		const std::size_t dot = argument.find_last_of(L'.');
+		const bool isMp4 = dot != std::wstring::npos
+			&& (_wcsicmp(argument.c_str() + dot, L".mp4") == 0
+				|| _wcsicmp(argument.c_str() + dot, L".m4v") == 0);
+		const unsigned int targetFps = isMp4 ? 15U : 8U;
+		const HRESULT started = m_screenRecorder.start(argument, bounds, targetFps, !isMp4, captureTarget);
+		if (FAILED(started))
+		{
+			*status = isMp4
+				? L"启动 MP4 (H.264) 录屏失败（当前系统可能缺少 Media Foundation 组件或磁盘空间不足），可在保存对话框改选 AVI 格式。"
+				: L"启动录屏失败，请检查目标磁盘空间和写入权限。";
+			return started;
+		}
+		m_recordingPath = argument;
+		m_recordingPending = true;
+		notifyViewerOptionsState();
+		*status = isMp4
+			? L"已开始录屏（15 fps H.264 MP4，无音频，跟随远端视图窗口；Win10 2004+/Win11 自动排除本机工具栏与连接详情），再次点击「停止录屏」保存。"
+			: L"已开始录屏（8 fps 压缩 AVI，无音频，跟随远端视图窗口），再次点击「停止录屏」保存。";
+		AppendTaskAuditRecord(L"client", L"recording-started", m_sessionId, 0, L"active");
+		return S_OK;
+	}
 	if (action == RDSApplicationAction::SubmitRdpBatchApplicationAction)
 	{
 		if (!m_controlGranted || !m_transportReadiness.isStreaming())
@@ -1717,7 +2603,8 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		m_activeCommandTaskId = requestId;
 		m_rdpBatchAwaitingApproval = true;
 		m_rdpBatchApprovalDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(35);
-		*status = L"批处理已通过 RDP 虚拟通道下发，请被控端确认。";
+		notifyViewerOptionsState();
+		*status = L"批处理已通过 RDP 虚拟通道下发，请被控端本机确认（确认期间远程键鼠已暂停）。";
 		AppendTaskAuditRecord(L"client", L"rdp-batch-offered", m_sessionId, requestId, L"pending");
 		return S_OK;
 	}
@@ -1742,7 +2629,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 				? RDSDisplayOptionOperation::QualityCrispDisplayOption
 				: RDSDisplayOptionOperation::QualityBalancedDisplayOption);
 		m_displayQualityPending = true;
-		m_displayQualityDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		m_displayQualityDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 		const HRESULT result = m_viewer.sendDisplayOption(op);
 		if (FAILED(result))
 		{
@@ -1751,11 +2638,64 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		}
 		else
 		{
+			if (next > m_displayQualityLevel)
+				m_weakNetworkAutoDowngradeConfirmed = false;
 			const wchar_t *mode = next == 16 ? L"流畅" : (next == 24 ? L"均衡" : L"清晰");
-			*status = std::wstring(L"等待被控端确认切换为") + mode + L"模式。";
+			if (m_hasHostDisplayStatus && !m_hostModernCapture)
+			{
+				const std::wstring depthLabel = std::to_wstring(m_hostColorDepth) + L" 位色深";
+				const wchar_t *effect = next == 16
+					? L" · 关闭窗口动画 · 优先流畅；等待对端确认）"
+					: (next == 24 ? L" · 关闭窗口动画 · 均衡传输；等待对端确认）"
+						: L" · 恢复窗口动画；等待对端确认）");
+				*status = std::wstring(L"已请求被控端切换为") + mode + L"模式（Win7：" + depthLabel + effect + L"。";
+			}
+			else
+			{
+				*status = std::wstring(L"等待被控端确认切换为") + mode + L"模式。";
+			}
 		}
 		notifyViewerOptionsState();
 		return result;
+	}
+	if (action == RDSApplicationAction::ToggleRemoteAudioApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_PENDING;
+		if (m_remoteAudioEnabled)
+		{
+			(void)m_viewer.sendAudioControl(RDSAudioChannelMessageKind::DisableAudio);
+			stopRemoteAudio();
+			*status = L"已关闭远程声音。";
+			notifyViewerOptionsState();
+			return S_OK;
+		}
+		std::wstring localError;
+		if (!m_audioPlayer.start(&localError))
+		{
+			const std::wstring banner = localError == L"nodevice"
+				? L"✕ 本机未检测到可用音频播放设备，无法播放远程声音。"
+				: (L"✕ 本机音频播放初始化失败（" + localError + L"）。");
+			setFlashBanner(RDSBannerTone::RedBannerTone, banner, std::chrono::seconds(6));
+			*status = banner;
+			notifyViewerOptionsState();
+			return E_FAIL;
+		}
+		const HRESULT sent = m_viewer.sendAudioControl(RDSAudioChannelMessageKind::EnableAudio);
+		if (FAILED(sent))
+		{
+			m_audioPlayer.stop();
+			*status = L"无法向被控端发送开启声音请求（对端可能是未支持音频通道的旧版本）。";
+			setFlashBanner(RDSBannerTone::AmberBannerTone, *status, std::chrono::seconds(5));
+			notifyViewerOptionsState();
+			return sent;
+		}
+		m_remoteAudioEnabled = true;
+		m_remoteAudioConfirmed = false;
+		m_remoteAudioHandshakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+		*status = L"已请求开启远程声音（24 kHz 立体声 · 等待被控端确认…）。";
+		notifyViewerOptionsState();
+		return S_OK;
 	}
 	if (action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction)
 	{
@@ -1768,7 +2708,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		}
 		const bool requestHide = !m_remoteWallpaperHidden;
 		m_remoteWallpaperPending = true;
-		m_remoteWallpaperDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+		m_remoteWallpaperDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
 		const HRESULT result = m_viewer.sendDisplayOption(requestHide
 			? RDSDisplayOptionOperation::HideWallpaperDisplayOption
 			: RDSDisplayOptionOperation::RestoreWallpaperDisplayOption);
@@ -1785,39 +2725,72 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		notifyViewerOptionsState();
 		return result;
 	}
+	if (action == RDSApplicationAction::CycleScaleModeApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_PENDING;
+		const RDSViewerScaleMode current = m_viewer.scaleMode();
+		RDSViewerScaleMode next = RDSViewerScaleMode::SmartFillScaleMode;
+		if (current == RDSViewerScaleMode::SmartFillScaleMode)
+			next = RDSViewerScaleMode::NativePixelScaleMode;
+		else if (current == RDSViewerScaleMode::NativePixelScaleMode)
+			next = RDSViewerScaleMode::StretchFillScaleMode;
+		m_viewer.setScaleMode(next);
+		m_whiteboard.syncToSurface();
+		m_viewer.focusViewer();
+		notifyViewerOptionsState();
+		if (next == RDSViewerScaleMode::SmartFillScaleMode)
+			*status = L"已切换为「自适应」：远端更小时原生等比放大铺满，更大时自动缩放到窗口内完整显示。";
+		else if (next == RDSViewerScaleMode::NativePixelScaleMode)
+			*status = m_viewer.isViewportSmallerThanDesktop()
+				? L"已切换为「1:1 极速」：当前非全屏窗口小于远端分辨率，底部任务栏需拖动滚动条查看，点「进入全屏」可完整显示。"
+				: L"已切换为「1:1 极速」：关闭拉伸，直接按远端原像素居中绘制（零 CPU 缩放开销）。";
+		else
+			*status = L"已切换为「铺满」：缩小时拉伸去黑边，放大时按最大无裁剪比例原生填满视口。";
+		return S_OK;
+	}
 	if (action == RDSApplicationAction::ToggleDotCursorApplicationAction)
 	{
 		if (!supportsApplicationAction(action))
 			return E_PENDING;
 		const RDSViewerCursorMode current = m_viewer.cursorMode();
-		RDSViewerCursorMode next = RDSViewerCursorMode::HiddenLocalCursorMode;
-		if (current == RDSViewerCursorMode::HiddenLocalCursorMode)
+		RDSViewerCursorMode next = RDSViewerCursorMode::StandardCursorMode;
+		if (current == RDSViewerCursorMode::StandardCursorMode)
 			next = RDSViewerCursorMode::DotCursorMode;
 		else if (current == RDSViewerCursorMode::DotCursorMode)
-			next = RDSViewerCursorMode::StandardCursorMode;
+			next = RDSViewerCursorMode::HiddenLocalCursorMode;
 		m_viewer.setCursorMode(next);
 		syncHostCursorVisibility(true);
 		m_viewer.focusViewer();
 		notifyViewerOptionsState();
 		if (next == RDSViewerCursorMode::StandardCursorMode)
-			*status = L"已切换为标准 RDP 光标。";
+		{
+			*status = m_hostMirrorCursorSupported
+				? L"已切换为标准本地指针（已请求隐藏远端采集光标，切窗或网页自定义指针时可能出现短暂过渡；被控端同步显示防录屏提示光标）。"
+				: L"已切换为标准本地指针（已请求隐藏远端采集光标，切窗或网页自定义指针时可能出现短暂过渡；被控端物理鼠标移动或释放控制立即恢复）。";
+		}
 		else if (next == RDSViewerCursorMode::DotCursorMode)
-			*status = L"已切换为本地圆点光标。";
+		{
+			*status = L"已切换为圆点本地指针（已请求隐藏远端采集光标，切窗或自定义指针时可能出现短暂过渡；被控端物理鼠标移动或释放控制自动恢复）。";
+		}
 		else
-			*status = L"已切换为本地跟随光标。";
+		{
+			*status = L"已切换为远端原画光标（保留被控端本机采集指针并隐藏本地指针；跟手度取决于远端画面帧率与通道滞后）。";
+		}
 		return S_OK;
 	}
 	if (action == RDSApplicationAction::CancelFileTasksApplicationAction)
 	{
 		m_managedPullId = 0;
-		return m_managedFileSession ? m_fileTasks.cancelManagedFile(status) : m_fileTasks.cancel(status);
+		return supportsManagedFiles() ? m_fileTasks.cancelManagedFile(status) : m_fileTasks.cancel(status);
 	}
 	if (m_fileOnlySession && action != RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		&& action != RDSApplicationAction::DownloadRemoteFileApplicationAction)
 	{
 		return E_ACCESSDENIED;
 	}
-	if (m_deviceAccessSession && !(m_fileOnlySession ? m_fileSessionReady : m_transportReadiness.isStreaming()))
+	if (m_deviceAccessSession
+		&& !(m_fileOnlySession ? m_fileSessionReady : (m_terminalOnlyReady || m_transportReadiness.isStreaming())))
 		return E_PENDING;
 	if (action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
 		|| action == RDSApplicationAction::DownloadRemoteFileApplicationAction)
@@ -1830,8 +2803,11 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			&& argument.empty())
 			return E_INVALIDARG;
 		std::vector<std::uint8_t> request;
+		const wchar_t *listPrefix = m_fileRequireHostAuth
+			? MANAGED_FILE_LIST_PREFIX
+			: MANAGED_FILE_LIST_DIRECT_PREFIX;
 		const std::wstring wireArgument = supportsManagedFiles() && action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
-			? MANAGED_FILE_LIST_PREFIX + argument : argument;
+			? std::wstring(listPrefix) + argument : argument;
 		if (EncodeTaskText(wireArgument, &request) != RDSTaskDecodeResult::SuccessTaskDecodeResult)
 			return E_INVALIDARG;
 		const std::uint64_t requestId = m_nextTaskId++;
@@ -1847,8 +2823,10 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		m_activeFileBrowseTaskId = requestId;
 		m_listingRequested = action == RDSApplicationAction::BrowseRemoteFilesApplicationAction;
 		*status = action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
-			? L"Remote file listing requested; the Server user must authorize one folder."
-			: L"Remote file download requested; explicit Server approval is required.";
+			? (m_fileRequireHostAuth
+				? L"正在请求被控端授权共享目录…"
+				: L"正在读取远程磁盘目录…")
+			: L"正在请求下载远程文件…";
 		AppendTaskAuditRecord(
 			L"client",
 			action == RDSApplicationAction::BrowseRemoteFilesApplicationAction
@@ -1872,8 +2850,14 @@ HRESULT RDSClientSessionController::performApplicationAction(
 	{
 		if (m_connection == nullptr || m_sessionId == RDSRelaySessionId())
 			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+		if (m_terminalState == RDSTerminalState::ClosingTerminalState)
+		{
+			*status = L"远程交互终端正在关闭，请稍候…";
+			return S_FALSE;
+		}
 		if (m_activeTerminalTaskId != 0)
 		{
+			const bool wasPending = m_terminalState == RDSTerminalState::RequestingTerminalState;
 			const int closeResult = m_connection->sendTaskMessage(
 				RDSRelayMessageType::TerminalCloseRelayMessageType,
 				m_activeTerminalTaskId,
@@ -1881,11 +2865,32 @@ HRESULT RDSClientSessionController::performApplicationAction(
 				{});
 			if (closeResult != ERROR_SUCCESS)
 				return HRESULT_FROM_WIN32(closeResult);
-			*status = L"Interactive terminal close requested.";
+			if (wasPending)
+			{
+				m_activeTerminalTaskId = 0;
+				m_terminalReady = false;
+				m_terminalState = RDSTerminalState::IdleTerminalState;
+				m_terminalRequestDeadline = {};
+				syncViewerControlCursorState();
+				setFlashBanner(RDSBannerTone::BlueBannerTone,
+					L"已取消交互终端申请，可随时点击「开终端」重新发起。",
+					std::chrono::seconds(4));
+			}
+			else
+			{
+				m_terminalReady = false;
+				m_terminalState = RDSTerminalState::ClosingTerminalState;
+				m_terminalCloseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+			}
+			notifyViewerOptionsState();
+			*status = wasPending ? L"已取消交互终端申请。" : L"已发送关闭交互终端请求，等待被控端结束会话…";
 			return S_OK;
 		}
 		if (m_activeCommandTaskId != 0)
+		{
+			*status = L"当前有正在执行的单条命令，请先等待其结束或点击停止。";
 			return HRESULT_FROM_WIN32(ERROR_BUSY);
+		}
 		std::vector<std::uint8_t> openPayload;
 		if (EncodeTerminalOpen(TASK_DEFAULT_TERMINAL_TIMEOUT_SECONDS, &openPayload)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
@@ -1900,7 +2905,12 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			return HRESULT_FROM_WIN32(openResult);
 		m_activeTerminalTaskId = requestId;
 		m_terminalReady = false;
-		*status = L"Interactive terminal requested; explicit Server approval is required.";
+		m_terminalState = RDSTerminalState::RequestingTerminalState;
+		m_terminalRequestDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(33);
+		m_terminalCloseDeadline = {};
+		syncViewerControlCursorState();
+		notifyViewerOptionsState();
+		*status = L"已请求开启交互终端，正在等待被控端本机点击「允许」（确认期间远程键鼠已暂停，30 秒超时）。";
 		AppendTaskAuditRecord(
 			L"client",
 			L"terminal-requested",
@@ -1929,7 +2939,8 @@ HRESULT RDSClientSessionController::performApplicationAction(
 	if (sendResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(sendResult);
 	m_activeDiagnosticTaskId = requestId;
-	*status = L"Diagnostic summary requested; the Server user must approve the selected data.";
+	notifyViewerOptionsState();
+	*status = L"已请求采集诊断摘要，请被控端本机确认。";
 	AppendTaskAuditRecord(
 		L"client",
 		L"diagnostic-requested",

@@ -45,6 +45,8 @@ public:
 		const std::wstring &initialLocalDirectory = {});
 	void resize();
 	void setDpi(int dpi);
+	void setRequireHostAuth(bool requireHostAuth);
+	void setCloseWindowOnly(bool closeWindowOnly);
 	void handleShellDrop(HWND receiver, HDROP drop);
 	void setReady(bool ready, bool managed);
 	void setStatus(const std::wstring &status);
@@ -106,6 +108,10 @@ private:
 	void updateControls();
 	void updateProgressBar();
 	void chooseLocalFolder();
+	void pasteLocalPath();
+	void pasteRemotePath();
+	void selectAllEntries(RDSFilePane &pane);
+	void enqueueCurrentLocalFolder();
 	void refreshLocal(const std::wstring &path);
 	static RDSLocalListing readLocalDirectory(const std::wstring &path, const std::atomic<bool> &cancelled);
 	void pollLocalDirectory();
@@ -113,6 +119,8 @@ private:
 	void browsePage(const std::wstring &path, const std::wstring &after, bool automatic);
 	void browseUp(RDSFilePane &pane);
 	void openSelectedFolder(RDSFilePane &pane);
+	void openSelectedUploadRemoteFolder();
+	void populateUploadRemoteFolders();
 	void enqueueSelected(bool upload);
 	std::vector<RDSFileJob> selectedJobs(bool upload) const;
 	void enqueueJobs(std::vector<RDSFileJob> jobs, const std::wstring &directory);
@@ -134,8 +142,13 @@ private:
 	void removeSelectedJob();
 	void showEntries(RDSFilePane &pane);
 	void handleActionResult(HRESULT result, const std::wstring &status);
+	std::wstring formatRemoteDisplayPath(const std::wstring &relativePath) const;
+	std::wstring buildTargetHintText() const;
+	void updateTargetPrompt();
+	void updateTargetHint();
 	bool parseListing(const std::wstring &raw, std::wstring *path,
-		std::wstring *scope, std::wstring *next, std::vector<RDSFileEntry> *entries, bool *limited) const;
+		std::wstring *scope, std::wstring *next, std::vector<RDSFileEntry> *entries,
+		bool *limited, bool *allDrivesMode) const;
 	std::wstring text(UINT resource) const;
 
 	HWND m_window = nullptr;
@@ -146,7 +159,14 @@ private:
 	HBRUSH m_cardBrush = nullptr;
 	HWND m_tabControl = nullptr;
 	HWND m_targetTitle = nullptr;
+	HWND m_targetHint = nullptr;
+	HWND m_uploadRemoteList = nullptr;
+	std::vector<RDSFileEntry> m_uploadRemoteFolders;
+	std::wstring m_lastTargetHint;
 	HWND m_progressBar = nullptr;
+	RECT m_cardRect{};
+	std::wstring m_directoryLabel;
+	std::wstring m_fileLabel;
 	int m_activeTab = 0;
 	bool m_updatingCombos = false;
 	std::future<RDSLocalListing> m_localScan;
@@ -155,6 +175,11 @@ private:
 	std::wstring m_refreshLocalDirectory;
 	RDSFilePane m_local{};
 	RDSFilePane m_remote{};
+	HWND m_localPastePath = nullptr;
+	HWND m_localSelectAll = nullptr;
+	HWND m_remotePastePath = nullptr;
+	HWND m_remoteSelectAll = nullptr;
+	HWND m_uploadFolderButton = nullptr;
 	HWND m_nextPage = nullptr;
 	HWND m_queueList = nullptr;
 	HWND m_queueTitle = nullptr;
@@ -192,6 +217,11 @@ private:
 	bool m_elevatedDropReview = false;
 	bool m_dropReviewPending = false;
 	bool m_historyWriteFailed = false;
+	bool m_requireHostAuth = true;
+	bool m_closeWindowOnly = false;
+	bool m_allDrivesMode = false;
+	bool m_initialDriveAutoEnterPending = false;
+	std::vector<std::wstring> m_remoteDrives;
 };
 }
 

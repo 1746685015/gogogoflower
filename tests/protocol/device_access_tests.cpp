@@ -83,10 +83,12 @@ bool TestGeneratedPasswords()
 		&& remote::DeriveDeviceAccessCredentials(L"234567891", temporary, &route, &binding) == ERROR_SUCCESS
 		&& route == L"234567891"
 		&& remote::GenerateDeviceAccessPassword(true, &persistent) == ERROR_SUCCESS
-		&& persistent.size() == 8
+		&& persistent.size() == 6
 		&& remote::DeriveDeviceAccessCredentials(L"234567891", persistent, &route, &binding) == ERROR_SUCCESS
 		&& route == L"234567891"
-		&& remote::SavePersistentDevicePassword(temporary) == ERROR_INVALID_PARAMETER;
+		&& remote::DeriveDeviceAccessCredentials(L"234567891", L"K7M3P9Q2", &route, &binding) == ERROR_SUCCESS
+		&& route == L"234567891"
+		&& remote::SavePersistentDevicePassword(L"K7M3P") == ERROR_INVALID_PARAMETER;
 }
 
 bool TestHostAuthLockout()

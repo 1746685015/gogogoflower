@@ -9,6 +9,7 @@
 #include "rdp/rdp_viewer_probe.h"
 
 #include <windows.h>
+#include <VersionHelpers.h>
 #include <commctrl.h>
 #include <rdpencomapi.h>
 #include <wrl/client.h>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -31,7 +33,8 @@ struct RDSViewerCursorSharedState
 {
 	std::atomic<int> refCount{1};
 	std::atomic<bool> alive{true};
-	std::atomic<int> mode{static_cast<int>(RDSViewerCursorMode::HiddenLocalCursorMode)};
+	std::atomic<int> mode{static_cast<int>(RDSViewerCursorMode::StandardCursorMode)};
+	std::atomic<bool> controlGranted{false};
 	std::atomic<HWND> hostWindow{nullptr};
 	std::atomic<HCURSOR> dotCursor{nullptr};
 	std::atomic<HCURSOR> hiddenCursor{nullptr};
@@ -40,6 +43,17 @@ struct RDSViewerCursorSharedState
 	// 0 = unknown, 1 = opaque arrow, 2 = non-arrow (I-beam/hand/resize/etc.), 3 = null/hidden
 	std::atomic<int> observedRemoteKind{0};
 	std::atomic<ULONGLONG> lastFocusRestoreTick{0};
+	std::atomic<HWND> opWindow{nullptr};
+	std::atomic<HWND> ihWindow{nullptr};
+	std::atomic<std::uint64_t> paintFrames{0};
+	std::atomic<bool> coalesceWheel{false};
+	std::atomic<UINT> wheelCoalesceMs{45U};
+	// Accessed strictly on IHWindowClass's owning thread inside RemoteChildSubclassProc.
+	int pendingWheelDelta = 0;
+	WORD pendingWheelKeys = 0;
+	LPARAM pendingWheelPos = 0;
+	bool wheelTimerArmed = false;
+	bool wheelFlushing = false;
 
 	HCURSOR stdArrow = LoadCursorW(nullptr, IDC_ARROW);
 	HCURSOR stdAppStarting = LoadCursorW(nullptr, IDC_APPSTARTING);
@@ -70,9 +84,166 @@ namespace
 {
 using RDSAtlAxWinInitFunction = BOOL (WINAPI *)();
 using RDSAtlAxGetControlFunction = HRESULT (WINAPI *)(HWND, IUnknown **);
+
+// Local declaration of mstscax IMsRdpExtendedSettings so Win7+ static builds need zero extra TLB/SDK links.
+MIDL_INTERFACE("302D8188-0052-4807-806A-362B628F9AC5")
+RDSMsRdpExtendedSettings : public IUnknown
+{
+public:
+	virtual HRESULT STDMETHODCALLTYPE put_Property(BSTR bstrPropertyName, VARIANT *pVariant) = 0;
+	virtual HRESULT STDMETHODCALLTYPE get_Property(BSTR bstrPropertyName, VARIANT *pVariant) = 0;
+};
+
 constexpr UINT_PTR VIEWER_HOST_SUBCLASS_ID = 1U;
 constexpr UINT_PTR VIEWER_CURSOR_SUBCLASS_ID = 2U;
+constexpr UINT_PTR VIEWER_WHEEL_COALESCE_TIMER_ID = 0x5244U;
+constexpr UINT VIEWER_WHEEL_COALESCE_MS = 45U;
+constexpr int VIEWER_WHEEL_MAX_BATCH_DELTA = WHEEL_DELTA * 12;
 constexpr UINT VIEWER_RESTORE_FOCUS_MESSAGE = WM_APP + 0x61U;
+constexpr ULONG MAXIMUM_VIEWER_ZOOM_PERCENT = 500UL;
+
+RECT ComputeAdaptiveDestRect(const SIZE &vp, const SIZE &base, remote::RDSViewerScaleMode mode)
+{
+	if (vp.cx <= 0 || vp.cy <= 0)
+		return RECT{};
+	if (base.cx <= 0 || base.cy <= 0)
+		return RECT{0, 0, vp.cx, vp.cy};
+	if (mode == remote::RDSViewerScaleMode::StretchFillScaleMode)
+		return RECT{0, 0, vp.cx, vp.cy};
+	if (mode == remote::RDSViewerScaleMode::SmartFillScaleMode)
+	{
+		const double vpRatio = static_cast<double>(vp.cx) / static_cast<double>(vp.cy);
+		const double deskRatio = static_cast<double>(base.cx) / static_cast<double>(base.cy);
+		const double ratioDiff = vpRatio >= deskRatio ? (vpRatio / deskRatio) : (deskRatio / vpRatio);
+		if (ratioDiff <= 1.20)
+			return RECT{0, 0, vp.cx, vp.cy};
+	}
+	return remote::FitViewerToViewport(vp, base);
+}
+
+HWND FindDescendantWindowByClass(HWND root, const wchar_t *target, bool prefixMatch)
+{
+	if (root == nullptr || target == nullptr || !IsWindow(root))
+		return nullptr;
+	struct SearchContext
+	{
+		const wchar_t *name;
+		std::size_t prefixLen;
+		bool prefix;
+		HWND found;
+	} context{target, std::wcslen(target), prefixMatch, nullptr};
+	EnumChildWindows(
+		root,
+		[](HWND child, LPARAM param) -> BOOL
+		{
+			auto *ctx = reinterpret_cast<SearchContext *>(param);
+			wchar_t cls[64] = {};
+			if (GetClassNameW(child, cls, static_cast<int>(std::size(cls))) > 0)
+			{
+				const bool matched = ctx->prefix
+					? (_wcsnicmp(cls, ctx->name, ctx->prefixLen) == 0)
+					: (_wcsicmp(cls, ctx->name) == 0);
+				if (matched)
+				{
+					ctx->found = child;
+					return FALSE;
+				}
+			}
+			return TRUE;
+		},
+		reinterpret_cast<LPARAM>(&context));
+	return context.found;
+}
+
+SIZE QueryUnscaledContainerSize(HWND hostWindow)
+{
+	const HWND container = FindDescendantWindowByClass(hostWindow, L"UIContainerClass", false);
+	if (container == nullptr)
+		return SIZE{};
+	RECT rc{};
+	if (!GetWindowRect(container, &rc))
+		return SIZE{};
+	const LONG w = rc.right - rc.left;
+	const LONG h = rc.bottom - rc.top;
+	return (w > 16 && h > 16) ? SIZE{w, h} : SIZE{};
+}
+
+HRESULT ApplyInnerMstscBoolProperty(
+	HMODULE atlModule,
+	HWND hostWindow,
+	const wchar_t *propertyNameText,
+	bool enabled)
+{
+	if (atlModule == nullptr || hostWindow == nullptr || propertyNameText == nullptr)
+		return E_POINTER;
+	const auto getControl = reinterpret_cast<RDSAtlAxGetControlFunction>(
+		GetProcAddress(atlModule, "AtlAxGetControl"));
+	if (getControl == nullptr)
+		return E_NOTIMPL;
+	const HWND innerAx = FindDescendantWindowByClass(hostWindow, L"AtlAxWin", true);
+	if (innerAx == nullptr)
+		return E_PENDING;
+	Microsoft::WRL::ComPtr<IUnknown> innerUnknown;
+	HRESULT hr = getControl(innerAx, innerUnknown.GetAddressOf());
+	if (FAILED(hr) || !innerUnknown)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	Microsoft::WRL::ComPtr<RDSMsRdpExtendedSettings> extended;
+	hr = innerUnknown.As(&extended);
+	if (FAILED(hr) || !extended)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	remote::RDSScopedBStr propertyName(propertyNameText);
+	if (!propertyName.isValid())
+		return E_OUTOFMEMORY;
+	VARIANT value{};
+	value.vt = VT_BOOL;
+	value.boolVal = enabled ? VARIANT_TRUE : VARIANT_FALSE;
+	return extended->put_Property(propertyName.value(), &value);
+}
+
+HRESULT ApplyInnerMstscZoomLevel(HMODULE atlModule, HWND hostWindow, ULONG zoomPercent)
+{
+	if (atlModule == nullptr || hostWindow == nullptr)
+		return E_POINTER;
+	const auto getControl = reinterpret_cast<RDSAtlAxGetControlFunction>(
+		GetProcAddress(atlModule, "AtlAxGetControl"));
+	if (getControl == nullptr)
+		return E_NOTIMPL;
+	const HWND innerAx = FindDescendantWindowByClass(hostWindow, L"AtlAxWin", true);
+	if (innerAx == nullptr)
+		return E_PENDING;
+	Microsoft::WRL::ComPtr<IUnknown> innerUnknown;
+	HRESULT hr = getControl(innerAx, innerUnknown.GetAddressOf());
+	if (FAILED(hr) || !innerUnknown)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	Microsoft::WRL::ComPtr<RDSMsRdpExtendedSettings> extended;
+	hr = innerUnknown.As(&extended);
+	if (FAILED(hr) || !extended)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	remote::RDSScopedBStr propertyName(L"ZoomLevel");
+	if (!propertyName.isValid())
+		return E_OUTOFMEMORY;
+	VARIANT value{};
+	value.vt = VT_UI4;
+	value.ulVal = zoomPercent;
+	return extended->put_Property(propertyName.value(), &value);
+}
+
+ULONG ComputeFitZoomPercent(const SIZE &viewport, const SIZE &base)
+{
+	if (base.cx <= 0 || base.cy <= 0 || viewport.cx <= base.cx || viewport.cy <= base.cy)
+		return 100UL;
+	const std::int64_t zx = (static_cast<std::int64_t>(viewport.cx) * 100LL) / base.cx;
+	const std::int64_t zy = (static_cast<std::int64_t>(viewport.cy) * 100LL) / base.cy;
+	std::int64_t zoom = (std::min)(zx, zy);
+	zoom = (std::max<std::int64_t>)(100LL, (std::min<std::int64_t>)(zoom, MAXIMUM_VIEWER_ZOOM_PERCENT));
+	while (zoom > 100LL
+		&& ((static_cast<std::int64_t>(base.cx) * zoom) / 100LL > viewport.cx
+			|| (static_cast<std::int64_t>(base.cy) * zoom) / 100LL > viewport.cy))
+	{
+		--zoom;
+	}
+	return static_cast<ULONG>(zoom);
+}
 constexpr int OBSERVED_CURSOR_UNKNOWN = 0;
 constexpr int OBSERVED_CURSOR_OPAQUE_ARROW = 1;
 constexpr int OBSERVED_CURSOR_NON_ARROW = 2;
@@ -127,10 +298,21 @@ HCURSOR ResolveDesiredCursor(const remote::RDSViewerCursorSharedState *state, bo
 	if (state == nullptr || !state->alive.load(std::memory_order_acquire))
 		return nullptr;
 
-	const auto mode = static_cast<remote::RDSViewerCursorMode>(state->mode.load(std::memory_order_acquire));
-	if (mode == remote::RDSViewerCursorMode::StandardCursorMode)
+	// In view-only mode (or while remote input is paused for host local confirmation),
+	// keep the host's actual pointer visible in the video stream and show a clean local
+	// system arrow so viewing never loses the local cursor or confuses pointer roles.
+	const bool controlling = state->controlGranted.load(std::memory_order_acquire);
+	if (!controlling)
+	{
+		if (state->stdArrow != nullptr)
+		{
+			*letNativeHandle = false;
+			return state->stdArrow;
+		}
 		return nullptr;
+	}
 
+	const auto mode = static_cast<remote::RDSViewerCursorMode>(state->mode.load(std::memory_order_acquire));
 	const HCURSOR dot = state->dotCursor.load(std::memory_order_acquire);
 	const HCURSOR hidden = state->hiddenCursor.load(std::memory_order_acquire);
 	if (mode == remote::RDSViewerCursorMode::DotCursorMode)
@@ -143,30 +325,29 @@ HCURSOR ResolveDesiredCursor(const remote::RDSViewerCursorSharedState *state, bo
 		return nullptr;
 	}
 
-	// Smooth Single-Cursor Mode (HiddenLocalCursorMode):
-	// - When the host confirms its system cursors are hidden ("1H1"), render the exact matching
-	//   native 144Hz local cursor (Arrow/IBeam/Hand/Resize/Wait/Cross, or Dot for custom cursors)
-	//   for 0ms zero-lag smoothness with ZERO duplicate trailing host arrow.
-	// - When connected to an older host without "1H1" support, fall back to hiding the local arrow
-	//   on the desktop while preserving crisp native I-beam/Hand/Resize cursors inside apps.
 	const bool hostHidden = state->hostCursorHidden.load(std::memory_order_acquire);
 	const auto hostKind = static_cast<remote::RDSHostCursorKind>(
 		state->hostCursorKind.load(std::memory_order_acquire));
-	if (hostKind != remote::RDSHostCursorKind::UnknownHostCursorKind || hostHidden)
+
+	// Unified Single-Cursor Policy while controlling:
+	// - In StandardCursorMode, ALWAYS render the synced 0 ms local native cursor immediately
+	//   (Arrow/IBeam/Hand/Resize/Wait/Cross/Dot) while the host hides its captured pointer
+	//   ("1H1"). Never fall back to an invisible local cursor during "1H1" transitions,
+	//   toolbar button clicks, or while owned side windows (like Connection Details) are open.
+	// - Only HiddenLocalCursorMode ("远端原画光标") intentionally hides the local pointer so
+	//   strictly the remote video-stream pointer is displayed.
+	if (mode == remote::RDSViewerCursorMode::StandardCursorMode)
 	{
 		switch (hostKind)
 		{
 		case remote::RDSHostCursorKind::UnknownHostCursorKind:
 		case remote::RDSHostCursorKind::ArrowHostCursorKind:
-		{
-			const HCURSOR arrowOrHidden = hostHidden ? state->stdArrow : hidden;
-			if (arrowOrHidden != nullptr)
+			if (state->stdArrow != nullptr)
 			{
 				*letNativeHandle = false;
-				return arrowOrHidden;
+				return state->stdArrow;
 			}
 			return nullptr;
-		}
 		case remote::RDSHostCursorKind::IBeamHostCursorKind:
 			if (state->stdIBeam != nullptr)
 			{
@@ -232,33 +413,69 @@ HCURSOR ResolveDesiredCursor(const remote::RDSViewerCursorSharedState *state, bo
 			return nullptr;
 		case remote::RDSHostCursorKind::OtherHostCursorKind:
 		default:
-			if (dot != nullptr)
+			if (hostHidden && dot != nullptr)
 			{
 				*letNativeHandle = false;
 				return dot;
+			}
+			if (state->stdArrow != nullptr)
+			{
+				*letNativeHandle = false;
+				return state->stdArrow;
 			}
 			return nullptr;
 		}
 	}
 
-	// Client-side fallback when connected to an older host without RDSOpt cursor sync.
-	const int observed = state->observedRemoteKind.load(std::memory_order_acquire);
-	if (observed == OBSERVED_CURSOR_NON_ARROW)
-	{
-		*letNativeHandle = true;
-		return nullptr;
-	}
-	if (observed == OBSERVED_CURSOR_NULL && dot != nullptr)
-	{
-		*letNativeHandle = false;
-		return dot;
-	}
+	// HiddenLocalCursorMode: host cursor is visible inside the RDP stream, so hide the
+	// duplicate local mstscax cursor so strictly ONE pointer appears.
 	if (hidden != nullptr)
 	{
 		*letNativeHandle = false;
 		return hidden;
 	}
 	return nullptr;
+}
+
+HWND FindViewerInputWindow(HWND hostWindow)
+{
+	if (hostWindow == nullptr || !IsWindow(hostWindow))
+		return nullptr;
+	struct SearchState
+	{
+		HWND inputWindow = nullptr;
+		HWND fallbackWindow = nullptr;
+	} search{};
+	EnumChildWindows(
+		hostWindow,
+		[](HWND child, LPARAM param) -> BOOL
+		{
+			auto *result = reinterpret_cast<SearchState *>(param);
+			if (child == nullptr || !IsWindowVisible(child))
+				return TRUE;
+			wchar_t className[64] = {};
+			if (GetClassNameW(child, className, static_cast<int>(std::size(className))) > 0)
+			{
+				if (_wcsicmp(className, L"IHWindowClass") == 0)
+				{
+					result->inputWindow = child;
+					return FALSE;
+				}
+				if (result->fallbackWindow == nullptr
+					&& (_wcsicmp(className, L"OPContainerClass") == 0
+						|| _wcsicmp(className, L"OPWindowClass") == 0))
+				{
+					result->fallbackWindow = child;
+				}
+			}
+			return TRUE;
+		},
+		reinterpret_cast<LPARAM>(&search));
+	if (search.inputWindow != nullptr)
+		return search.inputWindow;
+	if (search.fallbackWindow != nullptr)
+		return search.fallbackWindow;
+	return hostWindow;
 }
 
 bool IsPointerOverViewerSurface(HWND window, HWND hostWindow)
@@ -281,6 +498,21 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 	auto *state = reinterpret_cast<remote::RDSViewerCursorSharedState *>(referenceData);
 	if (message == WM_NCDESTROY)
 	{
+		if (state != nullptr)
+		{
+			if (state->ihWindow.load(std::memory_order_relaxed) == window)
+			{
+				if (state->wheelTimerArmed)
+				{
+					KillTimer(window, VIEWER_WHEEL_COALESCE_TIMER_ID);
+					state->wheelTimerArmed = false;
+				}
+				state->pendingWheelDelta = 0;
+				state->ihWindow.store(nullptr, std::memory_order_relaxed);
+			}
+			if (state->opWindow.load(std::memory_order_relaxed) == window)
+				state->opWindow.store(nullptr, std::memory_order_relaxed);
+		}
 		RemoveWindowSubclass(window, &RemoteChildSubclassProc, subclassId);
 		const LRESULT result = DefSubclassProc(window, message, wordParameter, longParameter);
 		if (state != nullptr)
@@ -288,7 +520,110 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 		return result;
 	}
 	if (state == nullptr || !state->alive.load(std::memory_order_acquire))
+	{
+		if (state != nullptr && message == WM_TIMER
+			&& wordParameter == VIEWER_WHEEL_COALESCE_TIMER_ID
+			&& state->ihWindow.load(std::memory_order_relaxed) == window)
+		{
+			KillTimer(window, VIEWER_WHEEL_COALESCE_TIMER_ID);
+			state->wheelTimerArmed = false;
+			state->pendingWheelDelta = 0;
+			return 0;
+		}
 		return DefSubclassProc(window, message, wordParameter, longParameter);
+	}
+
+	if (message == WM_PAINT)
+	{
+		if (window == state->opWindow.load(std::memory_order_relaxed))
+			state->paintFrames.fetch_add(1, std::memory_order_relaxed);
+		return DefSubclassProc(window, message, wordParameter, longParameter);
+	}
+
+	const auto flushPendingWheel = [&](HWND target)
+	{
+		if (state->wheelTimerArmed)
+		{
+			KillTimer(target, VIEWER_WHEEL_COALESCE_TIMER_ID);
+			state->wheelTimerArmed = false;
+		}
+		if (state->pendingWheelDelta == 0)
+			return;
+		const int clamped = (std::max)(-32000, (std::min)(32000, state->pendingWheelDelta));
+		const WORD keys = state->pendingWheelKeys;
+		const LPARAM pos = state->pendingWheelPos;
+		state->pendingWheelDelta = 0;
+		state->wheelFlushing = true;
+		(void)DefSubclassProc(
+			target,
+			WM_MOUSEWHEEL,
+			MAKEWPARAM(keys, static_cast<WORD>(static_cast<short>(clamped))),
+			pos);
+		state->wheelFlushing = false;
+	};
+	if (message == WM_TIMER
+		&& wordParameter == VIEWER_WHEEL_COALESCE_TIMER_ID
+		&& window == state->ihWindow.load(std::memory_order_relaxed))
+	{
+		flushPendingWheel(window);
+		return 0;
+	}
+	if (message == WM_MOUSEWHEEL
+		&& !state->wheelFlushing
+		&& window == state->ihWindow.load(std::memory_order_relaxed))
+	{
+		const bool wantCoalesce = state->controlGranted.load(std::memory_order_acquire)
+			&& state->coalesceWheel.load(std::memory_order_acquire);
+		const int delta = GET_WHEEL_DELTA_WPARAM(wordParameter);
+		const WORD keys = GET_KEYSTATE_WPARAM(wordParameter);
+		if (!wantCoalesce || delta == 0 || (keys & (MK_CONTROL | MK_SHIFT)) != 0)
+		{
+			flushPendingWheel(window);
+		}
+		else
+		{
+			const bool directionFlipped = state->pendingWheelDelta != 0
+				&& ((state->pendingWheelDelta > 0) != (delta > 0));
+			if (directionFlipped || (state->pendingWheelDelta != 0 && state->pendingWheelKeys != keys))
+				flushPendingWheel(window);
+			const int next = state->pendingWheelDelta + delta;
+			state->pendingWheelDelta = next;
+			state->pendingWheelKeys = keys;
+			state->pendingWheelPos = longParameter;
+			const int absNext = next < 0 ? -next : next;
+			if (absNext >= VIEWER_WHEEL_MAX_BATCH_DELTA)
+			{
+				flushPendingWheel(window);
+			}
+			else if (!state->wheelTimerArmed)
+			{
+				const UINT windowMs = state->wheelCoalesceMs.load(std::memory_order_acquire);
+				if (SetTimer(window, VIEWER_WHEEL_COALESCE_TIMER_ID, windowMs, nullptr) != 0)
+					state->wheelTimerArmed = true;
+				else
+					flushPendingWheel(window);
+			}
+			return 0;
+		}
+	}
+
+	if (message == WM_ERASEBKGND)
+	{
+		wchar_t cls[32] = {};
+		if (GetClassNameW(window, cls, static_cast<int>(std::size(cls))) > 0
+			&& _wcsicmp(cls, L"UIMainClass") == 0)
+		{
+			RECT rc{};
+			if (GetClientRect(window, &rc))
+			{
+				FillRect(
+					reinterpret_cast<HDC>(wordParameter),
+					&rc,
+					static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+				return TRUE;
+			}
+		}
+	}
 
 	if (message == WM_SETCURSOR)
 	{
@@ -328,24 +663,31 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 
 	if (message == WM_MOUSEMOVE)
 	{
-		// Automatically return input focus to RDPViewer when the mouse re-enters from a toolbar button,
-		// so IHWindowClass resumes remote mouse tracking immediately without requiring an extra click.
+		// Automatically return input focus to IHWindowClass when the mouse re-enters from a
+		// toolbar button or outer ATL wrapper, so mstscax resumes remote tracking immediately
+		// without requiring an extra click on the remote screen.
 		const HWND hostWindow = state->hostWindow.load(std::memory_order_acquire);
 		if (hostWindow != nullptr)
 		{
 			const HWND root = GetAncestor(hostWindow, GA_ROOT);
 			if (root != nullptr && GetForegroundWindow() == root)
 			{
-				const HWND focused = GetFocus();
-				const bool viewerHasFocus = focused != nullptr
-					&& (focused == window || focused == hostWindow || IsChild(hostWindow, focused));
-				if (!viewerHasFocus)
+				const HWND threadFocused = GetFocus();
+				const bool inputChildFocused = threadFocused != nullptr
+					&& (threadFocused == window || IsChild(hostWindow, threadFocused));
+				if (!inputChildFocused)
 				{
-					bool allowAutoFocus = (focused == nullptr);
+					HWND uiFocused = nullptr;
+					const DWORD rootThread = GetWindowThreadProcessId(root, nullptr);
+					GUITHREADINFO gui{};
+					gui.cbSize = sizeof(gui);
+					if (rootThread != 0 && GetGUIThreadInfo(rootThread, &gui))
+						uiFocused = gui.hwndFocus;
+					bool allowAutoFocus = (uiFocused == nullptr || uiFocused == hostWindow);
 					if (!allowAutoFocus)
 					{
 						wchar_t focusClass[32] = {};
-						if (GetClassNameW(focused, focusClass, static_cast<int>(std::size(focusClass))) > 0)
+						if (GetClassNameW(uiFocused, focusClass, static_cast<int>(std::size(focusClass))) > 0)
 						{
 							allowAutoFocus = _wcsicmp(focusClass, L"Edit") != 0
 								&& _wcsicmp(focusClass, L"ComboBox") != 0
@@ -357,7 +699,7 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 					{
 						const ULONGLONG now = GetTickCount64();
 						ULONGLONG previous = state->lastFocusRestoreTick.load(std::memory_order_relaxed);
-						if (now - previous >= 100U
+						if (now - previous >= 80U
 							&& state->lastFocusRestoreTick.compare_exchange_strong(previous, now))
 						{
 							PostMessageW(hostWindow, VIEWER_RESTORE_FOCUS_MESSAGE, 0, 0);
@@ -368,8 +710,17 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 		}
 	}
 
-	const auto mode = static_cast<remote::RDSViewerCursorMode>(state->mode.load(std::memory_order_acquire));
-	if (mode == remote::RDSViewerCursorMode::StandardCursorMode)
+	// Fast-path high-frequency paint/timer/non-cursor messages straight to mstscax
+	// so OPWindowClass bitmap rendering never pays per-message GetCursor/atomic overhead.
+	const bool cursorRelevantMessage = (message == WM_MOUSEMOVE)
+		|| (message >= WM_USER)
+		|| (message == WM_LBUTTONDOWN) || (message == WM_LBUTTONUP)
+		|| (message == WM_RBUTTONDOWN) || (message == WM_RBUTTONUP)
+		|| (message == WM_MBUTTONDOWN) || (message == WM_MBUTTONUP)
+		|| (message == WM_MOUSEWHEEL) || (message == WM_MOUSEHWHEEL)
+		|| (message == WM_SETFOCUS) || (message == WM_ACTIVATE)
+		|| (message == WM_CAPTURECHANGED);
+	if (!cursorRelevantMessage)
 		return DefSubclassProc(window, message, wordParameter, longParameter);
 
 	const HCURSOR before = GetCursor();
@@ -399,11 +750,25 @@ bool InstallSubclassOnCurrentThread(HWND child, remote::RDSViewerCursorSharedSta
 {
 	if (child == nullptr || state == nullptr)
 		return false;
+	const auto recordWindowRole = [](HWND childWindow, remote::RDSViewerCursorSharedState *sharedState)
+	{
+		wchar_t cls[32] = {};
+		if (GetClassNameW(childWindow, cls, static_cast<int>(std::size(cls))) > 0)
+		{
+			if (_wcsicmp(cls, L"OPWindowClass") == 0)
+				sharedState->opWindow.store(childWindow, std::memory_order_relaxed);
+			else if (_wcsicmp(cls, L"IHWindowClass") == 0)
+				sharedState->ihWindow.store(childWindow, std::memory_order_relaxed);
+		}
+	};
 	DWORD_PTR existingRef = 0;
 	if (GetWindowSubclass(child, &RemoteChildSubclassProc, VIEWER_CURSOR_SUBCLASS_ID, &existingRef))
 	{
 		if (existingRef == reinterpret_cast<DWORD_PTR>(state))
+		{
+			recordWindowRole(child, state);
 			return true;
+		}
 		// Replace an older state reference from a prior lifecycle cleanly on the owning thread.
 		state->addRef();
 		if (SetWindowSubclass(child, &RemoteChildSubclassProc, VIEWER_CURSOR_SUBCLASS_ID,
@@ -411,6 +776,7 @@ bool InstallSubclassOnCurrentThread(HWND child, remote::RDSViewerCursorSharedSta
 		{
 			if (existingRef != 0)
 				reinterpret_cast<remote::RDSViewerCursorSharedState *>(existingRef)->release();
+			recordWindowRole(child, state);
 			return true;
 		}
 		state->release();
@@ -420,6 +786,7 @@ bool InstallSubclassOnCurrentThread(HWND child, remote::RDSViewerCursorSharedSta
 	if (SetWindowSubclass(child, &RemoteChildSubclassProc, VIEWER_CURSOR_SUBCLASS_ID,
 		reinterpret_cast<DWORD_PTR>(state)))
 	{
+		recordWindowRole(child, state);
 		return true;
 	}
 	state->release();
@@ -657,7 +1024,8 @@ RDSViewerProbe::RDSViewerProbe()
 	, m_isConnected(false)
 	, m_smartSizingEnabled(true)
 	, m_colorDepth(16)
-	, m_cursorMode(RDSViewerCursorMode::HiddenLocalCursorMode)
+	, m_cursorMode(RDSViewerCursorMode::StandardCursorMode)
+	, m_controlGranted(false)
 	, m_hostCursorKind(RDSHostCursorKind::UnknownHostCursorKind)
 	, m_hostCursorHidden(false)
 	, m_cursorPixelSize(0)
@@ -816,18 +1184,34 @@ HRESULT RDSViewerProbe::configureViewer()
 				value.lVal = propertyValue;
 				(void)properties->put_Property(propertyName.value(), value);
 			};
-			setBool(L"EnableAvcCodecFullScreenMode", true);
+			// Enable bulk compression, scaling optimization, and network detection on ALL Windows versions (Win7+).
 			setBool(L"ForceScaleOptimization", true);
-			setBool(L"DisableDWMConfiguration", true);
+			setBool(L"EnableNetworkDetection", true);
 			setInt(L"MaxCompressionLevel", 3);
+			if (IsWindows10OrGreater() != FALSE)
+			{
+				// Prefer GPU hardware AVC/H.264 full-screen decoding on Windows 10 / 11.
+				setBool(L"EnableAvcCodecFullScreenMode", true);
+				setBool(L"DisableDWMConfiguration", true);
+			}
 		}
+	}
+	m_innerHardwareModeApplied = false;
+	if (IsWindows8OrGreater() != FALSE && m_hostWindow != nullptr)
+	{
+		// Outer RDPViewer::get_Properties() rejects EnableHardwareMode with E_INVALIDARG (0x80070057).
+		// Setting it directly on the embedded mstscax IMsRdpExtendedSettings succeeds pre-connect.
+		m_innerHardwareModeApplied = SUCCEEDED(
+			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
 	}
 	resetCursorState();
 	m_cursorState = new RDSViewerCursorSharedState();
 	m_cursorState->mode.store(static_cast<int>(m_cursorMode), std::memory_order_release);
+	m_cursorState->controlGranted.store(m_controlGranted, std::memory_order_release);
 	m_cursorState->hostWindow.store(m_hostWindow, std::memory_order_release);
 	m_cursorState->hostCursorKind.store(static_cast<int>(m_hostCursorKind), std::memory_order_release);
 	m_cursorState->hostCursorHidden.store(m_hostCursorHidden, std::memory_order_release);
+	m_cursorState->coalesceWheel.store(m_wheelCoalescingEnabled, std::memory_order_release);
 	ensureCustomCursors();
 	if (m_hostWindow != nullptr
 		&& !SetWindowSubclass(m_hostWindow, &RDSViewerProbe::viewerHostProcedure, VIEWER_HOST_SUBCLASS_ID,
@@ -866,6 +1250,11 @@ HRESULT RDSViewerProbe::connect(const std::wstring &connectionString, const std:
 	if (!invitation.isValid() || !viewerName.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;
 
+	if (!m_innerHardwareModeApplied && m_hostWindow != nullptr && IsWindows8OrGreater() != FALSE)
+	{
+		m_innerHardwareModeApplied = SUCCEEDED(
+			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
+	}
 	m_events->beginConnection();
 	HRESULT result = m_viewer->Connect(
 		invitation.value(),
@@ -919,6 +1308,11 @@ HRESULT RDSViewerProbe::connectUsingTransportStream(
 	RDSScopedBStr password(L"");
 	if (!ignoredConnectionString.isValid() || !name.isValid() || !password.isValid())
 		return E_OUTOFMEMORY;
+	if (!m_innerHardwareModeApplied && m_hostWindow != nullptr && IsWindows8OrGreater() != FALSE)
+	{
+		m_innerHardwareModeApplied = SUCCEEDED(
+			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
+	}
 	m_events->beginConnection();
 	result = m_viewer->Connect(
 		ignoredConnectionString.value(),
@@ -938,29 +1332,151 @@ void RDSViewerProbe::layoutViewer()
 {
 	if (m_hostWindow == nullptr)
 		return;
+	const HWND parent = GetParent(m_hostWindow);
 	RECT viewport = {};
-	if (!GetClientRect(GetParent(m_hostWindow), &viewport))
+	if (parent == nullptr || !GetClientRect(parent, &viewport))
 		return;
-	const SIZE desktop = m_events ? m_events->desktopSize() : SIZE{};
-	const RECT bounds = FitViewerToViewport(SIZE{viewport.right, viewport.bottom}, desktop);
+	const SIZE vp{(std::max)(0L, viewport.right), (std::max)(0L, viewport.bottom)};
+	const auto applyHostBounds = [&](const RECT &nextBounds)
+	{
+		const LONG w = (std::max)(0L, nextBounds.right - nextBounds.left);
+		const LONG h = (std::max)(0L, nextBounds.bottom - nextBounds.top);
+		const bool changed = nextBounds.left != m_lastHostBounds.left
+			|| nextBounds.top != m_lastHostBounds.top
+			|| nextBounds.right != m_lastHostBounds.right
+			|| nextBounds.bottom != m_lastHostBounds.bottom;
+		SetWindowPos(
+			m_hostWindow,
+			nullptr,
+			nextBounds.left,
+			nextBounds.top,
+			w,
+			h,
+			SWP_NOACTIVATE | SWP_NOZORDER);
+		if (changed)
+		{
+			m_lastHostBounds = nextBounds;
+			InvalidateRect(parent, nullptr, TRUE);
+		}
+	};
+	const auto resetZoomTo100 = [&]()
+	{
+		if (m_appliedZoomLevel != 100UL)
+		{
+			if (SUCCEEDED(ApplyInnerMstscZoomLevel(m_atlModule, m_hostWindow, 100UL)))
+				m_appliedZoomLevel = 100UL;
+		}
+	};
+	const auto setSmartSizing = [&](bool enabled)
+	{
+		if (m_viewer && enabled != m_smartSizingEnabled)
+		{
+			if (SUCCEEDED(m_viewer->put_SmartSizing(enabled ? VARIANT_TRUE : VARIANT_FALSE)))
+				m_smartSizingEnabled = enabled;
+		}
+	};
+
+	const bool authenticated = m_events
+		&& m_events->state() == RDSViewerConnectionState::AuthenticatedViewerConnectionState;
+	if (!authenticated || vp.cx <= 0 || vp.cy <= 0)
+	{
+		resetZoomTo100();
+		setSmartSizing(true);
+		applyHostBounds(RECT{0, 0, vp.cx, vp.cy});
+		attachCursorSubclassToChildren();
+		return;
+	}
+
+	const SIZE reported = m_events->desktopSize();
+	if (reported.cx > 0 && reported.cy > 0
+		&& (reported.cx != m_lastReportedDesktop.cx || reported.cy != m_lastReportedDesktop.cy))
+	{
+		m_lastReportedDesktop = reported;
+		m_zoomBaseSize = reported;
+	}
+	if (m_appliedZoomLevel == 100UL)
+	{
+		// mstscax keeps UIContainerClass at its exact 100% unscaled framebuffer size even
+		// when SmartSizing=TRUE; prefer it so ZoomLevel always matches the true baseline.
+		const SIZE containerSize = QueryUnscaledContainerSize(m_hostWindow);
+		if (containerSize.cx > 16 && containerSize.cy > 16)
+			m_zoomBaseSize = containerSize;
+	}
+	const SIZE base = (m_zoomBaseSize.cx > 0 && m_zoomBaseSize.cy > 0) ? m_zoomBaseSize : reported;
+
+	if (m_scaleMode == RDSViewerScaleMode::NativePixelScaleMode && base.cx > 0 && base.cy > 0)
+	{
+		// 1:1 native pixel mode: disable SmartSizing and ZoomLevel so mstscax uses direct BitBlt.
+		resetZoomTo100();
+		setSmartSizing(false);
+		const LONG w = (std::min)(vp.cx, base.cx);
+		const LONG h = (std::min)(vp.cy, base.cy);
+		const LONG left = (vp.cx - w) / 2;
+		const LONG top = (vp.cy - h) / 2;
+		applyHostBounds(RECT{left, top, left + w, top + h});
+		attachCursorSubclassToChildren();
+		return;
+	}
+
+	// mstscax SmartSizing=TRUE only downscales (<=100%) and never upscales (>100%): use native
+	// IMsRdpExtendedSettings::ZoomLevel (1% steps up to 500%) so input stays 100% native.
+	if (base.cx > 0 && base.cy > 0 && vp.cx > base.cx && vp.cy > base.cy)
+	{
+		ULONG targetZoom = m_zoomLevelUnsupported ? 100UL : ComputeFitZoomPercent(vp, base);
+		if (m_avoidSmallUpscale && targetZoom > 100UL && targetZoom <= 115UL)
+			targetZoom = 100UL;
+		if (targetZoom > 100UL)
+		{
+			const LONG zw = (std::max)(1L, static_cast<LONG>((static_cast<std::int64_t>(base.cx) * targetZoom) / 100LL));
+			const LONG zh = (std::max)(1L, static_cast<LONG>((static_cast<std::int64_t>(base.cy) * targetZoom) / 100LL));
+			const LONG left = (vp.cx - zw) / 2;
+			const LONG top = (vp.cy - zh) / 2;
+			const RECT zoomedBounds{left, top, left + zw, top + zh};
+
+			bool zoomOk = (m_appliedZoomLevel == targetZoom && !m_smartSizingEnabled);
+			if (!zoomOk)
+			{
+				if (targetZoom >= m_appliedZoomLevel)
+					applyHostBounds(zoomedBounds);
+				setSmartSizing(false);
+				const HRESULT zhr = ApplyInnerMstscZoomLevel(m_atlModule, m_hostWindow, targetZoom);
+				if (SUCCEEDED(zhr))
+				{
+					m_appliedZoomLevel = targetZoom;
+					zoomOk = true;
+				}
+				else if (zhr != E_PENDING)
+				{
+					m_zoomLevelUnsupported = true;
+				}
+			}
+			if (zoomOk)
+			{
+				applyHostBounds(zoomedBounds);
+				attachCursorSubclassToChildren();
+				return;
+			}
+		}
+		resetZoomTo100();
+		setSmartSizing(false);
+		const LONG left = (vp.cx - base.cx) / 2;
+		const LONG top = (vp.cy - base.cy) / 2;
+		applyHostBounds(RECT{left, top, left + base.cx, top + base.cy});
+		attachCursorSubclassToChildren();
+		return;
+	}
+
+	// 1:1 or downscaling (<=100%): reset ZoomLevel back to 100 before re-enabling SmartSizing.
+	resetZoomTo100();
+	const bool canStretchBothAxes = base.cx > 0 && base.cy > 0 && vp.cx <= base.cx && vp.cy <= base.cy;
+	RECT bounds = (base.cx <= 0 || base.cy <= 0)
+		? RECT{0, 0, vp.cx, vp.cy}
+		: (canStretchBothAxes ? ComputeAdaptiveDestRect(vp, base, m_scaleMode) : FitViewerToViewport(vp, base));
 	const LONG width = bounds.right - bounds.left;
 	const LONG height = bounds.bottom - bounds.top;
-	// Disable SmartSizing when viewport matches the remote desktop 1:1 to avoid unnecessary GDI stretching.
-	const bool needsScaling = desktop.cx <= 0 || desktop.cy <= 0
-		|| width != desktop.cx || height != desktop.cy;
-	if (m_viewer && needsScaling != m_smartSizingEnabled)
-	{
-		if (SUCCEEDED(m_viewer->put_SmartSizing(needsScaling ? VARIANT_TRUE : VARIANT_FALSE)))
-			m_smartSizingEnabled = needsScaling;
-	}
-	SetWindowPos(
-		m_hostWindow,
-		nullptr,
-		bounds.left,
-		bounds.top,
-		width,
-		height,
-		SWP_NOACTIVATE | SWP_NOZORDER);
+	const bool needsScaling = base.cx <= 0 || base.cy <= 0 || width < base.cx || height < base.cy;
+	setSmartSizing(needsScaling);
+	applyHostBounds(bounds);
 	attachCursorSubclassToChildren();
 }
 
@@ -991,6 +1507,7 @@ void RDSViewerProbe::ensureCustomCursors()
 		m_cursorState->hiddenCursor.store(m_hiddenCursor, std::memory_order_release);
 		m_cursorState->hostWindow.store(m_hostWindow, std::memory_order_release);
 		m_cursorState->mode.store(static_cast<int>(m_cursorMode), std::memory_order_release);
+		m_cursorState->controlGranted.store(m_controlGranted, std::memory_order_release);
 		m_cursorState->hostCursorKind.store(static_cast<int>(m_hostCursorKind), std::memory_order_release);
 		m_cursorState->hostCursorHidden.store(m_hostCursorHidden, std::memory_order_release);
 	}
@@ -1044,6 +1561,7 @@ void RDSViewerProbe::resetCursorState()
 	{
 		m_cursorState->alive.store(false, std::memory_order_release);
 		m_cursorState->mode.store(static_cast<int>(RDSViewerCursorMode::StandardCursorMode), std::memory_order_release);
+		m_cursorState->controlGranted.store(false, std::memory_order_release);
 		m_cursorState->hostWindow.store(nullptr, std::memory_order_release);
 		m_cursorState->dotCursor.store(nullptr, std::memory_order_release);
 		m_cursorState->hiddenCursor.store(nullptr, std::memory_order_release);
@@ -1051,6 +1569,7 @@ void RDSViewerProbe::resetCursorState()
 			static_cast<int>(RDSHostCursorKind::UnknownHostCursorKind), std::memory_order_release);
 		m_cursorState->hostCursorHidden.store(false, std::memory_order_release);
 		m_cursorState->observedRemoteKind.store(OBSERVED_CURSOR_UNKNOWN, std::memory_order_release);
+		m_cursorState->coalesceWheel.store(false, std::memory_order_release);
 		m_cursorState->release();
 		m_cursorState = nullptr;
 	}
@@ -1083,21 +1602,29 @@ LRESULT CALLBACK RDSViewerProbe::viewerHostProcedure(
 	{
 		const HWND root = GetAncestor(window, GA_ROOT);
 		if (root != nullptr && GetForegroundWindow() == root && IsWindowVisible(window))
-		{
-			SetFocus(window);
-			viewer->notifyChildCursorRefresh();
-		}
+			viewer->focusViewer();
 		return 0;
 	}
 	if (message == WM_SETCURSOR && LOWORD(longParameter) == HTCLIENT && viewer != nullptr)
 	{
-		if (viewer->m_cursorMode != RDSViewerCursorMode::StandardCursorMode)
-			viewer->attachCursorSubclassToChildren();
+		viewer->attachCursorSubclassToChildren();
 		bool letNativeHandle = true;
 		const HCURSOR desired = ResolveDesiredCursor(viewer->m_cursorState, &letNativeHandle);
 		if (!letNativeHandle && desired != nullptr)
 		{
 			SetCursor(desired);
+			return TRUE;
+		}
+	}
+	if (message == WM_ERASEBKGND && viewer != nullptr && viewer->m_isConnected)
+	{
+		RECT rc{};
+		if (GetClientRect(window, &rc))
+		{
+			FillRect(
+				reinterpret_cast<HDC>(wordParameter),
+				&rc,
+				static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 			return TRUE;
 		}
 	}
@@ -1113,12 +1640,23 @@ void RDSViewerProbe::disconnect()
 {
 	m_whiteboardChannel.close();
 	m_displayOptionsChannel.close();
+	m_audioChannel.close();
 	resetCursorState();
 	const bool wasConnected = m_isConnected;
 	m_isConnected = false;
 	m_smartSizingEnabled = true;
+	m_innerHardwareModeApplied = false;
+	m_wheelCoalescingEnabled = false;
+	m_wheelCoalesceMs = VIEWER_WHEEL_COALESCE_MS;
+	m_avoidSmallUpscale = false;
+	m_appliedZoomLevel = 100UL;
+	m_zoomLevelUnsupported = false;
+	m_zoomBaseSize = {};
+	m_lastReportedDesktop = {};
+	m_lastHostBounds = {};
 	m_colorDepth = 32;
-	m_cursorMode = RDSViewerCursorMode::HiddenLocalCursorMode;
+	m_cursorMode = RDSViewerCursorMode::StandardCursorMode;
+	m_controlGranted = false;
 	m_hostCursorKind = RDSHostCursorKind::UnknownHostCursorKind;
 	m_hostCursorHidden = false;
 	if (wasConnected && m_viewer)
@@ -1171,14 +1709,16 @@ HRESULT RDSViewerProbe::sendWhiteboard(const RDSWhiteboardMessage &message)
 }
 
 HRESULT RDSViewerProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
-	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch)
+	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch,
+	RDSRdpDisplayOptionsChannel::ReceiveTelemetry receiveTelemetry)
 {
 	if (!m_viewer)
 		return CO_E_NOTINITIALIZED;
 	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
 	const HRESULT result = m_viewer->get_VirtualChannelManager(manager.GetAddressOf());
 	return SUCCEEDED(result)
-		? m_displayOptionsChannel.open(m_viewer.Get(), manager.Get(), std::move(receive), std::move(receiveBatch))
+		? m_displayOptionsChannel.open(m_viewer.Get(), manager.Get(),
+			std::move(receive), std::move(receiveBatch), std::move(receiveTelemetry))
 		: result;
 }
 
@@ -1187,9 +1727,30 @@ HRESULT RDSViewerProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
 	return m_displayOptionsChannel.send(CONST_ATTENDEE_ID_HOST, operation);
 }
 
+HRESULT RDSViewerProbe::sendDisplayTelemetry(const RDSDisplayTelemetryMessage &message)
+{
+	return m_displayOptionsChannel.sendTelemetry(CONST_ATTENDEE_ID_HOST, message);
+}
+
 HRESULT RDSViewerProbe::sendBatch(const RDSRdpBatchMessage &message)
 {
 	return m_displayOptionsChannel.sendBatch(CONST_ATTENDEE_ID_HOST, message);
+}
+
+HRESULT RDSViewerProbe::enableAudio(RDSRdpAudioChannel::Receive receive)
+{
+	if (!m_viewer)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
+	const HRESULT result = m_viewer->get_VirtualChannelManager(manager.GetAddressOf());
+	return SUCCEEDED(result)
+		? m_audioChannel.open(m_viewer.Get(), manager.Get(), std::move(receive))
+		: result;
+}
+
+HRESULT RDSViewerProbe::sendAudioControl(RDSAudioChannelMessageKind kind)
+{
+	return m_audioChannel.sendControl(CONST_ATTENDEE_ID_HOST, kind);
 }
 
 HRESULT RDSViewerProbe::requestColorDepth(long bitsPerPixel)
@@ -1214,14 +1775,29 @@ void RDSViewerProbe::setCursorMode(RDSViewerCursorMode mode)
 	m_cursorMode = mode;
 	if (m_cursorState != nullptr)
 		m_cursorState->mode.store(static_cast<int>(mode), std::memory_order_release);
-	if (mode != RDSViewerCursorMode::StandardCursorMode)
-		attachCursorSubclassToChildren();
+	attachCursorSubclassToChildren();
 	notifyChildCursorRefresh();
 }
 
 RDSViewerCursorMode RDSViewerProbe::cursorMode() const
 {
 	return m_cursorMode;
+}
+
+void RDSViewerProbe::setControlGranted(bool granted)
+{
+	if (m_controlGranted == granted)
+		return;
+	m_controlGranted = granted;
+	if (m_cursorState != nullptr)
+		m_cursorState->controlGranted.store(granted, std::memory_order_release);
+	attachCursorSubclassToChildren();
+	notifyChildCursorRefresh();
+}
+
+bool RDSViewerProbe::isControlGranted() const
+{
+	return m_controlGranted;
 }
 
 void RDSViewerProbe::setHostCursorKind(RDSHostCursorKind kind)
@@ -1231,7 +1807,7 @@ void RDSViewerProbe::setHostCursorKind(RDSHostCursorKind kind)
 	m_hostCursorKind = kind;
 	if (m_cursorState != nullptr)
 		m_cursorState->hostCursorKind.store(static_cast<int>(kind), std::memory_order_release);
-	if (m_cursorMode == RDSViewerCursorMode::HiddenLocalCursorMode)
+	if (m_hostCursorHidden || m_cursorMode == RDSViewerCursorMode::StandardCursorMode)
 		notifyChildCursorRefresh();
 }
 
@@ -1257,8 +1833,27 @@ bool RDSViewerProbe::isHostCursorHidden() const
 
 void RDSViewerProbe::focusViewer()
 {
-	if (m_hostWindow != nullptr && IsWindowVisible(m_hostWindow))
-		SetFocus(m_hostWindow);
+	if (m_hostWindow == nullptr || !IsWindowVisible(m_hostWindow))
+		return;
+	attachCursorSubclassToChildren();
+	const HWND target = FindViewerInputWindow(m_hostWindow);
+	const HWND focusTarget = (target != nullptr && IsWindowVisible(target)) ? target : m_hostWindow;
+	const DWORD currentThread = GetCurrentThreadId();
+	const DWORD targetThread = GetWindowThreadProcessId(focusTarget, nullptr);
+	if (targetThread != 0 && targetThread != currentThread)
+	{
+		const BOOL attached = AttachThreadInput(currentThread, targetThread, TRUE);
+		const HWND previous = SetFocus(focusTarget);
+		if (attached != FALSE)
+			AttachThreadInput(currentThread, targetThread, FALSE);
+		if (previous == nullptr && focusTarget != m_hostWindow)
+			SetFocus(m_hostWindow);
+	}
+	else
+	{
+		SetFocus(focusTarget);
+	}
+	notifyChildCursorRefresh();
 }
 
 void RDSViewerProbe::setDotCursorEnabled(bool enabled)
@@ -1271,9 +1866,160 @@ bool RDSViewerProbe::isDotCursorEnabled() const
 	return m_cursorMode != RDSViewerCursorMode::StandardCursorMode;
 }
 
+void RDSViewerProbe::setScaleMode(RDSViewerScaleMode mode)
+{
+	if (m_scaleMode == mode)
+		return;
+	m_scaleMode = mode;
+	layoutViewer();
+}
+
+RDSViewerScaleMode RDSViewerProbe::scaleMode() const
+{
+	return m_scaleMode;
+}
+
+void RDSViewerProbe::setAvoidSmallUpscale(bool avoid)
+{
+	if (m_avoidSmallUpscale == avoid)
+		return;
+	m_avoidSmallUpscale = avoid;
+	layoutViewer();
+}
+
+void RDSViewerProbe::setWheelCoalescing(bool enabled, UINT windowMs)
+{
+	const UINT clampedMs = (std::max)(15U, (std::min)(windowMs, 250U));
+	if (m_wheelCoalescingEnabled == enabled && m_wheelCoalesceMs == clampedMs)
+		return;
+	m_wheelCoalescingEnabled = enabled;
+	m_wheelCoalesceMs = clampedMs;
+	if (m_cursorState != nullptr)
+	{
+		m_cursorState->wheelCoalesceMs.store(clampedMs, std::memory_order_release);
+		m_cursorState->coalesceWheel.store(enabled, std::memory_order_release);
+	}
+}
+
+std::uint64_t RDSViewerProbe::paintFrameCount() const
+{
+	return m_cursorState != nullptr
+		? m_cursorState->paintFrames.load(std::memory_order_relaxed)
+		: 0ULL;
+}
+
+bool RDSViewerProbe::hasPaintCounter() const
+{
+	if (m_cursorState == nullptr)
+		return false;
+	const HWND op = m_cursorState->opWindow.load(std::memory_order_relaxed);
+	return op != nullptr && IsWindow(op) != FALSE;
+}
+
+bool RDSViewerProbe::isHardwareModeEnabled() const
+{
+	return m_innerHardwareModeApplied;
+}
+
+bool RDSViewerProbe::isSmartSizingActive() const
+{
+	return m_smartSizingEnabled;
+}
+
+ULONG RDSViewerProbe::appliedZoomLevel() const
+{
+	return m_appliedZoomLevel;
+}
+
+bool RDSViewerProbe::isViewportSmallerThanDesktop() const
+{
+	if (m_hostWindow == nullptr)
+		return false;
+	const HWND parent = GetParent(m_hostWindow);
+	RECT viewport{};
+	if (parent == nullptr || !GetClientRect(parent, &viewport))
+		return false;
+	const SIZE reported = m_events ? m_events->desktopSize() : SIZE{};
+	const SIZE base = (m_zoomBaseSize.cx > 0 && m_zoomBaseSize.cy > 0) ? m_zoomBaseSize : reported;
+	return base.cx > 0 && base.cy > 0 && (viewport.right < base.cx || viewport.bottom < base.cy);
+}
+
+bool RDSViewerProbe::queryWhiteboardGeometry(RECT *clipBounds, RECT *desktopBounds) const
+{
+	if (clipBounds == nullptr || desktopBounds == nullptr
+		|| m_hostWindow == nullptr || !IsWindow(m_hostWindow))
+	{
+		return false;
+	}
+	RECT hostRect{};
+	if (!GetWindowRect(m_hostWindow, &hostRect) || IsRectEmpty(&hostRect))
+		return false;
+
+	RECT clip = hostRect;
+	const HWND uiMain = FindDescendantWindowByClass(m_hostWindow, L"UIMainClass", false);
+	bool hasScrollbars = false;
+	if (uiMain != nullptr && IsWindow(uiMain))
+	{
+		RECT uiClient{};
+		if (GetClientRect(uiMain, &uiClient) && uiClient.right > 0 && uiClient.bottom > 0)
+		{
+			POINT pts[2] = {{uiClient.left, uiClient.top}, {uiClient.right, uiClient.bottom}};
+			MapWindowPoints(uiMain, nullptr, pts, 2);
+			RECT uiScreen{pts[0].x, pts[0].y, pts[1].x, pts[1].y};
+			RECT intersected{};
+			if (IntersectRect(&intersected, &hostRect, &uiScreen) && !IsRectEmpty(&intersected))
+				clip = intersected;
+		}
+		const LONG_PTR style = GetWindowLongPtrW(uiMain, GWL_STYLE);
+		hasScrollbars = (style & (WS_HSCROLL | WS_VSCROLL)) != 0;
+	}
+
+	RECT desktop = clip;
+	// In 1:1 unscaled mode (or any scrolled non-SmartSizing viewport), UIContainerClass holds
+	// the exact full remote desktop rectangle in screen coordinates including scroll offset.
+	// Using it keeps whiteboard strokes pixel-locked to the remote desktop instead of stretching
+	// normalized coordinates across the clipped window height.
+	if (!m_smartSizingEnabled && (m_appliedZoomLevel == 100UL || hasScrollbars))
+	{
+		const HWND container = FindDescendantWindowByClass(m_hostWindow, L"UIContainerClass", false);
+		RECT containerRect{};
+		if (container != nullptr && IsWindow(container)
+			&& GetWindowRect(container, &containerRect)
+			&& (containerRect.right - containerRect.left) > 16
+			&& (containerRect.bottom - containerRect.top) > 16)
+		{
+			desktop = containerRect;
+		}
+	}
+
+	*clipBounds = clip;
+	*desktopBounds = desktop;
+	return true;
+}
+
 void RDSViewerProbe::refreshCursorHooks()
 {
 	attachCursorSubclassToChildren();
+	if (m_hostWindow != nullptr && m_events
+		&& m_events->state() == RDSViewerConnectionState::AuthenticatedViewerConnectionState
+		&& m_appliedZoomLevel == 100UL && !m_zoomLevelUnsupported)
+	{
+		const HWND parent = GetParent(m_hostWindow);
+		RECT viewport{};
+		const SIZE container = QueryUnscaledContainerSize(m_hostWindow);
+		if (parent != nullptr && GetClientRect(parent, &viewport)
+			&& container.cx > 16 && container.cy > 16)
+		{
+			const bool baseChanged = container.cx != m_zoomBaseSize.cx || container.cy != m_zoomBaseSize.cy;
+			const ULONG fitZoom = ComputeFitZoomPercent(SIZE{viewport.right, viewport.bottom}, container);
+			const bool allowZoom = fitZoom > 100UL && (!m_avoidSmallUpscale || fitZoom > 115UL);
+			const bool canUpscaleNow = m_scaleMode != RDSViewerScaleMode::NativePixelScaleMode
+				&& viewport.right > container.cx && viewport.bottom > container.cy
+				&& allowZoom;
+			if (baseChanged || canUpscaleNow)
+				layoutViewer();
+		}
+	}
 }
 
 HRESULT RDSViewerProbe::lastConnectionError() const

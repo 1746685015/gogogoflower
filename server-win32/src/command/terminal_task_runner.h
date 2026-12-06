@@ -26,6 +26,8 @@
 
 namespace remote
 {
+std::wstring NormalizeInteractiveTerminalCommand(const std::wstring &input);
+
 class RDSTerminalTaskRunner
 {
 public:

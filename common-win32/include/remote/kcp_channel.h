@@ -76,6 +76,7 @@ public:
 	RDSKcpChannelResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
+	void setAdvertisedReceiveWindowLimit(std::optional<std::uint32_t> maximumFreeSegments);
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
 	RDSKcpMetrics metrics() const;

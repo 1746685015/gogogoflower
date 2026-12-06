@@ -115,6 +115,38 @@ int main()
 		std::cerr << "Remote file browser confinement test failed.\n";
 		return 3;
 	}
+
+	std::wstring driveResolved;
+	std::wstring driveListing;
+	const std::wstring allDrivesScope = remote::FileDirectoryScope(remote::REMOTE_ALL_DRIVES_ROOT);
+	const bool drivePolicyOk =
+		remote::IsSystemDrivePath(L"C:\\")
+		&& remote::IsSystemDrivePath(L"c:\\Users\\Public")
+		&& remote::IsSystemDrivePath(L"\\\\server\\share\\file.txt")
+		&& !remote::IsSystemDrivePath(L"D:\\")
+		&& !remote::IsSystemDrivePath(L"d:\\Work\\file.txt")
+		&& !remote::IsSystemDrivePath(L"E:\\Share")
+		&& remote::IsSystemDriveRelativePath(L"C")
+		&& remote::IsSystemDriveRelativePath(L"c\\Users")
+		&& !remote::IsSystemDriveRelativePath(L"D")
+		&& !remote::IsSystemDriveRelativePath(L"D\\Work")
+		&& !remote::IsSystemDriveRelativePath(L"")
+		&& remote::IsFileDirectoryScope(allDrivesScope)
+		&& remote::ResolveRemotePath(remote::REMOTE_ALL_DRIVES_ROOT, L"C", false, &driveResolved)
+		&& driveResolved == L"C:\\"
+		&& remote::ResolveRemotePath(remote::REMOTE_ALL_DRIVES_ROOT, L"d\\Sub\\File.txt", false, &driveResolved)
+		&& driveResolved == L"D:\\Sub\\File.txt"
+		&& !remote::ResolveRemotePath(remote::REMOTE_ALL_DRIVES_ROOT, L"", true, &driveResolved)
+		&& !remote::ResolveRemotePath(remote::REMOTE_ALL_DRIVES_ROOT, L"D\\..\\C\\Windows", false, &driveResolved)
+		&& !remote::ResolveRemotePath(remote::REMOTE_ALL_DRIVES_ROOT, L"CD\\Sub", false, &driveResolved)
+		&& SUCCEEDED(remote::BuildRemoteDriveList(L"", &driveListing))
+		&& driveListing.find(L"Approved remote folder: /\r\n") == 0
+		&& driveListing.find(L"D\t") != std::wstring::npos;
+	if (!drivePolicyOk)
+	{
+		std::cerr << "All-drives / C-drive protection test failed.\n";
+		return 5;
+	}
 	std::cout << "Remote file browser tests passed.\n";
 	return 0;
 }

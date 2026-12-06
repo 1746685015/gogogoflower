@@ -32,10 +32,13 @@ namespace
 #define SIO_TCP_SET_ACK_FREQUENCY _WSAIOW(IOC_VENDOR, 23)
 #endif
 
-constexpr long BRIDGE_BUFFER_BYTES = 64 * 1024;
-constexpr std::size_t BRIDGE_PIPELINE_DEPTH = 2;
-constexpr int BRIDGE_SOCKET_BUFFER_BYTES = 32 * 1024;
-constexpr DWORD BRIDGE_WAIT_FALLBACK_MS = 50;
+constexpr long SERVER_BRIDGE_BUFFER_BYTES = 8 * 1024;
+constexpr long CLIENT_BRIDGE_BUFFER_BYTES = 8 * 1024;
+constexpr std::size_t SERVER_WRITE_PIPELINE_DEPTH = 2;
+constexpr std::size_t CLIENT_BRIDGE_PIPELINE_DEPTH = 2;
+constexpr int SERVER_BRIDGE_SOCKET_BUFFER_BYTES = 8 * 1024;
+constexpr int CLIENT_BRIDGE_SOCKET_BUFFER_BYTES = 8 * 1024;
+constexpr DWORD BRIDGE_WAIT_FALLBACK_MS = 4;
 
 class RDSWsaEventGuard final
 {
@@ -166,13 +169,48 @@ public:
 	void run(bool listener, SOCKADDR_IN address);
 	HRESULT acceptPeer();
 	HRESULT connectPeer(const SOCKADDR_IN &address);
-	HRESULT pump();
+	HRESULT pump(bool listener);
+	void recordSendBlocked()
+	{
+		const std::uint64_t rawNow = GetTickCount64();
+		const std::uint64_t nowMs = rawNow == 0ULL ? 1ULL : rawNow;
+		const std::uint64_t since = m_sendBlockedSinceMs.load(std::memory_order_relaxed);
+		if (since == 0ULL)
+		{
+			m_sendBlockedSinceMs.store(nowMs, std::memory_order_release);
+			return;
+		}
+		if (nowMs > since)
+			updatePeakSendBlock(nowMs - since);
+	}
+	void clearSendBlocked()
+	{
+		if (m_sendBlockedSinceMs.load(std::memory_order_relaxed) == 0ULL)
+			return;
+		const std::uint64_t since = m_sendBlockedSinceMs.exchange(0ULL, std::memory_order_acq_rel);
+		if (since != 0ULL)
+		{
+			const std::uint64_t nowMs = GetTickCount64();
+			if (nowMs > since)
+				updatePeakSendBlock(nowMs - since);
+		}
+	}
+	void updatePeakSendBlock(std::uint64_t durationMs)
+	{
+		std::uint64_t peak = m_peakSendBlockMs.load(std::memory_order_relaxed);
+		while (durationMs > peak
+			&& !m_peakSendBlockMs.compare_exchange_weak(peak, durationMs, std::memory_order_relaxed))
+		{
+		}
+	}
 
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStream> m_stream;
 	std::shared_ptr<RDSBridgeSignals> m_signals;
 	Microsoft::WRL::ComPtr<RDSBridgeEvents> m_events;
 	std::thread m_worker;
 	std::atomic<bool> m_stopping;
+	std::atomic<std::uint64_t> m_sendBlockedSinceMs{0};
+	std::atomic<std::uint64_t> m_peakSendBlockMs{0};
 	SOCKET m_listener;
 	SOCKET m_peer;
 	std::uint16_t m_port;
@@ -205,6 +243,8 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::start(
 {
 	if (stream == nullptr || (!listener && port == 0) || m_worker.joinable())
 		return E_INVALIDARG;
+	m_sendBlockedSinceMs.store(0ULL, std::memory_order_release);
+	m_peakSendBlockMs.store(0ULL, std::memory_order_release);
 	m_signals = std::make_shared<RDSBridgeSignals>();
 	WSADATA data = {};
 	const int startup = WSAStartup(MAKEWORD(2, 2), &data);
@@ -214,6 +254,15 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::start(
 	SOCKET socketValue = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (socketValue == INVALID_SOCKET)
 		return HRESULT_FROM_WIN32(WSAGetLastError());
+	// Server side (!listener, connecting to host RDPSession) keeps tight 8 KB TCP buffers
+	// for immediate backpressure back into rdpencom; Client side (listener, feeding
+	// RDPSRAPIViewer) uses 32 KB so inbound RDP frames drain out of KCP cleanly without bloat.
+	const int initialSocketBufferBytes = listener
+		? CLIENT_BRIDGE_SOCKET_BUFFER_BYTES : SERVER_BRIDGE_SOCKET_BUFFER_BYTES;
+	(void)setsockopt(socketValue, SOL_SOCKET, SO_SNDBUF,
+		reinterpret_cast<const char *>(&initialSocketBufferBytes), sizeof(initialSocketBufferBytes));
+	(void)setsockopt(socketValue, SOL_SOCKET, SO_RCVBUF,
+		reinterpret_cast<const char *>(&initialSocketBufferBytes), sizeof(initialSocketBufferBytes));
 	m_listener = socketValue;
 	SOCKADDR_IN address = {};
 	address.sin_family = AF_INET;
@@ -272,6 +321,7 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::stop()
 		m_signals->signalWake();
 	if (m_worker.joinable())
 		m_worker.join();
+	m_sendBlockedSinceMs.store(0ULL, std::memory_order_release);
 	if (m_stream)
 		m_stream->Close();
 	m_stream.Reset();
@@ -358,22 +408,31 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::connectPeer(const SOCKADDR_IN 
 	return HRESULT_FROM_WIN32(m_stopping.load() ? ERROR_OPERATION_ABORTED : ERROR_TIMEOUT);
 }
 
-HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
+HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump(bool listener)
 {
-	std::array<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>, BRIDGE_PIPELINE_DEPTH> readBuffers;
-	std::array<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>, BRIDGE_PIPELINE_DEPTH> writeBuffers;
-	for (std::size_t index = 0; index < BRIDGE_PIPELINE_DEPTH; ++index)
+	const long bufferBytes = listener ? CLIENT_BRIDGE_BUFFER_BYTES : SERVER_BRIDGE_BUFFER_BYTES;
+	const std::size_t readDepth = CLIENT_BRIDGE_PIPELINE_DEPTH;
+	const std::size_t writeDepth = listener ? CLIENT_BRIDGE_PIPELINE_DEPTH : SERVER_WRITE_PIPELINE_DEPTH;
+	std::vector<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> readBuffers(readDepth);
+	std::vector<Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer>> writeBuffers(writeDepth);
+	for (std::size_t index = 0; index < readDepth; ++index)
 	{
-		HRESULT result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, readBuffers[index].GetAddressOf());
-		if (SUCCEEDED(result))
-			result = m_stream->AllocBuffer(BRIDGE_BUFFER_BYTES, writeBuffers[index].GetAddressOf());
+		const HRESULT result = m_stream->AllocBuffer(bufferBytes, readBuffers[index].GetAddressOf());
 		if (FAILED(result))
 			return result;
 		BYTE *readStorage = nullptr;
-		BYTE *writeStorage = nullptr;
 		readBuffers[index]->get_Storage(&readStorage);
+		if (readStorage == nullptr)
+			return E_POINTER;
+	}
+	for (std::size_t index = 0; index < writeDepth; ++index)
+	{
+		const HRESULT result = m_stream->AllocBuffer(bufferBytes, writeBuffers[index].GetAddressOf());
+		if (FAILED(result))
+			return result;
+		BYTE *writeStorage = nullptr;
 		writeBuffers[index]->get_Storage(&writeStorage);
-		if (readStorage == nullptr || writeStorage == nullptr)
+		if (writeStorage == nullptr)
 			return E_POINTER;
 	}
 	{
@@ -423,7 +482,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 			activeRead->get_Storage(&readStorage);
 			activeRead->get_PayloadSize(&length);
 			activeRead->get_PayloadOffset(&offset);
-			if (readStorage == nullptr || offset < 0 || length <= 0 || offset > BRIDGE_BUFFER_BYTES - length)
+			if (readStorage == nullptr || offset < 0 || length <= 0 || offset > bufferBytes - length)
 				return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 			const int count = send(
 				m_peer,
@@ -432,6 +491,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 				0);
 			if (count > 0)
 			{
+				clearSendBlocked();
 				madeProgress = true;
 				sent += count;
 				if (sent == length)
@@ -447,6 +507,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 			}
 			else if (count == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
 			{
+				recordSendBlocked();
 				socketWriteBlocked = true;
 			}
 			else
@@ -470,7 +531,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 			writeBuffer->get_Storage(&writeStorage);
 			if (writeStorage == nullptr)
 				return E_POINTER;
-			const int count = recv(m_peer, reinterpret_cast<char *>(writeStorage), BRIDGE_BUFFER_BYTES, 0);
+			const int count = recv(m_peer, reinterpret_cast<char *>(writeStorage), bufferBytes, 0);
 			if (count > 0)
 			{
 				madeProgress = true;
@@ -545,6 +606,8 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump()
 
 void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN address)
 {
+	// Keep the local RDP<->KCP pump thread responsive when host CPU is saturated by browser video.
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	HRESULT result = listener ? acceptPeer() : connectPeer(address);
 	if (SUCCEEDED(result) && !m_stopping.load())
 	{
@@ -556,7 +619,8 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 		}
 		else
 		{
-			const int socketBufferBytes = BRIDGE_SOCKET_BUFFER_BYTES;
+			const int socketBufferBytes = listener
+				? CLIENT_BRIDGE_SOCKET_BUFFER_BYTES : SERVER_BRIDGE_SOCKET_BUFFER_BYTES;
 			(void)setsockopt(m_peer, SOL_SOCKET, SO_SNDBUF,
 				reinterpret_cast<const char *>(&socketBufferBytes), sizeof(socketBufferBytes));
 			(void)setsockopt(m_peer, SOL_SOCKET, SO_RCVBUF,
@@ -573,7 +637,8 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 				&returnedBytes,
 				nullptr,
 				nullptr);
-			result = pump();
+			result = pump(listener);
+			clearSendBlocked();
 		}
 	}
 	if (!m_stopping.load())
@@ -653,5 +718,21 @@ std::uint16_t RDSLoopbackBridge::port() const
 HRESULT RDSLoopbackBridge::result() const
 {
 	return m_data->m_signals->result.load();
+}
+
+std::uint64_t RDSLoopbackBridge::currentSendBlockedMilliseconds() const
+{
+	const std::uint64_t since = m_data->m_sendBlockedSinceMs.load(std::memory_order_acquire);
+	if (since == 0ULL)
+		return 0ULL;
+	const std::uint64_t nowMs = GetTickCount64();
+	return nowMs > since ? (nowMs - since) : 0ULL;
+}
+
+std::uint64_t RDSLoopbackBridge::peakSendBlockedMilliseconds() const
+{
+	const std::uint64_t current = currentSendBlockedMilliseconds();
+	const std::uint64_t peak = m_data->m_peakSendBlockMs.load(std::memory_order_relaxed);
+	return current > peak ? current : peak;
 }
 }

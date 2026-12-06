@@ -23,12 +23,43 @@ namespace remote
 {
 constexpr UINT WHITEBOARD_STATE_CHANGED_MESSAGE = WM_APP + 0x53U;
 constexpr UINT VIEWER_OPTIONS_CHANGED_MESSAGE = WM_APP + 0x54U;
+constexpr UINT REMOTE_AUDIO_DRAIN_MESSAGE = WM_APP + 0x55U;
 
 enum class RDSViewerCursorMode
 {
 	StandardCursorMode = 0,
 	DotCursorMode = 1,
 	HiddenLocalCursorMode = 2
+};
+
+enum class RDSViewerScaleMode
+{
+	SmartFillScaleMode = 0,
+	StretchFillScaleMode = 1,
+	NativePixelScaleMode = 2
+};
+
+enum class RDSTerminalState
+{
+	IdleTerminalState = 0,
+	RequestingTerminalState,
+	ReadyTerminalState,
+	ClosingTerminalState
+};
+
+enum class RDSBannerTone
+{
+	NoneBannerTone = 0,
+	AmberBannerTone,
+	BlueBannerTone,
+	GreenBannerTone,
+	RedBannerTone
+};
+
+struct RDSViewerBanner
+{
+	RDSBannerTone tone = RDSBannerTone::NoneBannerTone;
+	std::wstring text;
 };
 
 enum class RDSApplicationAction
@@ -48,6 +79,8 @@ enum class RDSApplicationAction
 	CycleColorDepthApplicationAction,
 	ToggleRemoteWallpaperApplicationAction,
 	ToggleDotCursorApplicationAction,
+	CycleScaleModeApplicationAction,
+	ToggleRemoteAudioApplicationAction,
 	SubmitRdpBatchApplicationAction
 };
 
@@ -61,6 +94,8 @@ public:
 		const RDSSha256Digest &binding, const std::wstring &expectedId) = 0;
 	virtual void setDeviceAccessPolicy(
 		bool persistent, std::chrono::steady_clock::time_point expiresAt);
+	virtual void setRequireControlApproval(bool requireApproval);
+	virtual std::size_t activeParticipantCount() const;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -106,6 +141,10 @@ public:
 		const std::wstring &path,
 		std::wstring *status) = 0;
 	virtual bool isListingRequest(const RDSRelaySessionId &, std::uint64_t) const { return false; }
+	virtual void setFileRequireHostAuth(bool requireHostAuth);
+	virtual void setTerminalOnlyMode(bool terminalOnly);
+	virtual bool isTerminalOnlyMode() const;
+	virtual bool isRdpDegradedFallback() const;
 	virtual bool supportsManagedFiles() const;
 	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status);
 	virtual RDSFileProgress fileProgress() const;
@@ -114,8 +153,18 @@ public:
 	virtual bool isWhiteboardOpening() const;
 	virtual long viewerColorDepth() const;
 	virtual bool isRemoteWallpaperHidden() const;
+	virtual bool isRemoteAudioEnabled() const { return false; }
+	virtual void drainPendingAudio() {}
 	virtual RDSViewerCursorMode cursorMode() const;
 	virtual bool isDotCursorEnabled() const;
+	virtual RDSViewerScaleMode scaleMode() const;
+	virtual bool isTerminalPending() const;
+	virtual bool isTerminalReady() const;
+	virtual RDSTerminalState terminalState() const;
+	virtual RDSViewerBanner viewerBanner() const;
+	virtual std::wstring hostApprovalBannerText() const;
+	virtual void setViewerWindowActive(bool active);
+	virtual bool focusViewerInput() { return false; }
 	virtual unsigned int authLockoutRemainingSeconds() const;
 	virtual bool hasAuthenticatedDeviceSession() const;
 	virtual bool isTemporaryAccessConsumed() const;

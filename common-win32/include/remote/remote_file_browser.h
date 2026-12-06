@@ -28,10 +28,14 @@ bool ResolveRemotePath(
 	bool allowEmpty,
 	std::wstring *resolved);
 bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf);
+bool IsSystemDrivePath(const std::wstring &path);
+bool IsSystemDriveRelativePath(const std::wstring &relativePath);
 std::wstring FileDirectoryScope(const std::wstring &root);
 bool IsFileDirectoryScope(const std::wstring &value);
 constexpr wchar_t MANAGED_FILE_LIST_PREFIX[] = L"RDS2\n";
+constexpr wchar_t MANAGED_FILE_LIST_DIRECT_PREFIX[] = L"RDS3\n";
 constexpr wchar_t MANAGED_FILE_PULL_PREFIX[] = L"RDS2\n";
+constexpr wchar_t REMOTE_ALL_DRIVES_ROOT[] = L"::RDS_ALL_DRIVES::";
 HRESULT BuildRemoteDirectoryListing(
 	const std::wstring &directory,
 	const std::wstring &relativePath,
@@ -39,6 +43,10 @@ HRESULT BuildRemoteDirectoryListing(
 	const std::function<bool()> &cancelled = {});
 HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstring &relativePath,
 	const std::wstring &after, std::wstring *listing, const std::function<bool()> &cancelled = {});
+HRESULT BuildRemoteDriveList(
+	const std::wstring &after,
+	std::wstring *listing,
+	const std::function<bool()> &cancelled = {});
 }
 
 #endif // REMOTE_REMOTE_FILE_BROWSER_H_

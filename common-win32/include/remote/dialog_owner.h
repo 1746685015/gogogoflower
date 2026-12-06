@@ -26,7 +26,7 @@ inline HWND DialogOwner(HWND window)
 inline int ShowSessionMessageBox(HWND window, const wchar_t *text, const wchar_t *title, UINT flags)
 {
 	const HWND owner = DialogOwner(window);
-	return MessageBoxW(owner, text, title, flags | MB_SETFOREGROUND | (owner == nullptr ? MB_TOPMOST : 0U));
+	return MessageBoxW(owner, text, title, flags | MB_SETFOREGROUND | MB_TOPMOST);
 }
 }
 

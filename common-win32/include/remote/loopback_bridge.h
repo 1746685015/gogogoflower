@@ -34,6 +34,8 @@ public:
 	void stop();
 	std::uint16_t port() const;
 	HRESULT result() const;
+	std::uint64_t currentSendBlockedMilliseconds() const;
+	std::uint64_t peakSendBlockedMilliseconds() const;
 
 private:
 	class RDSLoopbackBridgeData;

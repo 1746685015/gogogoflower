@@ -1,8 +1,11 @@
 add_library(remote_common STATIC
 	src/com_apartment.cpp
+	src/rdp_audio_channel.cpp
 	src/rdp_display_options_channel.cpp
 	src/rdp_whiteboard_channel.cpp
+	src/remote_audio_engine.cpp
 	src/scoped_bstr.cpp
+	src/screen_recorder.cpp
 )
 
 target_include_directories(remote_common
@@ -12,7 +15,7 @@ target_include_directories(remote_common
 
 target_compile_definitions(remote_common PUBLIC UNICODE _UNICODE)
 target_compile_options(remote_common PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_common PUBLIC Ole32 OleAut32)
+target_link_libraries(remote_common PUBLIC Ole32 OleAut32 Vfw32 Mfuuid)
 
 add_library(remote_relay STATIC
 	src/aead_codec.cpp
@@ -53,7 +56,7 @@ target_include_directories(remote_relay
 
 target_compile_definitions(remote_relay PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(remote_relay PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(remote_relay PUBLIC Bcrypt Crypt32 Iphlpapi Ncrypt Ole32 OleAut32 Secur32 Ws2_32 PRIVATE kcp_vendor)
+target_link_libraries(remote_relay PUBLIC Advapi32 Bcrypt Crypt32 Iphlpapi Ncrypt Ole32 OleAut32 Secur32 Ws2_32 PRIVATE kcp_vendor)
 
 add_library(remote_ui STATIC
 	src/connection_details.cpp
@@ -70,6 +73,7 @@ add_library(remote_ui STATIC
 	src/trusted_device_store.cpp
 	src/visual_studio_debugger.cpp
 	src/whiteboard_overlay.cpp
+	src/win32_ui_chrome.cpp
 )
 
 target_include_directories(remote_ui

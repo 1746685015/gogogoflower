@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -29,6 +30,17 @@
 
 namespace remote
 {
+enum class RDSFileBannerStage
+{
+	NoneFileBannerStage = 0,
+	PreparingFileBannerStage,
+	WaitingApprovalFileBannerStage,
+	TransferringFileBannerStage,
+	VerifyingFileBannerStage,
+	CompletedFileBannerStage,
+	FailedFileBannerStage
+};
+
 class RDSFileTaskController
 {
 public:
@@ -45,9 +57,14 @@ public:
 		std::uint64_t *requestId, std::wstring *status);
 	void setManagedDestination(std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> choose);
 	void setLocalApproval(std::function<HRESULT(const std::function<HRESULT()> &)> approve);
+	void setReceiveFolderCallback(std::function<void(const std::wstring &)> onAuthorizedFolder);
 	void expectManagedFile(std::uint64_t requestId);
 	HRESULT cancelManagedFile(std::wstring *status);
 	RDSFileProgress fileProgress() const;
+	bool isWaitingForApproval() const;
+	std::wstring pendingOfferName() const;
+	RDSFileBannerStage bannerStage() const;
+	std::wstring bannerSummary(const std::wstring &remoteFolderLabel) const;
 	bool isCancelled(std::uint64_t requestId) const;
 	HRESULT offerBackup(const std::wstring &source, const std::wstring &archive, std::wstring *status);
 	HRESULT pollPreparation(std::wstring *status);
@@ -70,7 +87,7 @@ private:
 	RDSFileTaskController(const RDSFileTaskController &) = delete;
 	RDSFileTaskController &operator=(const RDSFileTaskController &) = delete;
 
-	std::wstring chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved) const;
+	std::wstring chooseTargetPath(const RDSFileOffer &offer, bool *overwriteApproved);
 	HRESULT runLocalApproval(const std::function<HRESULT()> &action) const;
 	void sendFileWorker(std::uint64_t requestId, std::uint64_t offset);
 	HRESULT sendCancel(std::uint64_t requestId, const std::wstring &reason);
@@ -95,12 +112,22 @@ private:
 	std::thread m_senderWorker;
 	std::atomic<bool> m_stopRequested;
 	std::uint64_t m_senderRequestId;
+	bool m_awaitingOfferApproval = false;
+	std::wstring m_pendingOfferName;
+	RDSFileBannerStage m_bannerStage = RDSFileBannerStage::NoneFileBannerStage;
+	std::wstring m_bannerFileName;
+	std::uint64_t m_bannerTotalBytes = 0;
+	std::wstring m_bannerDetail;
+	std::chrono::steady_clock::time_point m_bannerExpiresAt{};
+	std::atomic<bool> m_senderVerifying{false};
+	std::wstring m_authorizedReceiveDir;
 	bool m_correlatedOffer;
 	RDSFileOffer m_senderPlacement;
 	std::wstring m_senderArchive;
 	RDSFileProgress m_fileProgress;
 	std::function<HRESULT(std::uint64_t, const RDSFileOffer &, std::wstring *)> m_managedDestination;
 	std::function<HRESULT(const std::function<HRESULT()> &)> m_localApproval;
+	std::function<void(const std::wstring &)> m_receiveFolderCallback;
 	std::atomic<std::uint64_t> m_senderConfirmedOffset;
 	std::atomic<std::uint64_t> m_senderSubmittedOffset;
 	std::atomic<int> m_senderError;

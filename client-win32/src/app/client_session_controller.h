@@ -23,8 +23,11 @@
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
 #include "remote/loopback_bridge.h"
+#include "remote/rdp_audio_channel.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/remote_audio_engine.h"
+#include "remote/screen_recorder.h"
 #include "remote/whiteboard_overlay.h"
 #include "remote/transport_readiness.h"
 
@@ -82,6 +85,10 @@ public:
 		const std::wstring &path,
 		std::wstring *status) override;
 	bool isListingRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId) const override;
+	virtual void setFileRequireHostAuth(bool requireHostAuth) override;
+	virtual void setTerminalOnlyMode(bool terminalOnly) override;
+	virtual bool isTerminalOnlyMode() const override;
+	virtual bool isRdpDegradedFallback() const override;
 	virtual bool supportsManagedFiles() const override;
 	virtual HRESULT beginFileJob(const RDSFileJob &job, std::uint64_t *requestId, std::wstring *status) override;
 	virtual RDSFileProgress fileProgress() const override;
@@ -90,8 +97,18 @@ public:
 	virtual bool isWhiteboardOpening() const override;
 	virtual long viewerColorDepth() const override;
 	virtual bool isRemoteWallpaperHidden() const override;
+	virtual bool isRemoteAudioEnabled() const override { return m_remoteAudioEnabled; }
 	virtual RDSViewerCursorMode cursorMode() const override;
 	virtual bool isDotCursorEnabled() const override;
+	virtual RDSViewerScaleMode scaleMode() const override;
+	virtual bool isTerminalPending() const override;
+	virtual bool isTerminalReady() const override;
+	virtual RDSTerminalState terminalState() const override;
+	virtual RDSViewerBanner viewerBanner() const override;
+	virtual std::wstring hostApprovalBannerText() const override;
+	virtual void setViewerWindowActive(bool active) override;
+	virtual bool focusViewerInput() override;
+	virtual bool hasPendingRecording() const override { return m_recordingPending; }
 	virtual bool supportsApplicationAction(RDSApplicationAction action) const override;
 	virtual HRESULT performApplicationAction(
 		RDSApplicationAction action,
@@ -114,9 +131,20 @@ private:
 	HRESULT recoverTransport(RDSTransportFailureReason reason, std::wstring *status);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
+	void receiveDisplayTelemetry(long sender, RDSDisplayTelemetryMessage message);
+	void receiveAudio(long sender, const RDSAudioChannelMessage &message);
+	void stopRemoteAudio();
 	HRESULT performWhiteboardAction(RDSApplicationAction action, std::wstring *status);
 	void closeWhiteboard();
 	void resetDisplayOptionState();
+	void resetControlBoundDisplayState();
+	bool isAwaitingHostLocalApproval() const;
+	void syncViewerControlCursorState();
+	void setFlashBanner(RDSBannerTone tone, std::wstring text, std::chrono::seconds duration);
+	void pollLatencyProbe(std::chrono::steady_clock::time_point now);
+	void updateWeakNetworkStatus(std::chrono::steady_clock::time_point now);
+	HRESULT stopRecording();
+	std::wstring buildHostDisplaySummary() const;
 	void clearCommandTask();
 	HRESULT cancelCommandRequest(std::wstring *status);
 	void receiveRdpBatchGrant(long sender, RDSRdpBatchMessage message);
@@ -130,9 +158,14 @@ private:
 	std::wstring m_expectedDeviceId;
 	bool m_deviceAccessSession;
 	bool m_fileOnlySession;
+	bool m_terminalOnlySession = false;
+	bool m_terminalOnlyReady = false;
+	bool m_rdpDegradedFallback = false;
+	std::chrono::steady_clock::time_point m_terminalOnlyDeadline{};
 	bool m_fileExchangeAuthenticated;
 	bool m_fileSessionReady;
 	bool m_managedFileSession = false;
+	bool m_fileRequireHostAuth = false;
 	std::uint64_t m_managedPullId = 0;
 	RDSFileJob m_managedPull{};
 	std::chrono::steady_clock::time_point m_fileHandshakeDeadline;
@@ -142,6 +175,12 @@ private:
 	std::chrono::steady_clock::time_point m_whiteboardDeadline{};
 	bool m_whiteboardChannelReady = false;
 	bool m_displayOptionsChannelReady = false;
+	bool m_audioChannelReady = false;
+	bool m_remoteAudioEnabled = false;
+	bool m_remoteAudioConfirmed = false;
+	std::chrono::steady_clock::time_point m_remoteAudioHandshakeDeadline{};
+	RDSAudioPlayer m_audioPlayer;
+	std::vector<std::int16_t> m_audioDecodeBuffer;
 	bool m_remoteWallpaperHidden = false;
 	bool m_remoteWallpaperPending = false;
 	std::chrono::steady_clock::time_point m_remoteWallpaperDeadline{};
@@ -149,7 +188,36 @@ private:
 	bool m_displayQualityPending = false;
 	bool m_displayQualityRejected = false;
 	std::chrono::steady_clock::time_point m_displayQualityDeadline{};
+	bool m_hasHostDisplayStatus = false;
+	bool m_hostModernCapture = true;
+	bool m_hostPacingSupported = true;
+	long m_hostColorDepth = 32;
+	bool m_hostAnimationsSuppressed = false;
+	bool m_hostMirrorCursorSupported = false;
+	std::wstring m_remoteReceiveFolder;
+	std::uint64_t m_nextLatencyProbeSeq = 1;
+	std::uint64_t m_pendingProbeSeq = 0;
+	std::chrono::steady_clock::time_point m_pendingProbeSentAt{};
+	std::chrono::steady_clock::time_point m_nextProbeAt{};
+	std::chrono::steady_clock::time_point m_lastProbeReplyAt{};
+	std::chrono::steady_clock::time_point m_nextWeakNetworkSampleAt{};
+	int m_measuredChannelRttMs = -1;
+	int m_peakChannelRttMs = -1;
+	bool m_channelProbeTimedOut = false;
+	int m_hostReportedQueueMs = -1;
+	std::size_t m_hostReportedPendingKb = 0;
+	std::uint64_t m_lastWeakNetLossNum = 0;
+	std::uint64_t m_lastWeakNetLossDen = 0;
+	unsigned int m_severeNetworkStreak = 0;
+	bool m_weakNetworkAutoDowngraded = false;
+	bool m_weakNetworkAutoDowngradeConfirmed = false;
+	RDSScreenRecorder m_screenRecorder;
+	bool m_recordingPending = false;
+	std::wstring m_recordingPath;
+	RDSViewerBanner m_flashBanner{};
+	std::chrono::steady_clock::time_point m_flashBannerExpiresAt{};
 	std::chrono::steady_clock::time_point m_hostCursorSyncRetryAt{};
+	std::chrono::steady_clock::time_point m_nextCursorHookRefreshAt{};
 	unsigned int m_hostCursorSyncAttempts = 0;
 	bool m_loopback;
 	std::unique_ptr<RDSLoopbackBridge> m_bridge;
@@ -165,6 +233,8 @@ private:
 	bool m_controlGranted;
 	std::uint64_t m_rdpBatchGeneration = 0;
 	bool m_rdpBatchAwaitingApproval = false;
+	bool m_commandAwaitingApproval = false;
+	bool m_viewerWindowActive = true;
 	std::chrono::steady_clock::time_point m_rdpBatchApprovalDeadline{};
 	std::chrono::steady_clock::time_point m_commandCancellationDeadline{};
 	bool m_controlPending;
@@ -175,6 +245,9 @@ private:
 	std::uint64_t m_activeDiagnosticTaskId;
 	std::uint64_t m_activeTerminalTaskId;
 	bool m_terminalReady;
+	RDSTerminalState m_terminalState = RDSTerminalState::IdleTerminalState;
+	std::chrono::steady_clock::time_point m_terminalRequestDeadline{};
+	std::chrono::steady_clock::time_point m_terminalCloseDeadline{};
 	std::uint64_t m_activeFileBrowseTaskId;
 	bool m_listingRequested = false;
 	RDSFileTaskController m_fileTasks;

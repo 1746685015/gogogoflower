@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cwctype>
 #include <limits>
 #include <string>
 #include <vector>
@@ -132,6 +133,54 @@ HRESULT DrainTerminalOutput(
 
 namespace remote
 {
+std::wstring NormalizeInteractiveTerminalCommand(const std::wstring &input)
+{
+	const std::size_t first = input.find_first_not_of(L" \t");
+	if (first == std::wstring::npos)
+		return input;
+	const std::size_t last = input.find_last_not_of(L" \t");
+	const std::wstring trimmed = input.substr(first, last - first + 1U);
+	// Never rewrite compound/redirected shell lines.
+	if (trimmed.find_first_of(L"&|<>^;\r\n") != std::wstring::npos)
+		return input;
+
+	std::size_t commandLength = 0;
+	if (trimmed.size() > 2U && _wcsnicmp(trimmed.c_str(), L"cd", 2) == 0
+		&& (trimmed[2] == L' ' || trimmed[2] == L'\t'))
+	{
+		commandLength = 2U;
+	}
+	else if (trimmed.size() > 5U && _wcsnicmp(trimmed.c_str(), L"chdir", 5) == 0
+		&& (trimmed[5] == L' ' || trimmed[5] == L'\t'))
+	{
+		commandLength = 5U;
+	}
+	else
+	{
+		return input;
+	}
+
+	const std::size_t argStart = trimmed.find_first_not_of(L" \t", commandLength);
+	if (argStart == std::wstring::npos)
+		return input;
+	const std::wstring arg = trimmed.substr(argStart);
+	if (arg.size() >= 2U && (arg[0] == L'/' || arg[0] == L'-')
+		&& (arg[1] == L'd' || arg[1] == L'D')
+		&& (arg.size() == 2U || arg[2] == L' ' || arg[2] == L'\t'))
+	{
+		return input;
+	}
+
+	std::wstring unquoted = arg;
+	if (unquoted.size() >= 2U && unquoted.front() == L'"' && unquoted.back() == L'"')
+		unquoted = unquoted.substr(1U, unquoted.size() - 2U);
+	if (unquoted.size() < 2U || !std::iswalpha(unquoted[0]) || unquoted[1] != L':')
+		return input;
+	if (unquoted.size() == 2U)
+		return unquoted;
+	return L"cd /d " + arg;
+}
+
 RDSTerminalTaskRunner::RDSTerminalTaskRunner()
 	: m_inputMutex()
 	, m_inputAvailable()

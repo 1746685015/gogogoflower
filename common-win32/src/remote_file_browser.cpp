@@ -11,8 +11,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -96,6 +98,37 @@ bool HasSafePathComponents(const std::wstring &path, bool allowMissingLeaf)
 	return true;
 }
 
+bool IsSystemDrivePath(const std::wstring &path)
+{
+	std::wstring canonical;
+	if (!CanonicalRemoteRoot(path, &canonical) || !IsLocalDrivePath(canonical))
+		return true;
+	const wchar_t targetDrive = static_cast<wchar_t>(std::towupper(canonical[0]));
+	if (targetDrive == L'C')
+		return true;
+	std::array<wchar_t, MAX_PATH + 1> windowsDir{};
+	const UINT length = GetWindowsDirectoryW(windowsDir.data(), static_cast<UINT>(windowsDir.size()));
+	if (length >= 2 && windowsDir[1] == L':')
+	{
+		const wchar_t systemDrive = static_cast<wchar_t>(std::towupper(windowsDir[0]));
+		if (targetDrive == systemDrive)
+			return true;
+	}
+	return false;
+}
+
+bool IsSystemDriveRelativePath(const std::wstring &relativePath)
+{
+	if (relativePath.empty())
+		return false;
+	const std::size_t sep = relativePath.find_first_of(L"\\/");
+	const std::wstring head = sep == std::wstring::npos ? relativePath : relativePath.substr(0, sep);
+	if (head.size() != 1)
+		return false;
+	const wchar_t drive = static_cast<wchar_t>(std::towupper(head[0]));
+	return drive == L'C';
+}
+
 bool IsFileDirectoryScope(const std::wstring &value)
 {
 	return value.size() == 64 && value.find_first_not_of(L"0123456789abcdef") == std::wstring::npos;
@@ -103,21 +136,8 @@ bool IsFileDirectoryScope(const std::wstring &value)
 
 std::wstring FileDirectoryScope(const std::wstring &root)
 {
-	if (root.empty() || !HasSafePathComponents(root, false))
+	if (root.empty())
 		return {};
-	const HANDLE folder = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
-		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-		nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-	if (folder == INVALID_HANDLE_VALUE)
-		return {};
-	BY_HANDLE_FILE_INFORMATION info{};
-	const bool read = GetFileInformationByHandle(folder, &info) != FALSE;
-	CloseHandle(folder);
-	if (!read || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-		|| IsUnsafeReparsePoint(root, info.dwFileAttributes))
-	{
-		return {};
-	}
 	RDSDeviceIdentityPublicKey key{};
 	std::wstring identity;
 	if (LoadDeviceIdentityPublicKey(&key) != RDSDeviceIdentityResult::SuccessDeviceIdentityResult
@@ -125,8 +145,30 @@ std::wstring FileDirectoryScope(const std::wstring &root)
 	{
 		return {};
 	}
-	for (const DWORD field : {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow})
-		identity += L"/" + std::to_wstring(field);
+	if (root == REMOTE_ALL_DRIVES_ROOT)
+	{
+		identity += L"/ALL_DRIVES";
+	}
+	else
+	{
+		if (!HasSafePathComponents(root, false))
+			return {};
+		const HANDLE folder = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (folder == INVALID_HANDLE_VALUE)
+			return {};
+		BY_HANDLE_FILE_INFORMATION info{};
+		const bool read = GetFileInformationByHandle(folder, &info) != FALSE;
+		CloseHandle(folder);
+		if (!read || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+			|| IsUnsafeReparsePoint(root, info.dwFileAttributes))
+		{
+			return {};
+		}
+		for (const DWORD field : {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow})
+			identity += L"/" + std::to_wstring(field);
+	}
 	RDSSha256Digest digest{};
 	if (ComputeSha256(reinterpret_cast<const std::uint8_t *>(identity.data()), identity.size() * sizeof(wchar_t), &digest)
 		!= RDSCryptoHashResult::SuccessCryptoHashResult)
@@ -199,8 +241,26 @@ bool ResolveRemotePath(
 	if (resolved == nullptr || root.empty()
 		|| !IsSafeRemoteRelativePath(relativePath, allowEmpty))
 		return false;
+	if (root == REMOTE_ALL_DRIVES_ROOT)
+	{
+		if (relativePath.empty())
+			return false;
+		const std::size_t sep = relativePath.find_first_of(L"\\/");
+		const std::wstring head = sep == std::wstring::npos ? relativePath : relativePath.substr(0, sep);
+		if (head.size() != 1)
+			return false;
+		const wchar_t rawDrive = head[0];
+		if (!((rawDrive >= L'A' && rawDrive <= L'Z') || (rawDrive >= L'a' && rawDrive <= L'z')))
+			return false;
+		const std::wstring driveRoot = {static_cast<wchar_t>(std::towupper(rawDrive)), L':', L'\\'};
+		const std::wstring remainder = sep == std::wstring::npos ? std::wstring() : relativePath.substr(sep + 1);
+		if (!remainder.empty() && !IsSafeRemoteRelativePath(remainder, true))
+			return false;
+		return ResolveRemotePath(driveRoot, remainder, true, resolved);
+	}
 	const std::wstring combined = relativePath.empty()
-		? root : root + L"\\" + relativePath;
+		? root
+		: ((!root.empty() && root.back() == L'\\') ? (root + relativePath) : (root + L"\\" + relativePath));
 	if (!CanonicalRemoteRoot(combined, resolved) || resolved->size() < root.size()
 		|| _wcsnicmp(resolved->c_str(), root.c_str(), root.size()) != 0)
 		return false;
@@ -221,8 +281,11 @@ static HRESULT BuildListing(
 		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	if (!HasSafePathComponents(directory, false))
 		return E_ACCESSDENIED;
+	const std::wstring searchPattern = (!directory.empty() && directory.back() == L'\\')
+		? (directory + L"*")
+		: (directory + L"\\*");
 	WIN32_FIND_DATAW data = {};
-	HANDLE search = FindFirstFileW((directory + L"\\*").c_str(), &data);
+	HANDLE search = FindFirstFileW(searchPattern.c_str(), &data);
 	if (search == INVALID_HANDLE_VALUE)
 	{
 		const DWORD error = GetLastError();
@@ -241,7 +304,9 @@ static HRESULT BuildListing(
 		if (cancelled && cancelled())
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		const std::wstring name = data.cFileName;
+		constexpr DWORD SUPER_HIDDEN = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN;
 		if (name == L"." || name == L".."
+			|| (data.dwFileAttributes & SUPER_HIDDEN) == SUPER_HIDDEN
 			|| IsUnsafeReparseTag(data.dwFileAttributes, data.dwReserved0)
 			|| !IsSafeRemoteRelativePath(name, false) || (after != nullptr && name <= *after))
 			continue;
@@ -303,5 +368,46 @@ HRESULT BuildRemoteDirectoryPage(const std::wstring &directory, const std::wstri
 	if (!after.empty() && !IsSafeTransferFileName(after))
 		return E_INVALIDARG;
 	return BuildListing(directory, relativePath, &after, listing, cancelled);
+}
+
+HRESULT BuildRemoteDriveList(
+	const std::wstring &after,
+	std::wstring *listing,
+	const std::function<bool()> &cancelled)
+{
+	if (listing == nullptr)
+		return E_POINTER;
+	if (!after.empty() && !IsSafeTransferFileName(after))
+		return E_INVALIDARG;
+	if (cancelled && cancelled())
+		return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+	std::array<wchar_t, 512> drives{};
+	const DWORD length = GetLogicalDriveStringsW(static_cast<DWORD>(drives.size() - 1), drives.data());
+	if (length == 0 || length >= drives.size())
+		return HRESULT_FROM_WIN32(GetLastError());
+	std::wostringstream output;
+	output << L"Approved remote folder: /\r\n";
+	const wchar_t *cursor = drives.data();
+	while (*cursor != L'\0')
+	{
+		if (cancelled && cancelled())
+			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		const std::wstring drive(cursor);
+		cursor += drive.size() + 1;
+		if (drive.size() < 3 || drive[1] != L':' || drive[2] != L'\\')
+			continue;
+		const UINT driveType = GetDriveTypeW(drive.c_str());
+		if (driveType != DRIVE_FIXED && driveType != DRIVE_REMOVABLE && driveType != DRIVE_RAMDISK)
+			continue;
+		const DWORD attrs = GetFileAttributesW(drive.c_str());
+		if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+			continue;
+		const std::wstring letter(1, static_cast<wchar_t>(std::towupper(drive[0])));
+		if (!after.empty() && letter <= after)
+			continue;
+		output << L"D\t" << letter << L"\r\n";
+	}
+	*listing = output.str();
+	return S_OK;
 }
 }

@@ -26,7 +26,8 @@ constexpr std::size_t LEGACY_DEVICE_CODE_LENGTH = 20;
 constexpr std::uint64_t FIRST_DEVICE_NUMBER = 100000000;
 constexpr std::uint64_t DEVICE_NUMBER_COUNT = 900000000;
 constexpr std::size_t TEMPORARY_PASSWORD_LENGTH = 6;
-constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 8;
+constexpr std::size_t PERSISTENT_PASSWORD_LENGTH = 6;
+constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH_V3 = 8;
 constexpr std::size_t LEGACY_TEMPORARY_PASSWORD_LENGTH = 13;
 constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH_V2 = 16;
 constexpr std::size_t LEGACY_PERSISTENT_PASSWORD_LENGTH = 24;
@@ -100,6 +101,7 @@ bool FormatNumericDeviceCode(const std::wstring &fingerprint, std::string *code)
 bool IsPersistentPasswordLength(std::size_t length)
 {
 	return length == PERSISTENT_PASSWORD_LENGTH
+		|| length == LEGACY_PERSISTENT_PASSWORD_LENGTH_V3
 		|| length == LEGACY_PERSISTENT_PASSWORD_LENGTH_V2
 		|| length == LEGACY_PERSISTENT_PASSWORD_LENGTH;
 }

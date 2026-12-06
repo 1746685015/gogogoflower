@@ -73,6 +73,7 @@ private:
 		RDSRelayConnection *connection = nullptr;
 		RDSKcpUdpSession *kcpSession = nullptr;
 		std::uint64_t streamGeneration = 0;
+		std::size_t acceptedBytes = 0;
 		std::vector<std::uint8_t> data;
 	};
 

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "../resources/resource.h"
+#include "remote/win32_ui_chrome.h"
 
 namespace
 {
@@ -133,6 +134,12 @@ INT_PTR CALLBACK LinuxAccessProcedure(HWND dialog, UINT message, WPARAM word, LP
 		SendDlgItemMessageW(dialog, IDC_LINUX_USER, EM_SETLIMITTEXT, 64, 0);
 		SendDlgItemMessageW(dialog, IDC_LINUX_PORT, EM_SETLIMITTEXT, 5, 0);
 		SetDlgItemInt(dialog, IDC_LINUX_PORT, 22, FALSE);
+		remote::RDSModernEditColors editColors{};
+		editColors.outerBackground = GetSysColor(COLOR_3DFACE);
+		editColors.cornerRadiusDip = 4;
+		editColors.horizontalPaddingDip = 7;
+		for (int control : {IDC_LINUX_HOST, IDC_LINUX_USER, IDC_LINUX_PORT})
+			remote::InstallModernEditStyle(GetDlgItem(dialog, control), editColors);
 		return TRUE;
 	}
 	if (message != WM_COMMAND)

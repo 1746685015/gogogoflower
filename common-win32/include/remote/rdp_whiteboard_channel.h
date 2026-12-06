@@ -23,7 +23,7 @@
 namespace remote
 {
 constexpr std::size_t MAXIMUM_WHITEBOARD_PACKET_SEGMENTS = 30;
-constexpr std::size_t MAXIMUM_WHITEBOARD_SEGMENTS = 8192;
+constexpr std::size_t MAXIMUM_WHITEBOARD_SEGMENTS = 24576;
 
 enum class RDSWhiteboardOperation
 {

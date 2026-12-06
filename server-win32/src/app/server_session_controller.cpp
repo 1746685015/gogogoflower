@@ -72,20 +72,6 @@ HRESULT RejectTaskRequest(
 	return result == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(result);
 }
 
-std::wstring ChooseDiagnosticMaterial(HWND owner)
-{
-	std::vector<wchar_t> path(32768, L'\0');
-	OPENFILENAMEW dialog = {};
-	dialog.lStructSize = sizeof(dialog);
-	dialog.hwndOwner = owner;
-	dialog.lpstrFile = path.data();
-	dialog.nMaxFile = static_cast<DWORD>(path.size());
-	dialog.lpstrTitle = L"Choose one diagnostic log, error report, or screenshot to share";
-	dialog.lpstrFilter = L"Logs and error reports\0*.log;*.txt;*.json;*.xml;*.csv\0Screenshots\0*.png;*.jpg;*.jpeg;*.bmp\0All files\0*.*\0\0";
-	dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-	return GetOpenFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring();
-}
-
 bool IsKeyExchangeMessage(remote::RDSRelayMessageType messageType)
 {
 	return messageType == remote::RDSRelayMessageType::KeyCommitRelayMessageType
@@ -318,6 +304,11 @@ void RDSServerSessionController::setDeviceAccessPolicy(
 	m_temporaryAccessConsumed = false;
 }
 
+void RDSServerSessionController::setRequireControlApproval(bool requireApproval)
+{
+	m_requireControlApproval = requireApproval;
+}
+
 unsigned int RDSServerSessionController::authLockoutRemainingSeconds() const
 {
 	unsigned int remaining = 0;
@@ -440,6 +431,11 @@ bool RDSServerSessionController::canRevokeControl() const
 	return m_controllerSessionId != RDSRelaySessionId{};
 }
 
+std::size_t RDSServerSessionController::activeParticipantCount() const
+{
+	return m_participants.size();
+}
+
 RDSConnectionCounters RDSServerSessionController::kcpCounters() const
 {
 	const auto controller = m_participants.find(m_controllerSessionId);
@@ -458,11 +454,14 @@ HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 	if (sessionHost == nullptr)
 		return E_INVALIDARG;
 	m_sessionHost = sessionHost;
+	m_audioWakeWindow = GetParent(sessionHost);
 	return S_OK;
 }
 
 HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 {
+	m_sharingIdleCloseDeadline = {};
+	const bool wasOpen = m_sharing.isOpen();
 	HRESULT result = m_sharing.init();
 	if (SUCCEEDED(result) && directRequested)
 	{
@@ -470,11 +469,28 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 		if (result == E_NOINTERFACE)
 			return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 	}
-	if (SUCCEEDED(result))
+	if (SUCCEEDED(result) && !wasOpen)
 	{
 		result = m_sharing.open();
 		if (SUCCEEDED(result))
 		{
+			const auto hostStatus = m_sharing.buildHostDisplayStatus();
+			if (!hostStatus.pacingSupported)
+			{
+				wchar_t detail[96] = {};
+				swprintf_s(
+					detail,
+					L"unsupported-hr=0x%08lX-depth=%ld-modern=%d",
+					static_cast<unsigned long>(m_sharing.lastCapturePacingResult()),
+					hostStatus.colorDepth,
+					hostStatus.modernCapture ? 1 : 0);
+				(void)AppendTaskAuditRecord(
+					L"server",
+					L"capture-pacing-probe",
+					RDSRelaySessionId{},
+					0,
+					detail);
+			}
 			m_sharing.enableWhiteboard([this](long sender, const RDSWhiteboardMessage &message)
 			{
 				receiveWhiteboard(sender, message);
@@ -485,15 +501,251 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 			}, [this](long sender, RDSRdpBatchMessage request)
 			{
 				receiveRdpBatch(sender, std::move(request));
+			}, [this](long sender, RDSDisplayTelemetryMessage telemetry)
+			{
+				receiveDisplayTelemetry(sender, std::move(telemetry));
 			});
+			const HRESULT audioHr = m_sharing.enableAudio([this](long sender, const RDSAudioChannelMessage &message)
+			{
+				receiveAudio(sender, message);
+			});
+			if (!hostStatus.modernCapture)
+			{
+				wchar_t detail[256] = {};
+				swprintf_s(
+					detail,
+					L"depth=%ld-audio=0x%08lX-trace=%ls",
+					hostStatus.colorDepth,
+					static_cast<unsigned long>(audioHr),
+					m_sharing.legacyOpenAudit().c_str());
+				(void)AppendTaskAuditRecord(
+					L"server",
+					L"legacy-open-probe",
+					RDSRelaySessionId{},
+					0,
+					detail);
+			}
+		}
+		else if (!m_sharing.legacyOpenAudit().empty())
+		{
+			wchar_t detail[256] = {};
+			swprintf_s(
+				detail,
+				L"hr=0x%08lX-trace=%ls",
+				static_cast<unsigned long>(result),
+				m_sharing.legacyOpenAudit().c_str());
+			(void)AppendTaskAuditRecord(
+				L"server",
+				L"legacy-open-failed",
+				RDSRelaySessionId{},
+				0,
+				detail);
 		}
 	}
 	return result;
 }
 
+void RDSServerSessionController::sendHostDisplayStatus()
+{
+	if (!m_sharing.isOpen())
+		return;
+	(void)m_sharing.sendDisplayTelemetry(m_sharing.buildHostDisplayStatus());
+}
+
+void RDSServerSessionController::receiveAudio(long sender, const RDSAudioChannelMessage &message)
+{
+	if (sender <= CONST_ATTENDEE_ID_HOST || !m_sharing.isOpen())
+		return;
+	if (message.kind == RDSAudioChannelMessageKind::EnableAudio)
+	{
+		m_audioAttendees[sender] = 0U;
+		if (!m_audioCapturer.isRunning())
+		{
+			m_audioWakePosted.store(false, std::memory_order_release);
+			const HWND wakeTarget = m_audioWakeWindow;
+			std::wstring errorCode;
+			const bool started = m_audioCapturer.start(
+				[this, wakeTarget]()
+				{
+					if (wakeTarget != nullptr && !m_audioWakePosted.exchange(true, std::memory_order_acq_rel))
+						(void)PostMessageW(wakeTarget, REMOTE_AUDIO_DRAIN_MESSAGE, 0, 0);
+				},
+				&errorCode);
+			if (!started)
+			{
+				const std::wstring code = errorCode.empty() ? L"initfail" : errorCode;
+				m_audioAttendees.erase(sender);
+				(void)AppendTaskAuditRecord(
+					L"server", L"audio-enable-failed", RDSRelaySessionId{}, 0, code);
+				(void)m_sharing.sendAudioControl(
+					sender,
+					RDSAudioChannelMessageKind::StateError,
+					code);
+				return;
+			}
+			(void)AppendTaskAuditRecord(
+				L"server", L"audio-enable-ok", RDSRelaySessionId{}, 0, L"24k-stereo-ima");
+		}
+		(void)m_sharing.sendAudioControl(sender, RDSAudioChannelMessageKind::StateStarted);
+		return;
+	}
+	if (message.kind == RDSAudioChannelMessageKind::DisableAudio)
+	{
+		m_audioAttendees.erase(sender);
+		(void)m_sharing.sendAudioControl(sender, RDSAudioChannelMessageKind::StateStopped);
+		if (m_audioAttendees.empty())
+			stopRemoteAudioCapture();
+	}
+}
+
+void RDSServerSessionController::stopRemoteAudioCapture()
+{
+	m_audioAttendees.clear();
+	m_pendingAudioPacket.clear();
+	m_audioCapturer.stop();
+	m_audioWakePosted.store(false, std::memory_order_release);
+}
+
+void RDSServerSessionController::drainPendingAudio()
+{
+	constexpr unsigned int MAX_CONSECUTIVE_AUDIO_SEND_FAILURES = 40U;
+	m_audioWakePosted.store(false, std::memory_order_release);
+	if (m_audioAttendees.empty())
+	{
+		m_pendingAudioPacket.clear();
+		if (m_audioCapturer.isRunning())
+			m_audioCapturer.stop();
+		return;
+	}
+	if (!m_sharing.isOpen() || !m_sharing.isAudioChannelOpen())
+	{
+		stopRemoteAudioCapture();
+		return;
+	}
+	std::vector<std::uint8_t> packet;
+	while (true)
+	{
+		if (!m_pendingAudioPacket.empty())
+		{
+			packet = std::move(m_pendingAudioPacket);
+			m_pendingAudioPacket.clear();
+		}
+		else if (!m_audioCapturer.popPacket(&packet))
+		{
+			break;
+		}
+		bool congested = false;
+		for (auto it = m_audioAttendees.begin(); it != m_audioAttendees.end();)
+		{
+			const HRESULT hr = m_sharing.sendAudioData(it->first, packet.data(), packet.size());
+			if (SUCCEEDED(hr))
+			{
+				it->second = 0U;
+				++it;
+			}
+			else if (hr == E_PENDING)
+			{
+				congested = true;
+				++it;
+			}
+			else
+			{
+				++it->second;
+				if (it->second >= MAX_CONSECUTIVE_AUDIO_SEND_FAILURES)
+				{
+					wchar_t detail[64] = {};
+					swprintf_s(detail, L"hr=0x%08lX-count=%u",
+						static_cast<unsigned long>(hr), it->second);
+					(void)AppendTaskAuditRecord(
+						L"server", L"audio-send-drop", RDSRelaySessionId{}, 0, detail);
+					(void)m_sharing.sendAudioControl(
+						it->first, RDSAudioChannelMessageKind::StateError, L"sendfail");
+					it = m_audioAttendees.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+		}
+		if (m_audioAttendees.empty())
+		{
+			stopRemoteAudioCapture();
+			return;
+		}
+		if (congested)
+		{
+			m_pendingAudioPacket = std::move(packet);
+			break;
+		}
+	}
+	if (!m_audioCapturer.isRunning())
+	{
+		const std::wstring code = m_audioCapturer.lastErrorCode();
+		for (const auto &entry : m_audioAttendees)
+		{
+			(void)m_sharing.sendAudioControl(
+				entry.first,
+				RDSAudioChannelMessageKind::StateError,
+				code.empty() ? L"nodevice" : code);
+		}
+		stopRemoteAudioCapture();
+	}
+}
+
+void RDSServerSessionController::applyLegacyQueueTargets()
+{
+	if (!m_sharing.isOpen())
+		return;
+	const auto hostStatus = m_sharing.buildHostDisplayStatus();
+	if (hostStatus.modernCapture)
+		return;
+	const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+	const std::uint64_t controllerQueueMs = active == RDSDisplayQualityMode::Fast
+		? 28ULL : (active == RDSDisplayQualityMode::Balanced ? 48ULL : 75ULL);
+	const bool hasController = m_controllerSessionId != RDSRelaySessionId{};
+	for (auto &entry : m_participants)
+	{
+		if (!entry.second.kcpSession)
+			continue;
+		const std::uint64_t targetQueueMs = (hasController && entry.first != m_controllerSessionId)
+			? (std::max<std::uint64_t>)(controllerQueueMs, 50ULL)
+			: controllerQueueMs;
+		entry.second.kcpSession->setTargetUnsentQueueMilliseconds(targetQueueMs);
+	}
+}
+
+void RDSServerSessionController::receiveDisplayTelemetry(long sender, RDSDisplayTelemetryMessage message)
+{
+	const auto participant = m_participants.find(m_displayOptionsSessionId);
+	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
+		|| !m_sharing.isDisplayOptionsAttendee(sender))
+	{
+		return;
+	}
+	if (message.operation == RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry)
+	{
+		RDSDisplayTelemetryMessage reply;
+		reply.operation = RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry;
+		reply.sequence = message.sequence;
+		if (participant->second.kcpSession)
+		{
+			const auto metrics = participant->second.kcpSession->metrics();
+			reply.hostQueueMs = metrics.estimatedSendQueueMilliseconds();
+			const std::uint64_t unsentBytes = static_cast<std::uint64_t>(metrics.pendingWriteBytes)
+				+ static_cast<std::uint64_t>((std::max)(0, metrics.kcp.queuedSendSegments))
+					* KCP_MAXIMUM_DATAGRAM_SIZE;
+			reply.hostPendingKb = (unsentBytes + 512ULL) / 1024ULL;
+		}
+		(void)m_sharing.sendDisplayTelemetry(reply);
+		if (message.sequence == 1U || (message.sequence % 5U) == 0U)
+			sendHostDisplayStatus();
+	}
+}
+
 void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
 {
-	const auto participant = m_participants.find(m_controllerSessionId);
+	const auto participant = m_participants.find(m_displayOptionsSessionId);
 	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
 		|| !m_sharing.isDisplayOptionsAttendee(sender))
 	{
@@ -514,8 +766,12 @@ void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 	if (operation == RDSDisplayOptionOperation::HideHostCursorDisplayOption
 		|| operation == RDSDisplayOptionOperation::ShowHostCursorDisplayOption)
 	{
-		const bool hide = operation == RDSDisplayOptionOperation::HideHostCursorDisplayOption;
-		const HRESULT result = m_sharing.setHostCursorHidden(hide);
+		// Only the active interactive controller (when not paused for local host confirmation)
+		// may request hiding the captured cursor.
+		const bool allowHide = operation == RDSDisplayOptionOperation::HideHostCursorDisplayOption
+			&& m_controllerSessionId == m_displayOptionsSessionId
+			&& !m_remoteInputPaused;
+		const HRESULT result = m_sharing.setHostCursorHidden(allowHide);
 		m_sharing.sendDisplayOption((SUCCEEDED(result) && m_sharing.isHostCursorHidden())
 			? RDSDisplayOptionOperation::HideHostCursorDisplayOption
 			: RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
@@ -534,11 +790,13 @@ void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOpt
 				: RDSDisplayQualityMode::Balanced);
 		(void)m_sharing.setDisplayQualityMode(mode);
 		const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+		applyLegacyQueueTargets();
 		m_sharing.sendDisplayOption(active == RDSDisplayQualityMode::Fast
 			? RDSDisplayOptionOperation::QualityFastDisplayOption
 			: (active == RDSDisplayQualityMode::Crisp
 				? RDSDisplayOptionOperation::QualityCrispDisplayOption
 				: RDSDisplayOptionOperation::QualityBalancedDisplayOption));
+		sendHostDisplayStatus();
 	}
 }
 
@@ -725,6 +983,12 @@ HRESULT RDSServerSessionController::openParticipant(
 	const std::wstring participantName = ParticipantName(sessionId);
 	*operation = L"Create Windows RDP invitation";
 	result = m_sharing.createInvitation(participantName, &connectionString);
+	if (FAILED(result) && m_sharing.isAudioChannelOpen()
+		&& !m_sharing.buildHostDisplayStatus().modernCapture)
+	{
+		m_sharing.disableAudio();
+		result = m_sharing.createInvitation(participantName, &connectionString);
+	}
 	std::uint16_t localPort = 0;
 	std::wstring localAddress;
 	if (SUCCEEDED(result) && loopback)
@@ -746,6 +1010,20 @@ HRESULT RDSServerSessionController::openParticipant(
 	participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 	if (participant.kcpSession)
 	{
+		const auto hostStatus = m_sharing.buildHostDisplayStatus();
+		if (!hostStatus.modernCapture)
+		{
+			const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+			const std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
+				? 28ULL : (active == RDSDisplayQualityMode::Balanced ? 48ULL : 75ULL);
+			const std::uint64_t targetQueueMs = (m_controllerSessionId != RDSRelaySessionId{}
+				&& sessionId != m_controllerSessionId)
+				? (std::max<std::uint64_t>)(baseQueueMs, 50ULL) : baseQueueMs;
+			participant.kcpSession->setTargetUnsentQueueMilliseconds(targetQueueMs);
+		}
+	}
+	if (participant.kcpSession)
+	{
 		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
 			participant.kcpSession.get());
 	}
@@ -761,6 +1039,21 @@ HRESULT RDSServerSessionController::openParticipant(
 		participant.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
 		{
 			return withRemoteInputPaused(action);
+		});
+		participant.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
+			std::wstring *destination)
+		{
+			return approveManagedDestination(sessionId, offer, destination);
+		});
+		participant.fileTasks->setReceiveFolderCallback([this, sessionId](const std::wstring &folderDisplayName)
+		{
+			if (m_displayOptionsSessionId == sessionId && !folderDisplayName.empty())
+			{
+				RDSDisplayTelemetryMessage message;
+				message.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
+				message.text = folderDisplayName;
+				(void)m_sharing.sendDisplayTelemetry(message);
+			}
 		});
 	}
 	if (SUCCEEDED(result) && !participant.stream)
@@ -1176,6 +1469,107 @@ HRESULT RDSServerSessionController::completeKeyExchange(
 	return S_OK;
 }
 
+HRESULT RDSServerSessionController::activateTerminalOnlyParticipant(
+	RDSRelayConnection *connection,
+	const RDSRelaySessionId &sessionId,
+	bool degraded,
+	std::wstring *status)
+{
+	if (connection == nullptr || status == nullptr)
+		return E_INVALIDARG;
+	bool deviceAccess = false;
+	std::wstring fingerprint;
+	const auto pendingIt = m_pendingTransports.find(sessionId);
+	if (pendingIt != m_pendingTransports.end())
+	{
+		deviceAccess = pendingIt->second.deviceAccess;
+		fingerprint = pendingIt->second.peerFingerprint;
+		if (pendingIt->second.session)
+			pendingIt->second.session->stop();
+		m_pendingTransports.erase(pendingIt);
+	}
+	auto existing = m_participants.find(sessionId);
+	if (existing != m_participants.end())
+	{
+		deviceAccess = deviceAccess || existing->second.deviceAccess;
+		if (existing->second.bridge)
+		{
+			existing->second.bridge->stop();
+			existing->second.bridge.reset();
+		}
+		if (existing->second.stream)
+		{
+			existing->second.stream->shutdown();
+			existing->second.stream.Reset();
+		}
+		if (existing->second.kcpSession)
+		{
+			existing->second.kcpSession->stop();
+			existing->second.kcpSession.reset();
+		}
+		existing->second.terminalOnly = true;
+		existing->second.deviceAccess = deviceAccess;
+		existing->second.readiness = RDSTransportReadiness();
+		existing->second.readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole);
+		if (!existing->second.fileTasks)
+		{
+			existing->second.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
+			existing->second.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
+			existing->second.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
+			{
+				return withRemoteInputPaused(action);
+			});
+			existing->second.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
+				std::wstring *destination)
+			{
+				return approveManagedDestination(sessionId, offer, destination);
+			});
+		}
+	}
+	else
+	{
+		RDSServerParticipant participant{};
+		participant.name = ParticipantName(sessionId);
+		participant.deviceAccess = deviceAccess;
+		participant.terminalOnly = true;
+		participant.fileApprovalPending = false;
+		participant.controlPending = false;
+		participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
+		participant.readiness.initTls(sessionId, RDSDataEndpointRole::ServerDataEndpointRole);
+		participant.peerFingerprint = fingerprint;
+		participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
+		participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
+		participant.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
+		{
+			return withRemoteInputPaused(action);
+		});
+		participant.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
+			std::wstring *destination)
+		{
+			return approveManagedDestination(sessionId, offer, destination);
+		});
+		m_participants.emplace(sessionId, std::move(participant));
+	}
+
+	const std::string_view tag = degraded ? RDP_DEGRADED_TERM_TAG : TERMINAL_ONLY_READY_TAG;
+	const std::vector<std::uint8_t> readyPayload(tag.begin(), tag.end());
+	const int sendResult = connection->sendTaskMessage(
+		RDSRelayMessageType::StreamingRelayMessageType,
+		TRANSPORT_READY_REQUEST_ID,
+		sessionId,
+		readyPayload);
+	if (sendResult != ERROR_SUCCESS)
+	{
+		onParticipantDisconnected(sessionId);
+		connection->closeSession(sessionId);
+		return HRESULT_FROM_WIN32(sendResult);
+	}
+	*status = degraded
+		? (ParticipantName(sessionId) + L" 本机 RDP 组件不可用，已降级为纯终端／AI 排障与文件传输应急通道。")
+		: (ParticipantName(sessionId) + L" 已建立纯 TLS 加密终端／AI 排障通道（无需 RDP 与 UDP）。");
+	return S_OK;
+}
+
 HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status)
 {
 	for (auto pending = m_pendingTransports.begin(); pending != m_pendingTransports.end(); ++pending)
@@ -1220,7 +1614,28 @@ HRESULT RDSServerSessionController::updatePendingTransports(std::wstring *status
 		const HRESULT result = openParticipant(m_connection, sessionId, std::move(session), readiness, loopback, &operation);
 		if (FAILED(result))
 		{
+			if (IsMissingRdpComponent(result) && deviceAccess)
+			{
+				if (session)
+					session->stop();
+				return activateTerminalOnlyParticipant(m_connection, sessionId, true, status);
+			}
 			*status = RdpFailure(operation, result);
+			{
+				wchar_t detail[256] = {};
+				swprintf_s(
+					detail,
+					L"op=%ls-hr=0x%08lX-trace=%ls",
+					operation != nullptr ? operation : L"unknown",
+					static_cast<unsigned long>(result),
+					m_sharing.legacyOpenAudit().c_str());
+				(void)AppendTaskAuditRecord(
+					L"server",
+					L"open-participant-failed",
+					sessionId,
+					0,
+					detail);
+			}
 			if (IsMissingRdpComponent(result))
 			{
 				*status += L" " + SessionUiText(GetModuleHandleW(nullptr), IDS_SESSION_RDP_COMPONENT_MISSING,
@@ -1270,11 +1685,15 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		m_whiteboard.close();
 		m_whiteboardSessionId = RDSRelaySessionId();
 		m_sharing.resetWhiteboardAttendee();
-		m_sharing.resetDisplayOptionsAttendee();
 		int changedAttendees = 0;
 		m_sharing.setAttendeeControlLevel(participant->second.name, CTRL_LEVEL_VIEW, &changedAttendees);
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
+	}
+	if (m_displayOptionsSessionId == sessionId)
+	{
+		m_displayOptionsSessionId = RDSRelaySessionId();
+		m_sharing.resetDisplayOptionsAttendee();
 	}
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
@@ -1295,18 +1714,58 @@ bool RDSServerSessionController::onParticipantDisconnected(
 	m_seenTaskIds.erase(sessionId);
 	m_participants.erase(participant);
 	bool hasDesktopParticipant = false;
+	RDSRelaySessionId displayFallbackSession{};
+	std::wstring displayFallbackName;
 	for (const auto &remaining : m_participants)
 	{
-		if (!remaining.second.fileOnly)
+		if (!remaining.second.fileOnly && !remaining.second.terminalOnly)
 		{
 			hasDesktopParticipant = true;
-			break;
+			if (m_displayOptionsSessionId == RDSRelaySessionId()
+				&& remaining.second.readiness.isStreaming()
+				&& (displayFallbackSession == RDSRelaySessionId()
+					|| remaining.first == m_controllerSessionId))
+			{
+				displayFallbackSession = remaining.first;
+				displayFallbackName = remaining.second.name;
+			}
 		}
 	}
+	if (!hasDesktopParticipant)
+		stopRemoteAudioCapture();
 	if (!hasDesktopParticipant && m_pendingTransports.empty()
 		&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
 	{
-		m_sharing.close();
+		if (m_sharing.isOpen() && !m_sharing.buildHostDisplayStatus().modernCapture)
+		{
+			// Keep the Win7/8 RDP sharing session warm briefly so reconnects and
+			// multi-stage sessions avoid repeatedly unloading/reloading the mirror
+			// driver (which flashes the host monitor black and adds ~600 ms open latency).
+			m_sharingIdleCloseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+		}
+		else
+		{
+			m_sharingIdleCloseDeadline = {};
+			m_sharing.close();
+		}
+	}
+	else if (hasDesktopParticipant)
+	{
+		if (m_displayOptionsSessionId == RDSRelaySessionId()
+			&& displayFallbackSession != RDSRelaySessionId())
+		{
+			const CTRL_LEVEL fallbackLevel = displayFallbackSession == m_controllerSessionId
+				? CTRL_LEVEL_INTERACTIVE
+				: CTRL_LEVEL_VIEW;
+			int changedAttendees = 0;
+			if (SUCCEEDED(m_sharing.setAttendeeControlLevel(
+				displayFallbackName, fallbackLevel, &changedAttendees)))
+			{
+				m_displayOptionsSessionId = displayFallbackSession;
+				sendHostDisplayStatus();
+			}
+		}
+		applyLegacyQueueTargets();
 	}
 	return controllerDisconnected;
 }
@@ -1335,7 +1794,7 @@ HRESULT RDSServerSessionController::onControlMessage(
 	const auto participant = m_participants.find(sessionId);
 	if (participant == m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-	if (participant->second.fileOnly)
+	if (participant->second.fileOnly || participant->second.terminalOnly)
 		return E_ACCESSDENIED;
 
 	if (messageType == RDSRelayMessageType::ControlRequestRelayMessageType)
@@ -1369,7 +1828,49 @@ HRESULT RDSServerSessionController::onControlMessage(
 			return S_OK;
 		}
 		participant->second.controlPending = true;
-		*status = participant->second.name + L" requested control; approval is required.";
+		if (m_sessionHost != nullptr && IsWindow(m_sessionHost))
+		{
+			std::size_t desktopCount = 0;
+			for (const auto &entry : m_participants)
+			{
+				if (!entry.second.fileOnly && !entry.second.terminalOnly)
+					++desktopCount;
+			}
+			std::wstring prompt = L"远控端（" + participant->second.name + L"）正在请求获取本机的键鼠控制权。";
+			if (desktopCount > 1U)
+			{
+				prompt += L"\n当前共有 " + std::to_wstring(desktopCount)
+					+ L" 台远程桌面设备在线（同时仅允许 1 台控制）。";
+			}
+			prompt += L"\n\n是否允许该设备控制本机鼠标和键盘？";
+			const bool approved = confirmLocalAction(
+				prompt.c_str(),
+				L"确认远程控制请求",
+				MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+			const auto current = m_participants.find(sessionId);
+			if (m_connection != connection || current == m_participants.end())
+				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+			if (!approved)
+			{
+				current->second.controlPending = false;
+				const int sendResult = connection->sendControlMessage(
+					RDSRelayMessageType::ControlDeniedRelayMessageType,
+					sessionId);
+				if (sendResult != ERROR_SUCCESS)
+					return HRESULT_FROM_WIN32(sendResult);
+				*status = L"已拒绝远控端的控制权请求，对方保持仅查看模式。";
+				*nextButtonLabel = L"Approve request";
+				return S_OK;
+			}
+			if (m_controllerSessionId == RDSRelaySessionId())
+				return grantControl(sessionId, status, nextButtonLabel);
+			current->second.controlPending = false;
+			(void)connection->sendControlMessage(RDSRelayMessageType::ControlDeniedRelayMessageType, sessionId);
+			*status = L"已有其他控制端持有控制权，已拒绝重复请求。";
+			*nextButtonLabel = L"Revoke control";
+			return S_OK;
+		}
+		*status = participant->second.name + L" 请求获取控制权，请在本机点击批准。";
 		*nextButtonLabel = L"Approve request";
 		return S_OK;
 	}
@@ -1392,7 +1893,7 @@ HRESULT RDSServerSessionController::onControlMessage(
 			m_whiteboard.close();
 			m_whiteboardSessionId = RDSRelaySessionId();
 			m_sharing.resetWhiteboardAttendee();
-			m_sharing.resetDisplayOptionsAttendee();
+			m_sharing.onControlEnded();
 		}
 		*status = participant->second.name + L" released control and remains view-only.";
 		*nextButtonLabel = L"Approve request";
@@ -1405,13 +1906,16 @@ HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySess
 	const RDSFileOffer &offer, std::wstring *destination)
 {
 	auto participant = m_participants.find(sessionId);
-	if (participant == m_participants.end() || !participant->second.fileOnly
+	if (participant == m_participants.end()
+		|| (!participant->second.fileOnly && !participant->second.terminalOnly && !participant->second.readiness.isStreaming())
 		|| participant->second.fileApprovalPending || participant->second.authorizedFileRoot.empty()
 		|| !IsSafeRemoteRelativePath(offer.fileName, false)
 		|| offer.scope != FileDirectoryScope(participant->second.authorizedFileRoot))
 	{
 		return E_ACCESSDENIED;
 	}
+	if (participant->second.authorizedFileRoot == REMOTE_ALL_DRIVES_ROOT && offer.folder.empty())
+		return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
 	std::wstring folder;
 	if (!ResolveRemotePath(participant->second.authorizedFileRoot, offer.folder, true, &folder)
 		|| !HasSafePathComponents(folder, false))
@@ -1421,8 +1925,14 @@ HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySess
 	const DWORD attributes = GetFileAttributesW(folder.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
 		return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
+	// Security policy across file upload modes:
+	// - In Safe Authorized Mode (fileRequireHostAuth == true), any target folder requires host authorization.
+	// - In Direct Mode or active Remote Desktop sessions (fileRequireHostAuth == false), all valid drives
+	//   (including C:, D:, E:, etc.) upload directly without remote host confirmation while still enforcing
+	//   path-traversal and reparse-point safety checks.
+	const bool needsHostApproval = participant->second.fileRequireHostAuth;
 	const auto &authorized = participant->second.authorizedWriteFolders;
-	if (std::none_of(authorized.begin(), authorized.end(), [&](const auto &path)
+	if (needsHostApproval && std::none_of(authorized.begin(), authorized.end(), [&](const auto &path)
 	{
 		return _wcsicmp(path.c_str(), folder.c_str()) == 0;
 	}))
@@ -1431,11 +1941,11 @@ HRESULT RDSServerSessionController::approveManagedDestination(const RDSRelaySess
 			return E_ACCESSDENIED;
 		participant->second.fileApprovalPending = true;
 		const HINSTANCE instance = GetModuleHandleW(nullptr);
-		const auto prompt = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_PROMPT,
-			L"Allow this authenticated session to upload new files and folders to this directory?")
+		const std::wstring prompt = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_PROMPT,
+				L"Allow this authenticated session to upload new files and folders to this directory?")
 			+ L"\n\n" + folder + L"\n\n"
 			+ SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_PRESERVE, L"Existing files and folders will be preserved.");
-		const auto title = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_TITLE, L"Allow uploads to this folder");
+		const std::wstring title = SessionUiText(instance, IDS_SESSION_FILE_UPLOAD_TITLE, L"Allow uploads to this folder");
 		const bool approved = confirmLocalAction(prompt.c_str(), title.c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
 		participant = m_participants.find(sessionId);
@@ -1507,6 +2017,15 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	}
 	if (messageType == RDSRelayMessageType::ViewerReadyRelayMessageType)
 	{
+		const bool isTerminalOnlyTag = requestId == TRANSPORT_READY_REQUEST_ID
+			&& payload.size() == TERMINAL_ONLY_READY_TAG.size()
+			&& std::equal(payload.begin(), payload.end(), TERMINAL_ONLY_READY_TAG.begin());
+		if (isTerminalOnlyTag
+			&& (m_pendingTransports.find(sessionId) != m_pendingTransports.end()
+				|| m_participants.find(sessionId) != m_participants.end()))
+		{
+			return activateTerminalOnlyParticipant(connection, sessionId, false, status);
+		}
 		const auto participant = m_participants.find(sessionId);
 		if (requestId != TRANSPORT_READY_REQUEST_ID || participant == m_participants.end()
 			|| !participant->second.readiness.receiveViewerReady(payload))
@@ -1521,7 +2040,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		return E_INVALIDARG;
 	if (activeParticipant->second.fileOnly && !IsFileSessionTask(messageType))
 		return E_ACCESSDENIED;
-	if (!activeParticipant->second.fileOnly && !activeParticipant->second.readiness.isStreaming())
+	if (!activeParticipant->second.fileOnly && !activeParticipant->second.terminalOnly
+		&& !activeParticipant->second.readiness.isStreaming())
 		return E_PENDING;
 	if (messageType == RDSRelayMessageType::CommandCancelRelayMessageType)
 	{
@@ -1553,11 +2073,20 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	{
 		std::wstring relativePath;
 		const auto decoded = DecodeTaskText(payload, &relativePath);
-		const bool managed = activeParticipant->second.fileOnly && relativePath.rfind(MANAGED_FILE_LIST_PREFIX, 0) == 0;
+		const bool canUseManaged = activeParticipant->second.fileOnly
+			|| activeParticipant->second.terminalOnly
+			|| activeParticipant->second.readiness.isStreaming();
+		const bool managedDirect = canUseManaged
+			&& relativePath.rfind(MANAGED_FILE_LIST_DIRECT_PREFIX, 0) == 0;
+		const bool managedAuth = canUseManaged && !managedDirect
+			&& relativePath.rfind(MANAGED_FILE_LIST_PREFIX, 0) == 0;
+		const bool managed = managedDirect || managedAuth;
 		std::wstring after;
 		if (managed)
 		{
-			relativePath.erase(0, std::size(MANAGED_FILE_LIST_PREFIX) - 1);
+			relativePath.erase(0, (managedDirect
+				? std::size(MANAGED_FILE_LIST_DIRECT_PREFIX)
+				: std::size(MANAGED_FILE_LIST_PREFIX)) - 1);
 			const auto delimiter = relativePath.find(L'\n');
 			if (delimiter != std::wstring::npos)
 			{
@@ -1580,24 +2109,39 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 		if (participant->second.fileApprovalPending)
 			return SendTaskFailure(connection, requestId, sessionId, L"File approval is already pending.", status);
-		if (participant->second.authorizedFileRoot.empty())
+		if (managedDirect)
 		{
-			participant->second.fileApprovalPending = true;
-			std::wstring root;
-			const bool approved = withRemoteInputPaused([&]()
+			if (participant->second.authorizedFileRoot != REMOTE_ALL_DRIVES_ROOT)
 			{
-				return ChooseAuthorizedRoot(m_sessionHost, &root) ? S_OK : S_FALSE;
-			}) == S_OK;
-			participant = m_participants.find(sessionId);
-			if (m_connection != connection || participant == m_participants.end())
-				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
-			participant->second.fileApprovalPending = false;
-			if (!approved)
-			{
-				return SendTaskFailure(connection, requestId, sessionId,
-					L"Remote file browsing denied; no folder was authorized.", status);
+				participant->second.authorizedFileRoot = REMOTE_ALL_DRIVES_ROOT;
+				participant->second.authorizedWriteFolders.clear();
 			}
-			participant->second.authorizedFileRoot = std::move(root);
+			participant->second.fileRequireHostAuth = false;
+		}
+		else
+		{
+			participant->second.fileRequireHostAuth = true;
+			if (participant->second.authorizedFileRoot.empty()
+				|| participant->second.authorizedFileRoot == REMOTE_ALL_DRIVES_ROOT)
+			{
+				participant->second.fileApprovalPending = true;
+				std::wstring root;
+				const bool approved = withRemoteInputPaused([&]()
+				{
+					return ChooseAuthorizedRoot(m_sessionHost, &root) ? S_OK : S_FALSE;
+				}) == S_OK;
+				participant = m_participants.find(sessionId);
+				if (m_connection != connection || participant == m_participants.end())
+					return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+				participant->second.fileApprovalPending = false;
+				if (!approved)
+				{
+					return SendTaskFailure(connection, requestId, sessionId,
+						L"Remote file browsing denied; no folder was authorized.", status);
+				}
+				participant->second.authorizedFileRoot = std::move(root);
+				participant->second.authorizedWriteFolders.clear();
+			}
 		}
 		constexpr std::size_t MAX_DIRECTORY_READS = 4;
 		const bool alreadyReading = std::any_of(m_directoryLists.begin(), m_directoryLists.end(),
@@ -1612,12 +2156,21 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			{
 				const auto cancelled = [&owner]() { return owner.expired(); };
 				std::vector<std::uint8_t> response;
-				std::wstring directory;
-				if (cancelled() || !ResolveRemotePath(root, relativePath, true, &directory))
-					return response;
 				std::wstring listing;
-				const HRESULT result = managed ? BuildRemoteDirectoryPage(directory, relativePath, after, &listing, cancelled)
-					: BuildRemoteDirectoryListing(directory, relativePath, &listing, cancelled);
+				HRESULT result = E_FAIL;
+				const bool allDrives = root == REMOTE_ALL_DRIVES_ROOT;
+				if (allDrives && relativePath.empty())
+				{
+					result = BuildRemoteDriveList(after, &listing, cancelled);
+				}
+				else
+				{
+					std::wstring directory;
+					if (cancelled() || !ResolveRemotePath(root, relativePath, true, &directory))
+						return response;
+					result = managed ? BuildRemoteDirectoryPage(directory, relativePath, after, &listing, cancelled)
+						: BuildRemoteDirectoryListing(directory, relativePath, &listing, cancelled);
+				}
 				if (FAILED(result) || cancelled())
 					return response;
 				if (managed)
@@ -1625,7 +2178,10 @@ HRESULT RDSServerSessionController::onTaskMessage(
 					const auto scope = FileDirectoryScope(root);
 					if (scope.empty())
 						return response;
-					listing.insert(listing.find(L"\r\n") + 2, L"R\t" + scope + L"\r\n");
+					std::wstring meta = L"R\t" + scope + L"\r\n";
+					if (allDrives)
+						meta += L"M\tDRIVES\r\n";
+					listing.insert(listing.find(L"\r\n") + 2, meta);
 				}
 				if (EncodeTaskText(listing, &response) != RDSTaskDecodeResult::SuccessTaskDecodeResult)
 					response.clear();
@@ -1645,7 +2201,9 @@ HRESULT RDSServerSessionController::onTaskMessage(
 	{
 		std::wstring relativePath;
 		const auto decoded = DecodeTaskText(payload, &relativePath);
-		const bool managed = activeParticipant->second.fileOnly && relativePath.rfind(MANAGED_FILE_PULL_PREFIX, 0) == 0;
+		const bool managed = (activeParticipant->second.fileOnly || activeParticipant->second.terminalOnly
+			|| activeParticipant->second.readiness.isStreaming())
+			&& relativePath.rfind(MANAGED_FILE_PULL_PREFIX, 0) == 0;
 		RDSFileOffer placement;
 		bool managedFormat = true;
 		if (managed)
@@ -1792,7 +2350,8 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		if (!m_terminalActive || m_terminalRequestId != requestId
 			|| m_terminalSessionId != sessionId)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		const HRESULT result = m_terminalRunner.writeInput(input + L"\r\n");
+		const std::wstring normalized = NormalizeInteractiveTerminalCommand(input);
+		const HRESULT result = m_terminalRunner.writeInput(normalized + L"\r\n");
 		if (FAILED(result))
 			return result;
 		*status = L"Interactive terminal input forwarded to the approved shell.";
@@ -1856,29 +2415,38 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			*status = L"Interactive terminal rejected because another task is active.";
 			return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 		}
-		const std::wstring prompt = L"A connected Viewer requests an interactive "
-			L"command shell for up to " + std::to_wstring(timeoutSeconds)
-			+ L" seconds. Every input remains visible in the task status and can be "
-				L"interrupted; content is not written to the audit log. Approve?";
-		const bool approved = confirmExecution(sessionId, requestId, 0, prompt, L"Approve interactive terminal") == S_OK;
+		const std::wstring prompt = L"主控端请求开启本机的交互式命令行终端（最长 " + std::to_wstring(timeoutSeconds)
+			+ L" 秒）。\r\n\r\n所有执行的命令与结果均会显示在状态记录中，您可以随时点击「停止」中断。\r\n"
+			+ L"注意：确认期间远程键鼠已暂停，请在本机点击「允许」或「拒绝」。";
+		const HRESULT approval = confirmExecution(sessionId, requestId, 0, prompt, L"确认开启远程交互终端");
 		if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
 			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
-		if (!approved)
+		if (approval != S_OK)
 		{
+			const bool timedOut = approval == HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+			const bool cancelled = approval == HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			const bool hostBusy = approval == HRESULT_FROM_WIN32(ERROR_BUSY);
+			const wchar_t *wireReason = timedOut
+				? L"被控端本机 30 秒内未确认（授权已超时）"
+				: (cancelled ? L"主控端已取消交互终端申请"
+					: (hostBusy ? L"被控端正有另一个本地确认弹窗未关闭，请稍后重试" : L"被控端本机点击了「拒绝」"));
+			const wchar_t *auditOutcome = timedOut ? L"timeout" : (cancelled ? L"cancelled" : (hostBusy ? L"busy" : L"denied"));
 			std::vector<std::uint8_t> reason;
-			EncodeTaskText(L"the Server user denied the interactive terminal", &reason);
+			EncodeTaskText(wireReason, &reason);
 			const int sendResult = connection->sendTaskMessage(
 				RDSRelayMessageType::TerminalRejectRelayMessageType,
 				requestId,
 				sessionId,
 				reason);
-			*status = L"Interactive terminal denied by the local Server user.";
+			*status = timedOut ? L"交互终端授权已超时（30 秒内未确认）。"
+				: (cancelled ? L"交互终端申请已取消。"
+					: (hostBusy ? L"被控端正有另一个本地确认弹窗未关闭。" : L"被控端本机已拒绝交互终端请求。"));
 			AppendTaskAuditRecord(
 				L"server",
-				L"terminal-denied",
+				timedOut ? L"terminal-timeout" : L"terminal-denied",
 				sessionId,
 				requestId,
-				L"denied");
+				auditOutcome);
 			return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 		}
 		if (m_terminalWorker.joinable())
@@ -1928,7 +2496,6 @@ HRESULT RDSServerSessionController::onTaskMessage(
 		const auto participant = m_participants.find(sessionId);
 		if (participant == m_participants.end() || !participant->second.fileTasks)
 			return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-		const auto fileTasks = participant->second.fileTasks;
 		std::uint32_t categories = 0;
 		if (DecodeDiagnosticRequest(payload, &categories)
 			!= RDSTaskDecodeResult::SuccessTaskDecodeResult)
@@ -1937,24 +2504,21 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			return RejectTaskRequest(connection, RDSRelayMessageType::TaskErrorRelayMessageType,
 				sessionId, requestId, reason, status);
 		const bool approved = confirmLocalAction(
-				L"A Viewer requests a bounded diagnostic summary containing system "
-				L"capacity, display geometry, and application session counts. No "
-				L"screenshots, command output, file contents, host name, or pairing "
-				L"key will be collected. Approve this one request?",
-				L"Approve diagnostic summary",
+				L"主控端请求采集本机脱敏诊断现场（包含：Windows 版本与架构、CPU/内存/磁盘空间、活跃局域网 IP、关键服务状态、内存 Top 10 进程名与 PID、显示器几何与 RDP 组件状态；绝不采集任何密码、配对密钥、聊天或文件内容），用于人工或外部 AI 辅助排障。\n\n是否批准本次采集请求？",
+				L"确认采集 AI 辅助诊断现场",
 				MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2);
 		if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
 			return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 		if (!approved)
 		{
 			std::vector<std::uint8_t> reason;
-			EncodeTaskText(L"the Server user denied diagnostic collection", &reason);
+			EncodeTaskText(L"被控端本机拒绝了诊断采集请求", &reason);
 			const int sendResult = connection->sendTaskMessage(
 				RDSRelayMessageType::TaskErrorRelayMessageType,
 				requestId,
 				sessionId,
 				reason);
-			*status = L"Diagnostic request denied by the local Server user.";
+			*status = L"被控端本机已拒绝诊断信息采集。";
 			AppendTaskAuditRecord(
 				L"server",
 				L"diagnostic-denied",
@@ -1980,37 +2544,13 @@ HRESULT RDSServerSessionController::onTaskMessage(
 			requestId,
 			sessionId,
 			response);
-		*status = L"Approved diagnostic summary returned for human review.";
+		*status = L"已批准并回传脱敏诊断摘要，可继续发送文件或执行命令。";
 		AppendTaskAuditRecord(
 			L"server",
 			L"diagnostic-approved",
 			sessionId,
 			requestId,
 			L"returned");
-		if (sendResult == ERROR_SUCCESS)
-		{
-			std::wstring selected;
-			const HRESULT selection = withRemoteInputPaused([&]()
-			{
-				const int attach = ShowSessionMessageBox(m_sessionHost,
-					L"The summary was returned. Attach one log, error report, or existing screenshot for this Viewer? "
-					L"You will choose the file explicitly. The Viewer will choose where to save it for review.",
-					L"Select diagnostic material", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
-				if (attach != IDYES || m_connection != connection || m_participants.find(sessionId) == m_participants.end())
-					return S_FALSE;
-				selected = ChooseDiagnosticMaterial(DialogOwner(m_sessionHost));
-				return selected.empty() ? S_FALSE : S_OK;
-			});
-			if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
-				return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
-			if (selection == S_OK)
-			{
-				const HRESULT attachment = fileTasks->offerFile(selected, status);
-				AppendTaskAuditRecord(L"server", L"diagnostic-material-offered", sessionId, requestId,
-					SUCCEEDED(attachment) ? L"pending" : L"failed");
-				return attachment;
-			}
-		}
 		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 	}
 	if (messageType != RDSRelayMessageType::CommandOfferRelayMessageType)
@@ -2069,32 +2609,39 @@ HRESULT RDSServerSessionController::handleCommandOffer(
 		}
 	}
 
-	const std::wstring prompt = std::wstring(viaRdp ? L"主控通过 RDP 虚拟通道请求执行以下批处理。\n\n"
-		: L"A connected Viewer requests this command:\n\n")
+	const std::wstring prompt = std::wstring(viaRdp ? L"主控端通过 RDP 虚拟通道请求执行以下批处理：\r\n\r\n"
+		: L"主控端请求在本机执行以下远程命令：\r\n\r\n")
 		+ offer.command
-		+ L"\n\nRun it for at most "
+		+ L"\r\n\r\n最长运行 "
 		+ std::to_wstring(offer.timeoutSeconds)
-		+ L" seconds? The result will be audited.";
+		+ L" 秒，执行结果将被记录。\r\n注意：确认期间远程键鼠已暂停，请在本机点击「允许」或「拒绝」。";
 	const HRESULT approval = confirmExecution(sessionId, requestId, controlGeneration, prompt,
-		viaRdp ? L"确认 RDP 批处理" : L"Approve remote command");
+		viaRdp ? L"确认执行 RDP 批处理" : L"确认执行远程命令");
 	if (m_connection != connection || m_participants.find(sessionId) == m_participants.end())
 		return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
 	if (viaRdp && !canSubmitRdpBatch(sessionId, controlGeneration))
 		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
-			sessionId, requestId, L"Desktop control ended before batch approval.", status);
+			sessionId, requestId, L"桌面控制权在审批前已结束", status);
 	if (FAILED(approval))
+	{
+		const bool timedOut = approval == HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+		const bool hostBusy = approval == HRESULT_FROM_WIN32(ERROR_BUSY);
 		return RejectTaskRequest(connection, RDSRelayMessageType::CommandRejectRelayMessageType,
-			sessionId, requestId, L"command approval was cancelled or expired", status);
+			sessionId, requestId,
+			timedOut ? L"被控端本机 30 秒内未确认（命令授权已超时）"
+				: (hostBusy ? L"被控端正有另一个本地确认弹窗未关闭，请稍后重试" : L"命令授权已取消"),
+			status);
+	}
 	if (approval != S_OK)
 	{
 		std::vector<std::uint8_t> reason;
-		EncodeTaskText(L"the Server user denied this command", &reason);
+		EncodeTaskText(L"被控端本机点击了「拒绝」", &reason);
 		const int sendResult = connection->sendTaskMessage(
 			RDSRelayMessageType::CommandRejectRelayMessageType,
 			requestId,
 			sessionId,
 			reason);
-		*status = L"Command task denied by the local Server user.";
+		*status = L"被控端本机已拒绝执行远程命令。";
 		AppendTaskAuditRecord(L"server", L"command-denied", sessionId, requestId, L"denied");
 		return sendResult == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(sendResult);
 	}
@@ -2164,6 +2711,12 @@ HRESULT RDSServerSessionController::withRemoteInputPaused(const std::function<HR
 	const auto generation = m_controlGeneration;
 	const auto controller = m_participants.find(sessionId);
 	m_remoteInputPaused = true;
+	const bool hostCursorWasHidden = m_sharing.isHostCursorHidden();
+	if (hostCursorWasHidden)
+	{
+		(void)m_sharing.setHostCursorHidden(false);
+		(void)m_sharing.sendDisplayOption(RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
+	}
 	if (controller != m_participants.end())
 	{
 		const HRESULT paused = m_sharing.setAttendeeInputLevel(controller->second.name, CTRL_LEVEL_VIEW);
@@ -2206,8 +2759,10 @@ HRESULT RDSServerSessionController::confirmExecution(const RDSRelaySessionId &se
 		const INT_PTR choice = DialogBoxParamW(GetModuleHandleW(nullptr),
 			MAKEINTRESOURCEW(IDD_SESSION_EXECUTION_APPROVAL), DialogOwner(m_sessionHost),
 			executionApprovalProcedure, reinterpret_cast<LPARAM>(&approval));
-		if (approval.cancelled || std::chrono::steady_clock::now() >= approval.expires)
+		if (approval.cancelled)
 			return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		if (approval.timedOut || std::chrono::steady_clock::now() >= approval.expires)
+			return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 		if (choice == -1)
 			return E_FAIL;
 		return choice == IDYES ? S_OK : S_FALSE;
@@ -2228,25 +2783,56 @@ void RDSServerSessionController::cancelExecutionApproval()
 INT_PTR CALLBACK RDSServerSessionController::executionApprovalProcedure(
 	HWND window, UINT message, WPARAM word, LPARAM parameter)
 {
+	auto updateTitleCountdown = [](HWND dlg, RDSExecutionApproval *approval)
+	{
+		if (approval == nullptr || approval->title == nullptr)
+			return;
+		const auto now = std::chrono::steady_clock::now();
+		const auto remainingMs = approval->expires > now
+			? std::chrono::duration_cast<std::chrono::milliseconds>(approval->expires - now).count()
+			: 0LL;
+		const int remainingSeconds = static_cast<int>((remainingMs + 999LL) / 1000LL);
+		if (remainingSeconds != approval->lastDisplayedSeconds)
+		{
+			approval->lastDisplayedSeconds = remainingSeconds;
+			const std::wstring titled = std::wstring(approval->title)
+				+ L"（剩余 " + std::to_wstring(remainingSeconds) + L" 秒）";
+			SetWindowTextW(dlg, titled.c_str());
+		}
+	};
 	if (message == WM_INITDIALOG)
 	{
 		auto *approval = reinterpret_cast<RDSExecutionApproval *>(parameter);
 		approval->window = window;
 		SetWindowLongPtrW(window, DWLP_USER, parameter);
-		SetWindowTextW(window, approval->title);
+		updateTitleCountdown(window, approval);
 		SetDlgItemTextW(window, IDC_SESSION_EXECUTION_PROMPT, approval->prompt->c_str());
+		SendDlgItemMessageW(window, IDC_SESSION_EXECUTION_PROMPT, EM_SETSEL, 0, 0);
 		if (approval->cancelled || SetTimer(window, 1, 250, nullptr) == 0)
 			EndDialog(window, IDNO);
-		return TRUE;
+		SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+		SetForegroundWindow(window);
+		if (const HWND denyButton = GetDlgItem(window, IDNO))
+			SetFocus(denyButton);
+		return FALSE;
 	}
 	auto *approval = reinterpret_cast<RDSExecutionApproval *>(GetWindowLongPtrW(window, DWLP_USER));
 	if (approval == nullptr)
 		return FALSE;
-	if (message == WM_TIMER && word == 1
-		&& (approval->cancelled || std::chrono::steady_clock::now() >= approval->expires))
+	if (message == WM_TIMER && word == 1)
 	{
-		approval->cancelled = true;
-		EndDialog(window, IDNO);
+		if (approval->cancelled)
+		{
+			EndDialog(window, IDNO);
+			return TRUE;
+		}
+		if (std::chrono::steady_clock::now() >= approval->expires)
+		{
+			approval->timedOut = true;
+			EndDialog(window, IDNO);
+			return TRUE;
+		}
+		updateTitleCountdown(window, approval);
 		return TRUE;
 	}
 	const WORD button = LOWORD(word);
@@ -2334,6 +2920,32 @@ void RDSServerSessionController::runTerminalTask(
 	std::uint64_t requestId,
 	std::uint32_t timeoutSeconds)
 {
+	if (m_terminalCanReply.load() && m_connection != nullptr)
+	{
+		std::array<wchar_t, MAX_COMPUTERNAME_LENGTH + 1> hostName{};
+		DWORD hostLen = static_cast<DWORD>(hostName.size());
+		const bool hasHost = GetComputerNameW(hostName.data(), &hostLen) != FALSE && hostLen > 0;
+		std::array<wchar_t, 256> userName{};
+		DWORD userLen = static_cast<DWORD>(userName.size());
+		const bool hasUser = GetUserNameW(userName.data(), &userLen) != FALSE && userLen > 1;
+		const std::wstring identity = (hasHost ? std::wstring(hostName.data(), hostLen) : L"REMOTE")
+			+ L"\\" + (hasUser ? std::wstring(userName.data(), userLen - 1U) : L"USER");
+		const std::wstring banner = L"[远端 " + identity + L" | CMD]\r\n";
+		const int oemLen = WideCharToMultiByte(CP_OEMCP, 0, banner.data(), static_cast<int>(banner.size()), nullptr, 0, nullptr, nullptr);
+		if (oemLen > 0)
+		{
+			std::vector<std::uint8_t> oem(static_cast<std::size_t>(oemLen));
+			if (WideCharToMultiByte(CP_OEMCP, 0, banner.data(), static_cast<int>(banner.size()),
+				reinterpret_cast<char *>(oem.data()), oemLen, nullptr, nullptr) == oemLen)
+			{
+				(void)m_connection->sendTaskMessage(
+					RDSRelayMessageType::TerminalOutputRelayMessageType,
+					requestId,
+					sessionId,
+					oem);
+			}
+		}
+	}
 	RDSCommandResult terminalResult;
 	const HRESULT runResult = m_terminalRunner.run(
 		timeoutSeconds,
@@ -2386,6 +2998,7 @@ void RDSServerSessionController::stop()
 	cancelExecutionApproval();
 	m_pendingRdpBatch.reset();
 	m_whiteboard.close();
+	stopRemoteAudioCapture();
 	(void)stopRecording();
 	m_terminalCancelRequested.store(true);
 	m_terminalCanReply.store(false);
@@ -2406,12 +3019,14 @@ void RDSServerSessionController::stop()
 		if (participant.second.kcpSession)
 			participant.second.kcpSession->stop();
 	}
+	m_sharingIdleCloseDeadline = {};
 	m_sharing.close();
 	m_participants.clear();
 	m_pendingSecureSessions.clear();
 	m_pendingTransports.clear();
 	m_recoveringSessions.clear();
 	m_controllerSessionId = RDSRelaySessionId();
+	m_displayOptionsSessionId = RDSRelaySessionId();
 	m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	m_connection = nullptr;
 	m_terminalActive = false;
@@ -2466,7 +3081,7 @@ HRESULT RDSServerSessionController::toggleControl(
 		m_whiteboard.close();
 		m_whiteboardSessionId = RDSRelaySessionId();
 		m_sharing.resetWhiteboardAttendee();
-		m_sharing.resetDisplayOptionsAttendee();
+		m_sharing.onControlEnded();
 		if (sendResult != ERROR_SUCCESS)
 			return HRESULT_FROM_WIN32(sendResult);
 		*status = controller->second.name + L" control revoked; all viewers are view-only.";
@@ -2512,11 +3127,14 @@ HRESULT RDSServerSessionController::grantControl(
 	}
 	participant->second.controlPending = false;
 	m_controllerSessionId = sessionId;
+	m_displayOptionsSessionId = sessionId;
 	m_controlLeaseExpires = participant->second.deviceAccess
 		? std::chrono::steady_clock::time_point()
 		: std::chrono::steady_clock::now() + m_controlLeaseDuration;
 	++m_controlGeneration;
+	applyLegacyQueueTargets();
 	(void)m_sharing.sendBatchGrant(m_controlGeneration);
+	sendHostDisplayStatus();
 	*status = participant->second.name + L" is the only interactive controller.";
 	*nextButtonLabel = L"Revoke control";
 	return S_OK;
@@ -2528,7 +3146,7 @@ void RDSServerSessionController::settleInitialDeviceControl(
 	std::wstring *nextButtonLabel)
 {
 	const bool busy = m_controllerSessionId != RDSRelaySessionId();
-	if (!busy)
+	if (!busy && !m_requireControlApproval)
 	{
 		m_participants.at(sessionId).controlPending = true;
 		std::wstring decision;
@@ -2554,9 +3172,12 @@ void RDSServerSessionController::settleInitialDeviceControl(
 		*status = ParticipantName(sessionId) + L" control decision could not be delivered; session closed.";
 		return;
 	}
-	*status += busy
-		? L" Another viewer has keyboard and mouse control. This viewer is view-only."
-		: L" Windows did not grant keyboard and mouse control. This viewer is view-only.";
+	if (busy)
+		*status += L" Another viewer has keyboard and mouse control. This viewer is view-only.";
+	else if (m_requireControlApproval)
+		*status += L" 已按本机安全策略保持仅观看，需远控端点击「申请控制」并经本机弹窗同意后方可操作键鼠。";
+	else
+		*status += L" Windows did not grant keyboard and mouse control. This viewer is view-only.";
 }
 
 HRESULT RDSServerSessionController::recoverTransport(
@@ -2627,6 +3248,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 	if (status == nullptr || nextButtonLabel == nullptr)
 		return E_POINTER;
 	updateWhiteboard();
+	drainPendingAudio();
 	if (m_recordingPending && !m_screenRecorder.isRecording())
 	{
 		const HRESULT stopped = stopRecording();
@@ -2654,6 +3276,27 @@ HRESULT RDSServerSessionController::updateControlLease(
 	m_sharing.updateCapturePacing(queuedMilliseconds);
 	m_sharing.syncHostCursorShape();
 	const auto now = std::chrono::steady_clock::now();
+	if (m_sharingIdleCloseDeadline != std::chrono::steady_clock::time_point()
+		&& now >= m_sharingIdleCloseDeadline)
+	{
+		bool hasDesktopParticipant = false;
+		for (const auto &remaining : m_participants)
+		{
+			if (!remaining.second.fileOnly && !remaining.second.terminalOnly)
+			{
+				hasDesktopParticipant = true;
+				break;
+			}
+		}
+		m_sharingIdleCloseDeadline = {};
+		if (!hasDesktopParticipant)
+			stopRemoteAudioCapture();
+		if (!hasDesktopParticipant && m_pendingTransports.empty()
+			&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
+		{
+			m_sharing.close();
+		}
+	}
 	for (auto pending = m_pendingSecureSessions.begin(); pending != m_pendingSecureSessions.end();)
 	{
 		if (pending->second.expires != std::chrono::steady_clock::time_point()
@@ -2729,6 +3372,8 @@ HRESULT RDSServerSessionController::updateControlLease(
 					return S_OK;
 				}
 			}
+			if (participant.second.fileOnly || participant.second.terminalOnly)
+				continue;
 			if (participant.second.readiness.hasExpired(now))
 			{
 				const RDSRelaySessionId sessionId = participant.first;
@@ -2769,6 +3414,9 @@ HRESULT RDSServerSessionController::updateControlLease(
 							*status += L" Device trust record could not be saved.";
 						participant.second.peerFingerprint.clear();
 					}
+					if (m_displayOptionsSessionId == RDSRelaySessionId())
+						m_displayOptionsSessionId = participant.first;
+					sendHostDisplayStatus();
 					if (participant.second.deviceAccess)
 						settleInitialDeviceControl(participant.first, status, nextButtonLabel);
 					else
@@ -2836,7 +3484,7 @@ HRESULT RDSServerSessionController::updateControlLease(
 	m_whiteboard.close();
 	m_whiteboardSessionId = RDSRelaySessionId();
 	m_sharing.resetWhiteboardAttendee();
-	m_sharing.resetDisplayOptionsAttendee();
+	m_sharing.onControlEnded();
 	if (sendResult != ERROR_SUCCESS)
 		return HRESULT_FROM_WIN32(sendResult);
 
@@ -2865,7 +3513,7 @@ HRESULT RDSServerSessionController::chooseFileRecipient(RDSRelaySessionId *recip
 	for (const auto &entry : m_participants)
 	{
 		const auto &participant = entry.second;
-		if (participant.fileTasks && (participant.fileOnly || participant.readiness.isStreaming()))
+		if (participant.fileTasks && (participant.fileOnly || participant.terminalOnly || participant.readiness.isStreaming()))
 			candidates.push_back(entry.first);
 	}
 	if (candidates.empty())
@@ -3031,7 +3679,7 @@ HRESULT RDSServerSessionController::performApplicationAction(
 			result = m_sharing.getSharedDesktopRect(&bounds);
 		if (FAILED(result))
 			return result;
-		result = m_screenRecorder.start(argument, bounds);
+		result = m_screenRecorder.start(argument, bounds, 8, true);
 		if (FAILED(result))
 			return result;
 		m_recordingSessionId = m_controllerSessionId;

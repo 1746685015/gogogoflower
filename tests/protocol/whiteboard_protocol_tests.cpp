@@ -96,11 +96,84 @@ bool CheckRdpBatchProtocol()
 	}
 	return true;
 }
+bool CheckDisplayTelemetryProtocol()
+{
+	using namespace remote;
+	std::wstring encoded;
+	RDSDisplayTelemetryMessage decoded;
+
+	RDSDisplayTelemetryMessage status;
+	status.operation = RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry;
+	status.modernCapture = false;
+	status.pacingSupported = false;
+	status.colorDepth = 16;
+	status.animationsSuppressed = true;
+	status.qualityMode = 0;
+	status.mirrorCursorSupported = false;
+	if (!EncodeDisplayTelemetryMessage(status, &encoded)
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != status.operation
+		|| decoded.modernCapture != status.modernCapture
+		|| decoded.pacingSupported != status.pacingSupported
+		|| decoded.colorDepth != status.colorDepth
+		|| decoded.animationsSuppressed != status.animationsSuppressed
+		|| decoded.qualityMode != status.qualityMode
+		|| decoded.mirrorCursorSupported != status.mirrorCursorSupported)
+	{
+		return false;
+	}
+
+	RDSDisplayTelemetryMessage probe;
+	probe.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
+	probe.sequence = 42;
+	if (!EncodeDisplayTelemetryMessage(probe, &encoded)
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != probe.operation
+		|| decoded.sequence != 42)
+	{
+		return false;
+	}
+
+	RDSDisplayTelemetryMessage reply;
+	reply.operation = RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry;
+	reply.sequence = 42;
+	reply.hostQueueMs = 135;
+	reply.hostPendingKb = 48;
+	if (!EncodeDisplayTelemetryMessage(reply, &encoded)
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != reply.operation
+		|| decoded.sequence != 42
+		|| decoded.hostQueueMs != 135
+		|| decoded.hostPendingKb != 48)
+	{
+		return false;
+	}
+
+	RDSDisplayTelemetryMessage folder;
+	folder.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
+	folder.text = L"RemoteDesktopReceived";
+	if (!EncodeDisplayTelemetryMessage(folder, &encoded)
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != folder.operation
+		|| decoded.text != folder.text)
+	{
+		return false;
+	}
+
+	for (const auto *invalid : {L"", L"3", L"3S", L"3S0,0,16,1,0", L"3S0,0,99,1,0,0",
+		L"3P0", L"3A0,10,20", L"3A1,10", L"3F", L"3Fbad\nfolder"})
+	{
+		if (DecodeDisplayTelemetryMessage(invalid, &decoded))
+			return false;
+	}
+	return true;
+}
 }
 
 int main()
 {
-	if (!CheckProtocol() || !CheckDisplayOptionsProtocol() || !CheckRdpBatchProtocol())
+	if (!CheckProtocol() || !CheckDisplayOptionsProtocol()
+		|| !CheckRdpBatchProtocol() || !CheckDisplayTelemetryProtocol())
 	{
 		std::cerr << "Whiteboard / display option message validation failed.\n";
 		return 1;

@@ -19,9 +19,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,11 +36,30 @@ namespace remote
 {
 namespace
 {
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
 constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 8;
 constexpr long LEGACY_CAPTURE_INTERVAL_MS = 33;
 constexpr long DEFAULT_HOST_COLOR_DEPTH = 32;
+constexpr long LEGACY_HOST_COLOR_DEPTH = 16;
+constexpr long LEGACY_OPT_IN_24BPP_COLOR_DEPTH = 24;
+constexpr long LEGACY_OPT_IN_32BPP_COLOR_DEPTH = 32;
+constexpr long LEGACY_CRISP_COLOR_DEPTH = 24;
+
+bool IsEnvFlagEnabled(const wchar_t *name)
+{
+	wchar_t value[16] = {};
+	const DWORD length = GetEnvironmentVariableW(
+		name, value, static_cast<DWORD>(std::size(value)));
+	return length == 1U && value[0] == L'1';
+}
+constexpr wchar_t HOST_CURSOR_OVERLAY_CLASS[] = L"RDSHostCursorMirrorClass";
+constexpr wchar_t HOST_RAWINPUT_CLASS[] = L"RDSHostRawMouseWatchClass";
+constexpr UINT_PTR HOST_CURSOR_OVERLAY_TIMER_ID = 1U;
 // Standard Win32 OCR_* cursor IDs (session-memory only; SPI_SETCURSORS restores all from user scheme).
-constexpr std::array<DWORD, 13> HOST_SYSTEM_CURSOR_IDS = {
+constexpr std::array<DWORD, 14> HOST_SYSTEM_CURSOR_IDS = {
 	32512U, // OCR_NORMAL      (IDC_ARROW)
 	32513U, // OCR_IBEAM       (IDC_IBEAM)
 	32514U, // OCR_WAIT        (IDC_WAIT)
@@ -49,7 +72,8 @@ constexpr std::array<DWORD, 13> HOST_SYSTEM_CURSOR_IDS = {
 	32646U, // OCR_SIZEALL     (IDC_SIZEALL)
 	32648U, // OCR_NO          (IDC_NO)
 	32649U, // OCR_HAND        (IDC_HAND)
-	32650U  // OCR_APPSTARTING (IDC_APPSTARTING)
+	32650U, // OCR_APPSTARTING (IDC_APPSTARTING)
+	32651U  // OCR_HELP        (IDC_HELP)
 };
 
 std::atomic<bool> g_hostSystemCursorsHidden{false};
@@ -84,44 +108,180 @@ HCURSOR CreateHostTransparentCursor()
 	int size = GetSystemMetrics(SM_CXCURSOR);
 	if (size < 32 || size > 128)
 		size = 32;
-	BITMAPINFO info{};
-	info.bmiHeader.biSize = sizeof(info.bmiHeader);
-	info.bmiHeader.biWidth = size;
-	info.bmiHeader.biHeight = -size;
-	info.bmiHeader.biPlanes = 1;
-	info.bmiHeader.biBitCount = 32;
-	info.bmiHeader.biCompression = BI_RGB;
-
-	void *bits = nullptr;
-	const HDC screen = GetDC(nullptr);
-	const HBITMAP colorBitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-	if (screen != nullptr)
-		ReleaseDC(nullptr, screen);
-	if (colorBitmap == nullptr || bits == nullptr)
-	{
-		if (colorBitmap != nullptr)
-			DeleteObject(colorBitmap);
-		return nullptr;
-	}
-	std::memset(bits, 0, static_cast<std::size_t>(size) * static_cast<std::size_t>(size) * 4U);
-
+	// Pure 1-bpp monochrome transparent cursor (AND = 0xFF, XOR = 0x00, no hbmColor):
+	// universally invisible under both Win7 RDPENCDD mirror driver and Win10/11 WDDM without shadow ghosts.
 	const int maskStride = ((size + 15) / 16) * 2;
-	std::vector<std::uint8_t> maskBytes(static_cast<std::size_t>(maskStride * size), 0xFFU);
-	const HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, maskBytes.data());
-	HCURSOR cursor = nullptr;
-	if (maskBitmap != nullptr)
-	{
-		ICONINFO iconInfo{};
-		iconInfo.fIcon = FALSE;
-		iconInfo.xHotspot = 0;
-		iconInfo.yHotspot = 0;
-		iconInfo.hbmMask = maskBitmap;
-		iconInfo.hbmColor = colorBitmap;
-		cursor = reinterpret_cast<HCURSOR>(CreateIconIndirect(&iconInfo));
-		DeleteObject(maskBitmap);
-	}
-	DeleteObject(colorBitmap);
+	std::vector<std::uint8_t> combinedMask(static_cast<std::size_t>(maskStride * size * 2), 0x00U);
+	std::fill_n(combinedMask.begin(), static_cast<std::size_t>(maskStride * size), std::uint8_t{0xFFU});
+	const HBITMAP maskBitmap = CreateBitmap(size, size * 2, 1, 1, combinedMask.data());
+	if (maskBitmap == nullptr)
+		return nullptr;
+	ICONINFO iconInfo{};
+	iconInfo.fIcon = FALSE;
+	iconInfo.xHotspot = 0;
+	iconInfo.yHotspot = 0;
+	iconInfo.hbmMask = maskBitmap;
+	iconInfo.hbmColor = nullptr;
+	const HCURSOR cursor = reinterpret_cast<HCURSOR>(CreateIconIndirect(&iconInfo));
+	DeleteObject(maskBitmap);
 	return cursor;
+}
+
+struct RDSPremultipliedCursorImage
+{
+	int width = 0;
+	int height = 0;
+	int hotX = 0;
+	int hotY = 0;
+	std::vector<std::uint32_t> pixels;
+};
+
+bool CaptureCursorToPremultipliedImage(HCURSOR cursor, RDSPremultipliedCursorImage *out)
+{
+	if (cursor == nullptr || out == nullptr)
+		return false;
+	ICONINFO info{};
+	if (!GetIconInfo(cursor, &info))
+		return false;
+	int width = GetSystemMetrics(SM_CXCURSOR);
+	int height = GetSystemMetrics(SM_CYCURSOR);
+	if (width < 16 || width > 128)
+		width = 32;
+	if (height < 16 || height > 128)
+		height = 32;
+	if (info.hbmColor != nullptr)
+	{
+		BITMAP bmp{};
+		if (GetObjectW(info.hbmColor, sizeof(bmp), &bmp) == sizeof(bmp) && bmp.bmWidth > 0 && bmp.bmHeight > 0)
+		{
+			width = (std::min)(128, static_cast<int>(bmp.bmWidth));
+			height = (std::min)(128, static_cast<int>(std::abs(bmp.bmHeight)));
+		}
+	}
+	else if (info.hbmMask != nullptr)
+	{
+		BITMAP bmp{};
+		if (GetObjectW(info.hbmMask, sizeof(bmp), &bmp) == sizeof(bmp) && bmp.bmWidth > 0 && bmp.bmHeight >= 2)
+		{
+			width = (std::min)(128, static_cast<int>(bmp.bmWidth));
+			height = (std::min)(128, static_cast<int>(std::abs(bmp.bmHeight) / 2));
+		}
+	}
+	const int hotX = static_cast<int>(info.xHotspot);
+	const int hotY = static_cast<int>(info.yHotspot);
+	if (info.hbmMask != nullptr)
+		DeleteObject(info.hbmMask);
+	if (info.hbmColor != nullptr)
+		DeleteObject(info.hbmColor);
+
+	BITMAPINFO bi{};
+	bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+	bi.bmiHeader.biWidth = width;
+	bi.bmiHeader.biHeight = -height;
+	bi.bmiHeader.biPlanes = 1;
+	bi.bmiHeader.biBitCount = 32;
+	bi.bmiHeader.biCompression = BI_RGB;
+
+	const HDC screen = GetDC(nullptr);
+	if (screen == nullptr)
+		return false;
+	void *blackBits = nullptr;
+	void *whiteBits = nullptr;
+	const HBITMAP blackBmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &blackBits, nullptr, 0);
+	const HBITMAP whiteBmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &whiteBits, nullptr, 0);
+	const HDC blackDc = CreateCompatibleDC(screen);
+	const HDC whiteDc = CreateCompatibleDC(screen);
+	ReleaseDC(nullptr, screen);
+
+	bool ok = false;
+	if (blackBmp != nullptr && whiteBmp != nullptr && blackBits != nullptr && whiteBits != nullptr
+		&& blackDc != nullptr && whiteDc != nullptr)
+	{
+		const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+		auto *blackPx = static_cast<std::uint32_t *>(blackBits);
+		auto *whitePx = static_cast<std::uint32_t *>(whiteBits);
+		std::fill_n(blackPx, count, 0x00000000U);
+		std::fill_n(whitePx, count, 0x00FFFFFFU);
+
+		const HGDIOBJ oldBlack = SelectObject(blackDc, blackBmp);
+		const HGDIOBJ oldWhite = SelectObject(whiteDc, whiteBmp);
+		if (DrawIconEx(blackDc, 0, 0, cursor, width, height, 0, nullptr, DI_NORMAL)
+			&& DrawIconEx(whiteDc, 0, 0, cursor, width, height, 0, nullptr, DI_NORMAL))
+		{
+			GdiFlush();
+			out->width = width;
+			out->height = height;
+			out->hotX = hotX;
+			out->hotY = hotY;
+			out->pixels.resize(count);
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				const std::uint32_t b = blackPx[i];
+				const std::uint32_t w = whitePx[i];
+				const int br = static_cast<int>((b >> 16) & 0xFFU);
+				const int bg = static_cast<int>((b >> 8) & 0xFFU);
+				const int bb = static_cast<int>(b & 0xFFU);
+				const int wr = static_cast<int>((w >> 16) & 0xFFU);
+				const int wg = static_cast<int>((w >> 8) & 0xFFU);
+				const int wb = static_cast<int>(w & 0xFFU);
+				const int alphaR = (std::max)(0, (std::min)(255, 255 - (wr - br)));
+				const int alphaG = (std::max)(0, (std::min)(255, 255 - (wg - bg)));
+				const int alphaB = (std::max)(0, (std::min)(255, 255 - (wb - bb)));
+				const int alpha = (std::max)(alphaR, (std::max)(alphaG, alphaB));
+				if (alpha == 0)
+				{
+					out->pixels[i] = 0;
+				}
+				else
+				{
+					const int pr = (std::min)(br, alpha);
+					const int pg = (std::min)(bg, alpha);
+					const int pb = (std::min)(bb, alpha);
+					out->pixels[i] = (static_cast<std::uint32_t>(alpha) << 24)
+						| (static_cast<std::uint32_t>(pr) << 16)
+						| (static_cast<std::uint32_t>(pg) << 8)
+						| static_cast<std::uint32_t>(pb);
+				}
+			}
+			ok = true;
+		}
+		SelectObject(blackDc, oldBlack);
+		SelectObject(whiteDc, oldWhite);
+	}
+	if (blackDc != nullptr)
+		DeleteDC(blackDc);
+	if (whiteDc != nullptr)
+		DeleteDC(whiteDc);
+	if (blackBmp != nullptr)
+		DeleteObject(blackBmp);
+	if (whiteBmp != nullptr)
+		DeleteObject(whiteBmp);
+	return ok;
+}
+
+bool ProbeCaptureExcludedOverlaySupport()
+{
+	if (IsWindows10OrGreater() == FALSE)
+		return false;
+	const HINSTANCE instance = GetModuleHandleW(nullptr);
+	WNDCLASSEXW wc{};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = DefWindowProcW;
+	wc.hInstance = instance;
+	wc.lpszClassName = HOST_CURSOR_OVERLAY_CLASS;
+	RegisterClassExW(&wc);
+	const HWND probe = CreateWindowExW(
+		WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+		HOST_CURSOR_OVERLAY_CLASS,
+		L"",
+		WS_POPUP,
+		-32000, -32000, 1, 1,
+		nullptr, nullptr, instance, nullptr);
+	if (probe == nullptr)
+		return false;
+	const BOOL supported = SetWindowDisplayAffinity(probe, WDA_EXCLUDEFROMCAPTURE);
+	DestroyWindow(probe);
+	return supported != FALSE;
 }
 
 struct RDSCapturePacingProfile
@@ -203,17 +363,32 @@ RDSDisplayOptionOperation ClassifyHostCursor(HCURSOR active)
 		: RDSDisplayOptionOperation::HostCursorOtherDisplayOption;
 }
 
-RDSCapturePacingProfile PacingProfileForMode(RDSDisplayQualityMode mode)
+RDSCapturePacingProfile PacingProfileForMode(RDSDisplayQualityMode mode, bool modernCapture)
 {
+	if (modernCapture)
+	{
+		switch (mode)
+		{
+		case RDSDisplayQualityMode::Fast:
+			return {33, 50, 75, 115};
+		case RDSDisplayQualityMode::Balanced:
+			return {16, 24, 38, 60};
+		case RDSDisplayQualityMode::Crisp:
+		default:
+			// Keep Win10/11 Crisp mode at 8 ms base (~120 Hz cap) and never degrade below
+			// 33 ms (~30 fps) under burst load so 200 ms DWM window animations retain intermediate frames.
+			return {DEFAULT_CAPTURE_INTERVAL_MS, 12, 20, 33};
+		}
+	}
 	switch (mode)
 	{
 	case RDSDisplayQualityMode::Fast:
-		return {50, 75, 110, 160};
+		return {25, 40, 65, 100};
 	case RDSDisplayQualityMode::Balanced:
-		return {33, 50, 75, 115};
+		return {20, 33, 50, 80};
 	case RDSDisplayQualityMode::Crisp:
 	default:
-		return {DEFAULT_CAPTURE_INTERVAL_MS, 16, 28, 50};
+		return {20, 33, 50, 80};
 	}
 }
 
@@ -259,11 +434,37 @@ void ConfigureHighRefreshSessionProperties(IRDPSRAPISharingSession *session)
 	// Enable Windows 10/11 RDP8 full-screen AVC/H.264 hardware-accelerated graphics pipeline
 	// and preserve native DWM composition for smooth minimize/maximize window animations.
 	// Older Windows versions (e.g. Win7) safely ignore unsupported properties.
+	ApplySessionBoolProperty(properties.Get(), L"EnableHardwareMode", true);
 	ApplySessionBoolProperty(properties.Get(), L"EnableAvcCodecFullScreenMode", true);
 	ApplySessionIntProperty(properties.Get(), L"AvcHwEncodeMode", 1);
 	ApplySessionBoolProperty(properties.Get(), L"ForceScaleOptimization", true);
 	ApplySessionBoolProperty(properties.Get(), L"EnableOcclusionRemoval", true);
 	ApplySessionBoolProperty(properties.Get(), L"DisableDWMConfiguration", true);
+	ApplySessionBoolProperty(properties.Get(), L"EnableNetworkDetection", true);
+	ApplySessionIntProperty(properties.Get(), L"MaxCompressionLevel", 3);
+}
+
+void ConfigureLegacySessionProperties(IRDPSRAPISharingSession *session)
+{
+	if (session == nullptr)
+		return;
+	Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
+	if (FAILED(session->get_Properties(properties.GetAddressOf())) || !properties)
+		return;
+	// On Windows 7/8 (RDP 7.0/8.0):
+	// 1. PortProtocol = AF_INET (2) binds IPv4 only, skipping slow IPv6/Teredo/UPnP probing on Open().
+	// 2. DrvConAttach = false attaches the legacy mirror driver once per session instead of
+	//    repeatedly attaching/detaching (and black-flashing the host screen) on attendee changes.
+	// 3. NEVER disable DWM / Aero composition (neither EnableDesktopComposition=false nor
+	//    DwmEnableComposition(0)): tearing down Win7 Aero flashes the host monitor black,
+	//    triggers WM_DWMCOMPOSITIONCHANGED, forces browser/app redraws, and resets video surfaces.
+	constexpr long RDP_PORT_PROTOCOL_IPV4 = 2; // AF_INET
+	ApplySessionIntProperty(properties.Get(), L"PortProtocol", RDP_PORT_PROTOCOL_IPV4);
+	ApplySessionBoolProperty(properties.Get(), L"DrvConAttach", false);
+	ApplySessionBoolProperty(properties.Get(), L"ForceScaleOptimization", true);
+	ApplySessionBoolProperty(properties.Get(), L"EnableOcclusionRemoval", true);
+	if (IsWindows8OrGreater() != FALSE)
+		ApplySessionBoolProperty(properties.Get(), L"EnableHardwareMode", true);
 	ApplySessionIntProperty(properties.Get(), L"MaxCompressionLevel", 3);
 }
 
@@ -345,15 +546,287 @@ std::wstring DisplayDescription(const RDSDisplayInformation &display)
 }
 }
 
+class RDSHostCursorOverlay final
+{
+public:
+	RDSHostCursorOverlay()
+		: m_captureExcludedSupported(ProbeCaptureExcludedOverlaySupport())
+	{
+	}
+
+	~RDSHostCursorOverlay()
+	{
+		stop();
+	}
+
+	bool supportsCaptureExcluded() const
+	{
+		return m_captureExcludedSupported;
+	}
+
+	bool startMirror(const RDSPremultipliedCursorImage &image)
+	{
+		stop();
+		if (!m_captureExcludedSupported || image.width <= 0 || image.height <= 0 || image.pixels.empty())
+			return false;
+		m_image = image;
+		m_stop.store(false, std::memory_order_release);
+		m_ready.store(false, std::memory_order_release);
+		m_startedOk.store(false, std::memory_order_release);
+		m_physicalMouseTouched.store(false, std::memory_order_release);
+		try
+		{
+			m_worker = std::thread(&RDSHostCursorOverlay::runMirrorThread, this);
+		}
+		catch (const std::system_error &)
+		{
+			return false;
+		}
+		std::unique_lock<std::mutex> lock(m_mutex);
+		m_readyCv.wait_for(lock, std::chrono::milliseconds(500), [this]() { return m_ready.load(); });
+		if (!m_startedOk.load())
+		{
+			lock.unlock();
+			stop();
+			return false;
+		}
+		return true;
+	}
+
+	void startPhysicalMouseWatch()
+	{
+		stop();
+		m_stop.store(false, std::memory_order_release);
+		m_ready.store(false, std::memory_order_release);
+		m_startedOk.store(false, std::memory_order_release);
+		m_physicalMouseTouched.store(false, std::memory_order_release);
+		try
+		{
+			m_worker = std::thread(&RDSHostCursorOverlay::runRawMouseThread, this);
+		}
+		catch (const std::system_error &)
+		{
+			return;
+		}
+		std::unique_lock<std::mutex> lock(m_mutex);
+		m_readyCv.wait_for(lock, std::chrono::milliseconds(300), [this]() { return m_ready.load(); });
+	}
+
+	void stop()
+	{
+		m_stop.store(true, std::memory_order_release);
+		const DWORD tid = m_threadId.load(std::memory_order_acquire);
+		if (tid != 0)
+			PostThreadMessageW(tid, WM_QUIT, 0, 0);
+		if (m_worker.joinable())
+			m_worker.join();
+		m_threadId.store(0, std::memory_order_release);
+		m_physicalMouseTouched.store(false, std::memory_order_release);
+	}
+
+	bool consumePhysicalMouseTouched()
+	{
+		return m_physicalMouseTouched.exchange(false, std::memory_order_acq_rel);
+	}
+
+private:
+	static LRESULT CALLBACK rawMouseWndProc(HWND window, UINT message, WPARAM word, LPARAM param)
+	{
+		if (message == WM_NCCREATE)
+		{
+			const auto *cs = reinterpret_cast<const CREATESTRUCTW *>(param);
+			SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+			return TRUE;
+		}
+		auto *self = reinterpret_cast<RDSHostCursorOverlay *>(GetWindowLongPtrW(window, GWLP_USERDATA));
+		if (message == WM_INPUT && self != nullptr)
+		{
+			UINT size = sizeof(RAWINPUT);
+			RAWINPUT raw{};
+			if (GetRawInputData(reinterpret_cast<HRAWINPUT>(param), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1))
+			{
+				// Physical USB/PS2/touchpad mice always have a non-null hDevice handle;
+				// SendInput / rdpencom injected remote pointer events carry hDevice == nullptr.
+				// Require >= 4 px motion or a button click so VMware Tools / optical jitter never
+				// spuriously restores a double cursor mid-session.
+				const long motion = std::abs(raw.data.mouse.lLastX) + std::abs(raw.data.mouse.lLastY);
+				if (raw.header.dwType == RIM_TYPEMOUSE && raw.header.hDevice != nullptr
+					&& (motion >= 4L || raw.data.mouse.usButtonFlags != 0))
+				{
+					self->m_physicalMouseTouched.store(true, std::memory_order_release);
+				}
+			}
+			return 0;
+		}
+		return DefWindowProcW(window, message, word, param);
+	}
+
+	void runRawMouseThread()
+	{
+		m_threadId.store(GetCurrentThreadId(), std::memory_order_release);
+		const HINSTANCE instance = GetModuleHandleW(nullptr);
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = &RDSHostCursorOverlay::rawMouseWndProc;
+		wc.hInstance = instance;
+		wc.lpszClassName = HOST_RAWINPUT_CLASS;
+		RegisterClassExW(&wc);
+
+		const HWND window = CreateWindowExW(
+			0, HOST_RAWINPUT_CLASS, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+		bool ok = false;
+		if (window != nullptr)
+		{
+			RAWINPUTDEVICE device{};
+			device.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+			device.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+			device.dwFlags = RIDEV_INPUTSINK;
+			device.hwndTarget = window;
+			ok = RegisterRawInputDevices(&device, 1, sizeof(device)) != FALSE;
+		}
+		m_startedOk.store(ok, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_ready.store(true, std::memory_order_release);
+		}
+		m_readyCv.notify_all();
+		if (ok)
+		{
+			MSG msg{};
+			while (!m_stop.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
+			{
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+		}
+		if (window != nullptr)
+			DestroyWindow(window);
+		m_threadId.store(0, std::memory_order_release);
+	}
+
+	void runMirrorThread()
+	{
+		const RDSScopedDisplayDpi displayDpi;
+		m_threadId.store(GetCurrentThreadId(), std::memory_order_release);
+		const HINSTANCE instance = GetModuleHandleW(nullptr);
+		WNDCLASSEXW wc{};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = instance;
+		wc.lpszClassName = HOST_CURSOR_OVERLAY_CLASS;
+		RegisterClassExW(&wc);
+
+		POINT cursorPos{};
+		GetCursorPos(&cursorPos);
+		const HWND window = CreateWindowExW(
+			WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+			HOST_CURSOR_OVERLAY_CLASS,
+			L"",
+			WS_POPUP,
+			cursorPos.x - m_image.hotX,
+			cursorPos.y - m_image.hotY,
+			m_image.width,
+			m_image.height,
+			nullptr, nullptr, instance, nullptr);
+		bool ok = false;
+		if (window != nullptr && SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) != FALSE)
+		{
+			BITMAPINFO bi{};
+			bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+			bi.bmiHeader.biWidth = m_image.width;
+			bi.bmiHeader.biHeight = -m_image.height;
+			bi.bmiHeader.biPlanes = 1;
+			bi.bmiHeader.biBitCount = 32;
+			bi.bmiHeader.biCompression = BI_RGB;
+			const HDC screen = GetDC(nullptr);
+			void *dibBits = nullptr;
+			const HBITMAP dib = screen != nullptr
+				? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &dibBits, nullptr, 0) : nullptr;
+			const HDC memDc = screen != nullptr ? CreateCompatibleDC(screen) : nullptr;
+			if (dib != nullptr && dibBits != nullptr && memDc != nullptr)
+			{
+				std::memcpy(dibBits, m_image.pixels.data(), m_image.pixels.size() * sizeof(std::uint32_t));
+				const HGDIOBJ oldObj = SelectObject(memDc, dib);
+				POINT srcPt{0, 0};
+				POINT dstPt{cursorPos.x - m_image.hotX, cursorPos.y - m_image.hotY};
+				SIZE sz{m_image.width, m_image.height};
+				BLENDFUNCTION blend{};
+				blend.BlendOp = AC_SRC_OVER;
+				blend.SourceConstantAlpha = 255;
+				blend.AlphaFormat = AC_SRC_ALPHA;
+				if (UpdateLayeredWindow(window, screen, &dstPt, &sz, memDc, &srcPt, 0, &blend, ULW_ALPHA))
+				{
+					ShowWindow(window, SW_SHOWNOACTIVATE);
+					SetTimer(window, HOST_CURSOR_OVERLAY_TIMER_ID, 10U, nullptr);
+					ok = true;
+				}
+				SelectObject(memDc, oldObj);
+			}
+			if (memDc != nullptr)
+				DeleteDC(memDc);
+			if (dib != nullptr)
+				DeleteObject(dib);
+			if (screen != nullptr)
+				ReleaseDC(nullptr, screen);
+		}
+		m_startedOk.store(ok, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_ready.store(true, std::memory_order_release);
+		}
+		m_readyCv.notify_all();
+		if (ok)
+		{
+			POINT lastPos = cursorPos;
+			MSG msg{};
+			while (!m_stop.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
+			{
+				if (msg.message == WM_TIMER && msg.wParam == HOST_CURSOR_OVERLAY_TIMER_ID)
+				{
+					POINT pos{};
+					if (GetCursorPos(&pos) && (pos.x != lastPos.x || pos.y != lastPos.y))
+					{
+						lastPos = pos;
+						SetWindowPos(window, HWND_TOPMOST, pos.x - m_image.hotX, pos.y - m_image.hotY,
+							0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+					}
+					continue;
+				}
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+			KillTimer(window, HOST_CURSOR_OVERLAY_TIMER_ID);
+		}
+		if (window != nullptr)
+			DestroyWindow(window);
+		m_threadId.store(0, std::memory_order_release);
+	}
+
+	bool m_captureExcludedSupported = false;
+	RDSPremultipliedCursorImage m_image;
+	std::thread m_worker;
+	std::mutex m_mutex;
+	std::condition_variable m_readyCv;
+	std::atomic<DWORD> m_threadId{0};
+	std::atomic<bool> m_stop{false};
+	std::atomic<bool> m_ready{false};
+	std::atomic<bool> m_startedOk{false};
+	std::atomic<bool> m_physicalMouseTouched{false};
+};
+
 RDSSharingProbe::RDSSharingProbe()
 	: m_session()
 	, m_sharedDisplayDevice()
 	, m_isOpen(false)
+	, m_modernCapture(false)
 	, m_qualityMode(RDSDisplayQualityMode::Crisp)
+	, m_actualColorDepth(DEFAULT_HOST_COLOR_DEPTH)
+	, m_animationsSuppressed(false)
 	, m_minimumCaptureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
 	, m_captureIntervalMs(DEFAULT_CAPTURE_INTERVAL_MS)
 	, m_capturePacingSupported(true)
 	, m_lastCapturePressure()
+	, m_cursorOverlay(std::make_unique<RDSHostCursorOverlay>())
 {
 }
 
@@ -382,28 +855,119 @@ HRESULT RDSSharingProbe::open()
 		return S_OK;
 
 	const RDSScopedDisplayDpi displayDpi;
-	// Let legacy RDP Sharing open with the system defaults. Apply pacing later,
-	// when a viewer deliberately selects a mode or the send queue grows.
+	// Windows 10/11 supports 32-bit RDP8 GFX / AVC hardware encoding and FrameCaptureIntervalInMs.
+	// Windows 7/8 RdpEncom.dll has no H.264/AVC codec and sends 64x64 RLE+MPPC bitmap tiles:
+	// 24-bit gradients break RLE compression (3x-5x wire bloat -> 1-3 fps video & row-by-row tiling),
+	// whereas 16-bit RGB565 compresses dramatically smaller and draws at ~4 ms via 1:1 BitBlt when
+	// paired with viewer GPU/DWM scaling. Cascade 16 -> 24 -> OS default -> plain OS default.
 	const bool modernCapture = IsWindows10OrGreater() != FALSE;
+	m_modernCapture = modernCapture;
 	m_minimumCaptureIntervalMs = modernCapture ? DEFAULT_CAPTURE_INTERVAL_MS : LEGACY_CAPTURE_INTERVAL_MS;
 	m_captureIntervalMs = m_minimumCaptureIntervalMs;
 	m_capturePacingSupported = true;
+	m_capturePacingLastHr = S_OK;
+	m_legacyOpenAudit.clear();
+	long appliedLegacyDepth = 0;
+	HRESULT result = E_FAIL;
 	if (modernCapture)
 	{
 		(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
 		ConfigureHighRefreshSessionProperties(m_session.Get());
 		(void)ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
+		result = m_session->Open();
 	}
-	const HRESULT result = m_session->Open();
+	else
+	{
+		std::vector<long> candidates;
+		if (IsEnvFlagEnabled(L"RDS_LEGACY_24BPP"))
+			candidates = {LEGACY_OPT_IN_24BPP_COLOR_DEPTH, LEGACY_HOST_COLOR_DEPTH, 0, -1};
+		else if (IsEnvFlagEnabled(L"RDS_LEGACY_32BPP"))
+			candidates = {LEGACY_OPT_IN_32BPP_COLOR_DEPTH, LEGACY_OPT_IN_24BPP_COLOR_DEPTH, LEGACY_HOST_COLOR_DEPTH, 0, -1};
+		else if (IsEnvFlagEnabled(L"RDS_LEGACY_16BPP"))
+			candidates = {LEGACY_HOST_COLOR_DEPTH, 0, -1};
+		else
+			candidates = {LEGACY_HOST_COLOR_DEPTH, LEGACY_OPT_IN_24BPP_COLOR_DEPTH, 0, -1};
+
+		bool needReinit = false;
+		for (const long candidate : candidates)
+		{
+			if (needReinit)
+			{
+				m_session.Reset();
+				const HRESULT initHr = init();
+				if (FAILED(initHr))
+				{
+					result = initHr;
+					wchar_t buf[64] = {};
+					swprintf_s(buf, L"d%ld:init=0x%08lX;", candidate, static_cast<unsigned long>(initHr));
+					m_legacyOpenAudit += buf;
+					break;
+				}
+			}
+			if (candidate > 0)
+			{
+				const HRESULT putHr = m_session->put_ColorDepth(candidate);
+				if (FAILED(putHr))
+				{
+					wchar_t buf[64] = {};
+					swprintf_s(buf, L"d%ld:put=0x%08lX;", candidate, static_cast<unsigned long>(putHr));
+					m_legacyOpenAudit += buf;
+					needReinit = true;
+					continue;
+				}
+			}
+			if (candidate >= 0)
+				ConfigureLegacySessionProperties(m_session.Get());
+			const HRESULT openHr = m_session->Open();
+			{
+				wchar_t buf[64] = {};
+				swprintf_s(buf, L"d%ld:open=0x%08lX;", candidate, static_cast<unsigned long>(openHr));
+				m_legacyOpenAudit += buf;
+			}
+			result = openHr;
+			if (SUCCEEDED(openHr))
+			{
+				appliedLegacyDepth = candidate > 0 ? candidate : 0;
+				break;
+			}
+			needReinit = true;
+		}
+	}
 	if (SUCCEEDED(result))
 	{
 		m_isOpen = true;
-		// Keep Windows native minimize/maximize/open/close DWM animations enabled in Balanced and Crisp
-		// modes; only suppress animations when the viewer explicitly selects Fast (weak-network) mode.
-		if (m_qualityMode == RDSDisplayQualityMode::Fast)
-			suppressWindowAnimations();
-		if (modernCapture)
+		if (!m_priorityBoosted)
+		{
+			const HANDLE self = GetCurrentProcess();
+			const DWORD currentClass = GetPriorityClass(self);
+			if ((currentClass == NORMAL_PRIORITY_CLASS || currentClass == BELOW_NORMAL_PRIORITY_CLASS)
+				&& SetPriorityClass(self, ABOVE_NORMAL_PRIORITY_CLASS) != FALSE)
+			{
+				m_savedPriorityClass = currentClass;
+				m_priorityBoosted = true;
+			}
+		}
+		if (!modernCapture)
+		{
+			long currentDepth = 0;
+			// Never call put_ColorDepth() AFTER Open() on Win7/8: changing color depth post-Open
+			// forces a second mirror-driver reset flash right after Open().
+			if (SUCCEEDED(m_session->get_ColorDepth(&currentDepth)) && currentDepth > 0)
+				m_actualColorDepth = currentDepth;
+			else
+				m_actualColorDepth = appliedLegacyDepth > 0 ? appliedLegacyDepth : LEGACY_HOST_COLOR_DEPTH;
+			// Probe FrameCaptureIntervalInMs once honestly so host telemetry reports OS support truthfully.
+			(void)applyCaptureInterval(LEGACY_CAPTURE_INTERVAL_MS);
+			m_qualityMode = RDSDisplayQualityMode::Fast;
+		}
+		else
+		{
+			long currentDepth = 0;
+			m_actualColorDepth = (SUCCEEDED(m_session->get_ColorDepth(&currentDepth)) && currentDepth > 0)
+				? currentDepth : DEFAULT_HOST_COLOR_DEPTH;
+			m_qualityMode = RDSDisplayQualityMode::Crisp;
 			(void)applyCaptureInterval(DEFAULT_CAPTURE_INTERVAL_MS);
+		}
 	}
 	return result;
 }
@@ -580,6 +1144,13 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 								m_whiteboardChannel.setAccess(id, false);
 							}
 						}
+						if (m_audioChannel.isOpen())
+						{
+							if (controlLevel == CTRL_LEVEL_INTERACTIVE || controlLevel == CTRL_LEVEL_VIEW)
+								(void)m_audioChannel.setAccess(id, true);
+							else if (controlLevel == CTRL_LEVEL_NONE)
+								(void)m_audioChannel.setAccess(id, false);
+						}
 						if (m_displayOptionsChannel.isOpen())
 						{
 							if (controlLevel == CTRL_LEVEL_INTERACTIVE)
@@ -589,14 +1160,27 @@ HRESULT RDSSharingProbe::setAttendeeControlLevel(
 								m_displayOptionsAttendee = SUCCEEDED(m_displayOptionsChannel.setAccess(id, true))
 									? id : CONST_ATTENDEE_ID_HOST;
 								m_hasSentHostCursor = false;
+								if (!m_modernCapture && m_qualityMode != RDSDisplayQualityMode::Crisp && !m_animationsSuppressed)
+									suppressWindowAnimations();
 							}
-							else if (controlLevel == CTRL_LEVEL_VIEW && m_displayOptionsAttendee == id)
+							else if (controlLevel == CTRL_LEVEL_VIEW)
 							{
-								m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
-								m_hasSentHostCursor = false;
-								m_displayOptionsChannel.setAccess(id, false);
-								(void)setHostCursorHidden(false);
-								(void)setWallpaperHidden(false);
+								// Keep viewing display options & latency telemetry independent of keyboard/mouse control:
+								// - Newly streaming view-only attendees get display-options access if unassigned.
+								// - Releasing interactive control preserves quality/wallpaper/animations and only
+								//   restores the host physical cursor.
+								if (m_displayOptionsAttendee == CONST_ATTENDEE_ID_HOST)
+								{
+									m_displayOptionsAttendee = SUCCEEDED(m_displayOptionsChannel.setAccess(id, true))
+										? id : CONST_ATTENDEE_ID_HOST;
+									if (!m_modernCapture && m_qualityMode != RDSDisplayQualityMode::Crisp && !m_animationsSuppressed)
+										suppressWindowAnimations();
+								}
+								if (m_displayOptionsAttendee == id)
+								{
+									m_hasSentHostCursor = false;
+									(void)setHostCursorHidden(false);
+								}
 							}
 						}
 					}
@@ -724,14 +1308,16 @@ void RDSSharingProbe::resetWhiteboardAttendee()
 }
 
 HRESULT RDSSharingProbe::enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
-	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch)
+	RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch,
+	RDSRdpDisplayOptionsChannel::ReceiveTelemetry receiveTelemetry)
 {
 	if (!m_session)
 		return CO_E_NOTINITIALIZED;
 	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
 	const HRESULT result = m_session->get_VirtualChannelManager(manager.GetAddressOf());
 	return SUCCEEDED(result)
-		? m_displayOptionsChannel.open(m_session.Get(), manager.Get(), std::move(receive), std::move(receiveBatch))
+		? m_displayOptionsChannel.open(m_session.Get(), manager.Get(),
+			std::move(receive), std::move(receiveBatch), std::move(receiveTelemetry))
 		: result;
 }
 
@@ -739,6 +1325,13 @@ HRESULT RDSSharingProbe::sendDisplayOption(RDSDisplayOptionOperation operation)
 {
 	return m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST
 		? m_displayOptionsChannel.send(m_displayOptionsAttendee, operation)
+		: E_ACCESSDENIED;
+}
+
+HRESULT RDSSharingProbe::sendDisplayTelemetry(const RDSDisplayTelemetryMessage &message)
+{
+	return m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST
+		? m_displayOptionsChannel.sendTelemetry(m_displayOptionsAttendee, message)
 		: E_ACCESSDENIED;
 }
 
@@ -755,6 +1348,49 @@ bool RDSSharingProbe::isDisplayOptionsAttendee(long attendee) const
 	return attendee > CONST_ATTENDEE_ID_HOST && attendee == m_displayOptionsAttendee;
 }
 
+HRESULT RDSSharingProbe::enableAudio(RDSRdpAudioChannel::Receive receive)
+{
+	if (!m_session)
+		return CO_E_NOTINITIALIZED;
+	Microsoft::WRL::ComPtr<IRDPSRAPIVirtualChannelManager> manager;
+	const HRESULT result = m_session->get_VirtualChannelManager(manager.GetAddressOf());
+	return SUCCEEDED(result)
+		? m_audioChannel.open(m_session.Get(), manager.Get(), std::move(receive))
+		: result;
+}
+
+HRESULT RDSSharingProbe::sendAudioControl(long attendee, RDSAudioChannelMessageKind kind, std::wstring_view errorCode)
+{
+	return attendee > CONST_ATTENDEE_ID_HOST
+		? m_audioChannel.sendControl(attendee, kind, errorCode)
+		: E_INVALIDARG;
+}
+
+HRESULT RDSSharingProbe::sendAudioData(long attendee, const std::uint8_t *data, std::size_t length)
+{
+	return attendee > CONST_ATTENDEE_ID_HOST
+		? m_audioChannel.sendData(attendee, data, length)
+		: E_INVALIDARG;
+}
+
+bool RDSSharingProbe::isAudioChannelOpen() const
+{
+	return m_audioChannel.isOpen();
+}
+
+void RDSSharingProbe::disableAudio()
+{
+	m_audioChannel.close();
+}
+
+void RDSSharingProbe::onControlEnded()
+{
+	// Releasing/revoking keyboard-mouse control must NEVER reset the viewer's chosen quality mode,
+	// wallpaper setting, or Win7 animation suppression; only restore the host physical cursor.
+	m_hasSentHostCursor = false;
+	(void)setHostCursorHidden(false);
+}
+
 void RDSSharingProbe::resetDisplayOptionsAttendee()
 {
 	if (m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST && m_displayOptionsChannel.isOpen())
@@ -763,13 +1399,23 @@ void RDSSharingProbe::resetDisplayOptionsAttendee()
 	m_hasSentHostCursor = false;
 	(void)setHostCursorHidden(false);
 	(void)setWallpaperHidden(false);
-	if (setDisplayQualityMode(RDSDisplayQualityMode::Crisp) != S_OK)
-		restoreWindowAnimations();
+	if (m_modernCapture)
+	{
+		if (setDisplayQualityMode(RDSDisplayQualityMode::Crisp) != S_OK)
+			restoreWindowAnimations();
+	}
+	else
+	{
+		// Keep legacy sharing session warm without toggling SystemParametersInfoW mid-cooldown;
+		// restoreWindowAnimations() runs cleanly once when close() actually tears down the session.
+		m_qualityMode = RDSDisplayQualityMode::Fast;
+	}
 }
 
 void RDSSharingProbe::suppressWindowAnimations()
 {
-	// Update session memory only (flags=0) so user registry preferences are never modified.
+	// Update session memory only (flags=0, zero WM_SETTINGCHANGE broadcast and zero DWM
+	// composition teardown) so Win7/8/10/11 hosts never black-flash or force browser redraws.
 	if (!m_savedAnimationValid)
 	{
 		ANIMATIONINFO info{};
@@ -785,10 +1431,10 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
-	// Windows 10/11 DWM fade/zoom animations emit 10+ intermediate full-screen blended frames
-	// during window open/minimize; disabling client-area, menu, and full-window-drag effects
-	// in session memory cuts window-transition traffic dramatically.
-	if (!m_savedClientAreaAnimationValid)
+	// On Windows 10/11, DWM fade/zoom/shadow/smooth-scroll animations emit extra blended frames.
+	// On legacy Win7/8, skip SPI_SETCLIENTAREAANIMATION / SPI_SETDROPSHADOW / list/combo/tooltip
+	// flags because toggling shadows & client-area flags forces Explorer/browser frame repaints.
+	if (m_modernCapture && !m_savedClientAreaAnimationValid)
 	{
 		BOOL enabled = FALSE;
 		if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled != FALSE)
@@ -824,6 +1470,55 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
+	if (m_modernCapture && !m_savedDropShadowValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETDROPSHADOW, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETDROPSHADOW, 0, nullptr, 0))
+			{
+				m_savedDropShadow = enabled;
+				m_savedDropShadowValid = true;
+			}
+		}
+	}
+	if (m_modernCapture && !m_savedSmoothScrollingValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETLISTBOXSMOOTHSCROLLING, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETLISTBOXSMOOTHSCROLLING, 0, nullptr, 0))
+			{
+				m_savedSmoothScrolling = enabled;
+				m_savedSmoothScrollingValid = true;
+			}
+		}
+	}
+	if (m_modernCapture && !m_savedComboAnimationValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETCOMBOBOXANIMATION, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETCOMBOBOXANIMATION, 0, nullptr, 0))
+			{
+				m_savedComboAnimation = enabled;
+				m_savedComboAnimationValid = true;
+			}
+		}
+	}
+	if (m_modernCapture && !m_savedTooltipAnimationValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETTOOLTIPANIMATION, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETTOOLTIPANIMATION, 0, nullptr, 0))
+			{
+				m_savedTooltipAnimation = enabled;
+				m_savedTooltipAnimationValid = true;
+			}
+		}
+	}
+	m_animationsSuppressed = true;
 }
 
 HRESULT RDSSharingProbe::setWallpaperHidden(bool hidden)
@@ -909,9 +1604,22 @@ HRESULT RDSSharingProbe::setHostCursorHidden(bool hidden)
 	if (hidden)
 	{
 		EnsureHostCursorRestoreHooks();
+		// Capture the real system arrow BEFORE SetSystemCursor replaces system cursors so
+		// Win10 2004+/Win11 can display a capture-excluded local mirror cursor on the physical screen.
+		RDSPremultipliedCursorImage arrowImage;
+		bool mirrorStarted = false;
+		if (m_cursorOverlay && m_cursorOverlay->supportsCaptureExcluded()
+			&& CaptureCursorToPremultipliedImage(LoadCursorW(nullptr, IDC_ARROW), &arrowImage))
+		{
+			mirrorStarted = m_cursorOverlay->startMirror(arrowImage);
+		}
 		const HCURSOR baseBlank = CreateHostTransparentCursor();
 		if (baseBlank == nullptr)
+		{
+			if (m_cursorOverlay)
+				m_cursorOverlay->stop();
 			return HRESULT_FROM_WIN32(GetLastError());
+		}
 		bool anyReplaced = false;
 		for (const DWORD cursorId : HOST_SYSTEM_CURSOR_IDS)
 		{
@@ -926,13 +1634,23 @@ HRESULT RDSSharingProbe::setHostCursorHidden(bool hidden)
 		DestroyIcon(baseBlank);
 		if (!anyReplaced)
 		{
+			if (m_cursorOverlay)
+				m_cursorOverlay->stop();
 			SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 			return HRESULT_FROM_WIN32(GetLastError());
+		}
+		if (!mirrorStarted && m_cursorOverlay)
+		{
+			// On Win7/legacy hosts without WDA_EXCLUDEFROMCAPTURE, watch raw physical mouse input
+			// so touching the host's physical mouse immediately restores the real cursor.
+			m_cursorOverlay->startPhysicalMouseWatch();
 		}
 		m_hostCursorHidden = true;
 		g_hostSystemCursorsHidden.store(true, std::memory_order_release);
 		return S_OK;
 	}
+	if (m_cursorOverlay)
+		m_cursorOverlay->stop();
 	m_hostCursorHidden = false;
 	g_hostSystemCursorsHidden.store(false, std::memory_order_release);
 	return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)
@@ -945,11 +1663,17 @@ bool RDSSharingProbe::isHostCursorHidden() const
 	return m_hostCursorHidden;
 }
 
+bool RDSSharingProbe::supportsCaptureExcludedCursor() const
+{
+	return m_cursorOverlay && m_cursorOverlay->supportsCaptureExcluded();
+}
+
 HRESULT RDSSharingProbe::applyCaptureInterval(long intervalMs)
 {
 	if (!m_capturePacingSupported)
 		return S_FALSE;
 	const HRESULT result = ApplyFrameCaptureInterval(m_session.Get(), intervalMs);
+	m_capturePacingLastHr = result;
 	if (result == S_OK)
 		m_captureIntervalMs = intervalMs;
 	else if (m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS || result == S_FALSE
@@ -962,19 +1686,38 @@ HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
 {
 	if (m_isOpen && m_session)
 	{
-		const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode).baseMs);
-		if (intervalMs != m_captureIntervalMs)
+		if (m_modernCapture)
 		{
-			const HRESULT result = applyCaptureInterval(intervalMs);
-			if (result != S_OK)
-				return result;
+			const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode, true).baseMs);
+			if (intervalMs != m_captureIntervalMs)
+			{
+				const HRESULT result = applyCaptureInterval(intervalMs);
+				if (result != S_OK)
+					return result;
+			}
+			if (mode == RDSDisplayQualityMode::Fast)
+				suppressWindowAnimations();
+			else
+				restoreWindowAnimations();
 		}
-		if (mode == RDSDisplayQualityMode::Fast)
-			suppressWindowAnimations();
 		else
-			restoreWindowAnimations();
+		{
+			// On legacy Win7/8, NEVER call put_ColorDepth() after Open() and NEVER toggle
+			// SystemParametersInfoW repeatedly on quality cycling (keeps zero screen flicker).
+			// Keep the pre-Open color depth fixed, apply lightweight animation suppression once,
+			// and let ServerSessionController adjust KCP queue tightness per quality mode.
+			if (!m_animationsSuppressed)
+				suppressWindowAnimations();
+			if (m_capturePacingSupported)
+			{
+				const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode, false).baseMs);
+				if (intervalMs != m_captureIntervalMs)
+					(void)applyCaptureInterval(intervalMs);
+			}
+		}
 	}
 	m_qualityMode = mode;
+	m_capturePressureStreak = 0;
 	m_lastCapturePressure = {};
 	return S_OK;
 }
@@ -984,8 +1727,66 @@ RDSDisplayQualityMode RDSSharingProbe::displayQualityMode() const
 	return m_qualityMode;
 }
 
+RDSDisplayTelemetryMessage RDSSharingProbe::buildHostDisplayStatus() const
+{
+	RDSDisplayTelemetryMessage status;
+	status.operation = RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry;
+	status.modernCapture = m_modernCapture;
+	status.pacingSupported = m_capturePacingSupported;
+	status.colorDepth = m_actualColorDepth;
+	status.animationsSuppressed = m_animationsSuppressed;
+	status.qualityMode = static_cast<long>(m_qualityMode);
+	status.mirrorCursorSupported = supportsCaptureExcludedCursor();
+	return status;
+}
+
+HRESULT RDSSharingProbe::lastCapturePacingResult() const
+{
+	return m_capturePacingLastHr;
+}
+
 void RDSSharingProbe::restoreWindowAnimations()
 {
+	if (m_savedTooltipAnimationValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETTOOLTIPANIMATION,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedTooltipAnimation != FALSE ? 1U : 0U)),
+			0);
+		m_savedTooltipAnimationValid = false;
+		m_savedTooltipAnimation = FALSE;
+	}
+	if (m_savedComboAnimationValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETCOMBOBOXANIMATION,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedComboAnimation != FALSE ? 1U : 0U)),
+			0);
+		m_savedComboAnimationValid = false;
+		m_savedComboAnimation = FALSE;
+	}
+	if (m_savedSmoothScrollingValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETLISTBOXSMOOTHSCROLLING,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedSmoothScrolling != FALSE ? 1U : 0U)),
+			0);
+		m_savedSmoothScrollingValid = false;
+		m_savedSmoothScrolling = FALSE;
+	}
+	if (m_savedDropShadowValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETDROPSHADOW,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedDropShadow != FALSE ? 1U : 0U)),
+			0);
+		m_savedDropShadowValid = false;
+		m_savedDropShadow = FALSE;
+	}
 	if (m_savedMenuAnimationValid)
 	{
 		SystemParametersInfoW(
@@ -1018,6 +1819,7 @@ void RDSSharingProbe::restoreWindowAnimations()
 		m_savedAnimationValid = false;
 		m_savedAnimation = {};
 	}
+	m_animationsSuppressed = false;
 }
 
 void RDSSharingProbe::restoreDesktopEffects()
@@ -1034,14 +1836,28 @@ void RDSSharingProbe::close()
 	m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
 	m_hasSentHostCursor = false;
 	m_displayOptionsChannel.close();
+	m_audioChannel.close();
 	restoreDesktopEffects();
 	if (m_isOpen && m_session)
 		m_session->Close();
 	m_isOpen = false;
+	m_modernCapture = false;
 	m_qualityMode = RDSDisplayQualityMode::Crisp;
+	m_actualColorDepth = DEFAULT_HOST_COLOR_DEPTH;
+	m_animationsSuppressed = false;
 	m_minimumCaptureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
 	m_captureIntervalMs = DEFAULT_CAPTURE_INTERVAL_MS;
 	m_capturePacingSupported = true;
+	m_capturePacingLastHr = S_OK;
+	if (m_priorityBoosted)
+	{
+		const HANDLE self = GetCurrentProcess();
+		if (GetPriorityClass(self) == ABOVE_NORMAL_PRIORITY_CLASS && m_savedPriorityClass != 0)
+			(void)SetPriorityClass(self, m_savedPriorityClass);
+		m_savedPriorityClass = 0;
+		m_priorityBoosted = false;
+	}
+	m_capturePressureStreak = 0;
 	m_lastCapturePressure = {};
 	m_sharedDisplayDevice.clear();
 	m_session.Reset();
@@ -1052,12 +1868,14 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 	if (!m_isOpen || !m_capturePacingSupported)
 		return S_FALSE;
 	const bool crisp = m_qualityMode == RDSDisplayQualityMode::Crisp;
-	const bool legacyCapture = m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS;
-	const auto profile = PacingProfileForMode(legacyCapture && crisp ? RDSDisplayQualityMode::Balanced : m_qualityMode);
+	const bool legacyCapture = !m_modernCapture || m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS;
+	const auto profile = PacingProfileForMode(
+		legacyCapture && crisp ? RDSDisplayQualityMode::Balanced : m_qualityMode,
+		!legacyCapture);
 	const bool fastCapture = crisp && !legacyCapture;
-	const std::uint64_t moderateThreshold = fastCapture ? 200U : 110U;
-	const std::uint64_t heavyThreshold = fastCapture ? 360U : 240U;
-	const std::uint64_t severeThreshold = fastCapture ? 550U : 420U;
+	const std::uint64_t moderateThreshold = fastCapture ? 220U : 110U;
+	const std::uint64_t heavyThreshold = fastCapture ? 380U : 240U;
+	const std::uint64_t severeThreshold = fastCapture ? 580U : 420U;
 	long interval = profile.baseMs;
 	if (queuedMilliseconds >= severeThreshold)
 		interval = profile.severeMs;
@@ -1066,12 +1884,30 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 	else if (queuedMilliseconds >= moderateThreshold)
 		interval = profile.moderateMs;
 	const auto now = std::chrono::steady_clock::now();
-	if (interval >= m_captureIntervalMs)
-		m_lastCapturePressure = now;
-	if (interval == m_captureIntervalMs
-		|| (interval < m_captureIntervalMs && now - m_lastCapturePressure < std::chrono::milliseconds(200)))
+	if (interval > m_captureIntervalMs)
 	{
+		// In Win10/11 Crisp mode, debounce non-severe upward pacing steps by 2 ticks (~50 ms)
+		// so a short 200 ms DWM minimize/restore burst is not throttled mid-animation.
+		if (fastCapture && queuedMilliseconds < severeThreshold && ++m_capturePressureStreak < 2U)
+			return S_FALSE;
+		m_lastCapturePressure = now;
+	}
+	else if (interval == m_captureIntervalMs)
+	{
+		if (interval > profile.baseMs)
+			m_lastCapturePressure = now;
+		else
+			m_capturePressureStreak = 0;
 		return S_FALSE;
+	}
+	else
+	{
+		m_capturePressureStreak = 0;
+		const auto recoverDelay = fastCapture
+			? std::chrono::milliseconds(120)
+			: std::chrono::milliseconds(200);
+		if (now - m_lastCapturePressure < recoverDelay)
+			return S_FALSE;
 	}
 
 	return applyCaptureInterval(interval);
@@ -1081,6 +1917,13 @@ void RDSSharingProbe::syncHostCursorShape()
 {
 	if (!m_isOpen || m_displayOptionsAttendee <= CONST_ATTENDEE_ID_HOST || !m_displayOptionsChannel.isOpen())
 		return;
+	if (m_hostCursorHidden && m_cursorOverlay && m_cursorOverlay->consumePhysicalMouseTouched())
+	{
+		(void)setHostCursorHidden(false);
+		(void)m_displayOptionsChannel.send(
+			m_displayOptionsAttendee,
+			RDSDisplayOptionOperation::ShowHostCursorDisplayOption);
+	}
 	CURSORINFO cursor{sizeof(cursor)};
 	if (!GetCursorInfo(&cursor))
 		return;

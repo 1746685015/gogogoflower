@@ -758,6 +758,29 @@ bool TestClockSkewLeaseAndExactOffsetStream()
 		return false;
 	}
 
+	// A single large RDP update must traverse KCP's bounded queue in order.
+	std::vector<std::uint8_t> graphicsUpdate(384U * 1024U);
+	for (std::size_t index = 0; index < graphicsUpdate.size(); ++index)
+		graphicsUpdate[index] = static_cast<std::uint8_t>(index ^ (index >> 11) ^ (index >> 18));
+	Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> graphicsBuffer;
+	const auto graphicsSize = static_cast<long>(graphicsUpdate.size());
+	BYTE *graphicsStorage = nullptr;
+	if (FAILED(stream->AllocBuffer(graphicsSize, graphicsBuffer.GetAddressOf()))
+		|| FAILED(graphicsBuffer->get_Storage(&graphicsStorage)) || graphicsStorage == nullptr)
+	{
+		return false;
+	}
+	std::copy(graphicsUpdate.begin(), graphicsUpdate.end(), graphicsStorage);
+	if (FAILED(graphicsBuffer->put_Flags(remote::RDS_TRANSPORT_BUFFER_FLAG_EXACT_OFFSET))
+		|| FAILED(graphicsBuffer->put_PayloadOffset(0))
+		|| FAILED(graphicsBuffer->put_PayloadSize(graphicsSize))
+		|| FAILED(stream->WriteBuffer(graphicsBuffer.Get()))
+		|| !ReceiveExact(&client, graphicsUpdate))
+	{
+		stream->shutdown();
+		return false;
+	}
+
 	stream->shutdown();
 	return true;
 }

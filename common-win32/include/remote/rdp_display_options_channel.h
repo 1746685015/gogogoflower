@@ -58,25 +58,52 @@ struct RDSRdpBatchMessage
 	std::wstring command;
 };
 
+enum class RDSDisplayTelemetryOperation
+{
+	HostStatusDisplayTelemetry = 0,
+	LatencyProbeDisplayTelemetry,
+	LatencyReplyDisplayTelemetry,
+	ReceiveFolderDisplayTelemetry
+};
+
+struct RDSDisplayTelemetryMessage
+{
+	RDSDisplayTelemetryOperation operation = RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry;
+	std::uint64_t sequence = 0;
+	std::uint64_t hostQueueMs = 0;
+	std::uint64_t hostPendingKb = 0;
+	long colorDepth = 32;
+	long qualityMode = 2;
+	bool modernCapture = false;
+	bool pacingSupported = false;
+	bool animationsSuppressed = false;
+	bool mirrorCursorSupported = false;
+	std::wstring text;
+};
+
 bool EncodeDisplayOptionMessage(RDSDisplayOptionOperation operation, std::wstring *encoded);
 bool DecodeDisplayOptionMessage(std::wstring_view encoded, RDSDisplayOptionOperation *operation);
 bool EncodeRdpBatchMessage(const RDSRdpBatchMessage &message, std::wstring *encoded);
 bool DecodeRdpBatchMessage(std::wstring_view encoded, RDSRdpBatchMessage *message);
+bool EncodeDisplayTelemetryMessage(const RDSDisplayTelemetryMessage &message, std::wstring *encoded);
+bool DecodeDisplayTelemetryMessage(std::wstring_view encoded, RDSDisplayTelemetryMessage *message);
 
 class RDSRdpDisplayOptionsChannel
 {
 public:
 	using Receive = std::function<void(long, RDSDisplayOptionOperation)>;
 	using ReceiveBatch = std::function<void(long, RDSRdpBatchMessage)>;
+	using ReceiveTelemetry = std::function<void(long, RDSDisplayTelemetryMessage)>;
 
 	RDSRdpDisplayOptionsChannel() = default;
 	~RDSRdpDisplayOptionsChannel();
 
 	HRESULT open(IUnknown *owner, IRDPSRAPIVirtualChannelManager *manager, Receive receive,
-		ReceiveBatch receiveBatch = {});
+		ReceiveBatch receiveBatch = {}, ReceiveTelemetry receiveTelemetry = {});
 	HRESULT setAccess(long attendee, bool allowed);
 	HRESULT send(long attendee, RDSDisplayOptionOperation operation);
 	HRESULT sendBatch(long attendee, const RDSRdpBatchMessage &message);
+	HRESULT sendTelemetry(long attendee, const RDSDisplayTelemetryMessage &message);
 	bool isOpen() const;
 	void close();
 

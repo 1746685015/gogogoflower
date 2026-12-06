@@ -35,8 +35,10 @@
 #include "remote/key_exchange.h"
 #include "remote/kcp_udp_session.h"
 #include "remote/loopback_bridge.h"
+#include "remote/rdp_audio_channel.h"
 #include "remote/rdp_transport_stream.h"
 #include "remote/relay_app_controller.h"
+#include "remote/remote_audio_engine.h"
 #include "remote/whiteboard_overlay.h"
 #include "remote/transport_readiness.h"
 
@@ -49,6 +51,8 @@ public:
 	virtual ~RDSServerSessionController() override;
 	bool hasActiveSessions() const;
 	virtual bool canRevokeControl() const override;
+	virtual std::size_t activeParticipantCount() const override;
+	bool requireControlApproval() const { return m_requireControlApproval; }
 	virtual unsigned int authLockoutRemainingSeconds() const override;
 	virtual bool hasAuthenticatedDeviceSession() const override;
 	virtual bool isTemporaryAccessConsumed() const override;
@@ -58,6 +62,7 @@ public:
 	virtual void setDeviceAccess(const RDSSha256Digest &binding, const std::wstring &) override;
 	virtual void setDeviceAccessPolicy(
 		bool persistent, std::chrono::steady_clock::time_point expiresAt) override;
+	virtual void setRequireControlApproval(bool requireApproval) override;
 	virtual HRESULT onPaired(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
@@ -94,6 +99,7 @@ public:
 	virtual HRESULT updateControlLease(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
+	virtual void drainPendingAudio() override;
 	HRESULT withRemoteInputPaused(const std::function<HRESULT()> &action);
 	virtual bool supportsCommandSubmission() const override;
 	virtual HRESULT submitCommand(
@@ -122,9 +128,11 @@ private:
 		std::wstring authorizedFileRoot;
 		std::vector<std::wstring> authorizedWriteFolders;
 		bool fileApprovalPending;
+		bool fileRequireHostAuth = true;
 		bool controlPending;
 		bool deviceAccess = false;
 		bool fileOnly = false;
+		bool terminalOnly = false;
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
@@ -144,6 +152,7 @@ private:
 		bool loopback = false;
 		bool deviceAccess = false;
 		bool fileOnly = false;
+		bool terminalOnly = false;
 		bool authFailureRecorded = false;
 		std::chrono::steady_clock::time_point expires;
 	};
@@ -170,10 +179,15 @@ private:
 		std::chrono::steady_clock::time_point expires;
 		HWND window = nullptr;
 		bool cancelled = false;
+		bool timedOut = false;
+		int lastDisplayedSeconds = -1;
 	};
 	HRESULT ensureSharingOpen(bool directRequested);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
+	void receiveDisplayTelemetry(long sender, RDSDisplayTelemetryMessage message);
+	void sendHostDisplayStatus();
+	void applyLegacyQueueTargets();
 	void receiveRdpBatch(long sender, RDSRdpBatchMessage request);
 	bool canSubmitRdpBatch(const RDSRelaySessionId &sessionId, std::uint64_t controlGeneration) const;
 	void discardPendingRdpBatch();
@@ -202,6 +216,11 @@ private:
 	HRESULT completeKeyExchange(
 		RDSRelayConnection *connection,
 		const RDSRelaySessionId &sessionId,
+		std::wstring *status);
+	HRESULT activateTerminalOnlyParticipant(
+		RDSRelayConnection *connection,
+		const RDSRelaySessionId &sessionId,
+		bool degraded,
 		std::wstring *status);
 	bool canAcceptDeviceAccessNow(
 		std::chrono::steady_clock::time_point now,
@@ -238,6 +257,8 @@ private:
 	bool confirmLocalAction(const wchar_t *prompt, const wchar_t *title, UINT flags);
 	HRESULT chooseFileRecipient(RDSRelaySessionId *recipient, std::wstring *status);
 	HRESULT stopRecording();
+	void receiveAudio(long sender, const RDSAudioChannelMessage &message);
+	void stopRemoteAudioCapture();
 	const wchar_t *recordTaskRequest(const RDSRelaySessionId &sessionId, std::uint64_t requestId);
 	void runCommandTask(
 		RDSRelaySessionId sessionId,
@@ -249,15 +270,21 @@ private:
 		std::uint32_t timeoutSeconds);
 
 	HWND m_sessionHost;
+	HWND m_audioWakeWindow = nullptr;
 	RDSRelayConnection *m_connection;
 	RDSSha256Digest m_deviceAccessBinding;
 	RDSDeviceAuthLockout m_deviceAuthLockout;
 	bool m_deviceAccessPersistent = true;
+	bool m_requireControlApproval = false;
 	std::chrono::steady_clock::time_point m_deviceAccessExpiresAt{};
 	bool m_temporaryAccessConsumed = false;
 	bool m_didAuthenticateDeviceSession = false;
 	RDSSharingProbe m_sharing;
 	RDSWhiteboardOverlay m_whiteboard;
+	RDSAudioLoopbackCapturer m_audioCapturer;
+	std::map<long, unsigned int> m_audioAttendees;
+	std::vector<std::uint8_t> m_pendingAudioPacket;
+	std::atomic<bool> m_audioWakePosted{false};
 	RECT m_whiteboardBounds{};
 	RDSRelaySessionId m_whiteboardSessionId{};
 	std::map<RDSRelaySessionId, RDSServerParticipant> m_participants;
@@ -265,9 +292,11 @@ private:
 	std::map<RDSRelaySessionId, RDSPendingSecureSession> m_pendingSecureSessions;
 	std::map<RDSRelaySessionId, RDSPendingTransport> m_pendingTransports;
 	std::map<RDSRelaySessionId, std::chrono::steady_clock::time_point> m_recoveringSessions;
-	RDSRelaySessionId m_controllerSessionId;
+	RDSRelaySessionId m_controllerSessionId{};
+	RDSRelaySessionId m_displayOptionsSessionId{};
 	std::chrono::seconds m_controlLeaseDuration;
 	std::chrono::steady_clock::time_point m_controlLeaseExpires;
+	std::chrono::steady_clock::time_point m_sharingIdleCloseDeadline{};
 	std::uint64_t m_controlGeneration = 0;
 	bool m_remoteInputPaused = false;
 	RDSCommandTaskRunner m_commandRunner;

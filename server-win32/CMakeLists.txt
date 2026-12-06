@@ -1,5 +1,4 @@
 add_library(remote_rdp_host STATIC
-	src/recording/screen_recorder.cpp
 	src/recording/screen_recorder.h
 	src/rdp/rdp_sharing_probe.cpp
 	src/rdp/rdp_sharing_probe.h

@@ -13,10 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace remote
 {
+constexpr std::string_view TERMINAL_ONLY_READY_TAG = "RDS_TERM_ONLY_V1";
+constexpr std::string_view RDP_DEGRADED_TERM_TAG = "RDS_RDP_DEGRADED_V1";
 constexpr std::size_t TASK_SHA256_SIZE = 32;
 constexpr std::size_t TASK_MAXIMUM_COMMAND_BYTES = 4096;
 constexpr std::size_t TASK_MAXIMUM_TEXT_BYTES = 16U * 1024U;

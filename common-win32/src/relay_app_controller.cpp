@@ -17,6 +17,24 @@ bool IRDSRelayApplicationController::canRevokeControl() const
 	return false;
 }
 
+void IRDSRelayApplicationController::setFileRequireHostAuth(bool)
+{
+}
+
+void IRDSRelayApplicationController::setTerminalOnlyMode(bool)
+{
+}
+
+bool IRDSRelayApplicationController::isTerminalOnlyMode() const
+{
+	return false;
+}
+
+bool IRDSRelayApplicationController::isRdpDegradedFallback() const
+{
+	return false;
+}
+
 bool IRDSRelayApplicationController::supportsManagedFiles() const
 {
 	return false;
@@ -67,9 +85,55 @@ bool IRDSRelayApplicationController::isDotCursorEnabled() const
 	return cursorMode() != RDSViewerCursorMode::StandardCursorMode;
 }
 
+RDSViewerScaleMode IRDSRelayApplicationController::scaleMode() const
+{
+	return RDSViewerScaleMode::SmartFillScaleMode;
+}
+
+bool IRDSRelayApplicationController::isTerminalPending() const
+{
+	return false;
+}
+
+bool IRDSRelayApplicationController::isTerminalReady() const
+{
+	return false;
+}
+
+RDSTerminalState IRDSRelayApplicationController::terminalState() const
+{
+	return RDSTerminalState::IdleTerminalState;
+}
+
+RDSViewerBanner IRDSRelayApplicationController::viewerBanner() const
+{
+	const std::wstring text = hostApprovalBannerText();
+	if (text.empty())
+		return {};
+	return {RDSBannerTone::AmberBannerTone, text};
+}
+
+std::wstring IRDSRelayApplicationController::hostApprovalBannerText() const
+{
+	return {};
+}
+
+void IRDSRelayApplicationController::setViewerWindowActive(bool)
+{
+}
+
 void IRDSRelayApplicationController::setDeviceAccessPolicy(
 	bool, std::chrono::steady_clock::time_point)
 {
+}
+
+void IRDSRelayApplicationController::setRequireControlApproval(bool)
+{
+}
+
+std::size_t IRDSRelayApplicationController::activeParticipantCount() const
+{
+	return 0;
 }
 
 unsigned int IRDSRelayApplicationController::authLockoutRemainingSeconds() const

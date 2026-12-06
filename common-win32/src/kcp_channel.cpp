@@ -90,6 +90,7 @@ public:
 	RDSKcpChannelResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
+	void setAdvertisedReceiveWindowLimit(std::optional<std::uint32_t> maximumFreeSegments);
 	bool takeOutputPacket(std::vector<std::uint8_t> *packet);
 	std::size_t pendingOutputPacketCount() const;
 	RDSKcpMetrics metrics() const;
@@ -468,6 +469,13 @@ bool RDSKcpChannel::RDSKcpChannelData::shouldFlushNow(
 		&& m_adapter.shouldFlushNow(currentMilliseconds);
 }
 
+void RDSKcpChannel::RDSKcpChannelData::setAdvertisedReceiveWindowLimit(
+	std::optional<std::uint32_t> maximumFreeSegments)
+{
+	if (m_state == RDSKcpChannelState::ActiveKcpChannelState)
+		m_adapter.setAdvertisedReceiveWindowLimit(maximumFreeSegments);
+}
+
 bool RDSKcpChannel::RDSKcpChannelData::takeOutputPacket(
 	std::vector<std::uint8_t> *packet)
 {
@@ -597,6 +605,12 @@ bool RDSKcpChannel::shouldFlushNow(
 	std::uint32_t currentMilliseconds) const
 {
 	return m_data->shouldFlushNow(currentMilliseconds);
+}
+
+void RDSKcpChannel::setAdvertisedReceiveWindowLimit(
+	std::optional<std::uint32_t> maximumFreeSegments)
+{
+	m_data->setAdvertisedReceiveWindowLimit(maximumFreeSegments);
 }
 
 bool RDSKcpChannel::takeOutputPacket(std::vector<std::uint8_t> *packet)

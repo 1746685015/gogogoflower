@@ -452,6 +452,251 @@ bool TestTinyMouseMovesNeverStallBehindMssCwnd()
 
 } // namespace
 
+bool TestZeroWindowFastRecovery()
+{
+	const auto success = remote::RDSKcpAdapterResult::SuccessKcpAdapterResult;
+	remote::RDSKcpConfiguration config;
+	config.receiveWindow = 128;
+	config.sendWindow = 192;
+	remote::RDSKcpAdapter sender(46U, config);
+	remote::RDSKcpAdapter receiver(46U, config);
+
+	// Fill receiver's entire 128-segment receive queue without draining so receiver advertises rmt_wnd == 0.
+	const std::vector<std::uint8_t> block(16U * 1024U, 0x5A);
+	std::uint32_t now = 0U;
+	for (int round = 0; round < 64; ++round)
+	{
+		(void)sender.write(block.data(), block.size());
+		if (sender.flush(now) != success)
+			return false;
+		std::vector<std::uint8_t> packet;
+		while (sender.takeOutputDatagram(&packet))
+		{
+			if (receiver.inputDatagram(packet.data(), packet.size(), now + 2U) != success)
+				return false;
+		}
+		if (receiver.flush(now + 2U) != success)
+			return false;
+		while (receiver.takeOutputDatagram(&packet))
+		{
+			if (sender.inputDatagram(packet.data(), packet.size(), now + 4U) != success)
+				return false;
+		}
+		now += 10U;
+		if (sender.metrics().remoteWindow == 0)
+			break;
+	}
+	if (sender.metrics().remoteWindow != 0)
+		return false;
+
+	// Verify sender zero-window probe triggers within <= 150 ms instead of KCP's default 5000 ms stall.
+	if (sender.update(now) != success)
+		return false;
+	const std::uint32_t nextAt = sender.nextUpdateTime(now);
+	if (nextAt - now > 150U)
+		return false;
+	std::vector<std::uint8_t> probePacket;
+	while (sender.takeOutputDatagram(&probePacket))
+	{
+	}
+	if (sender.update(now + 150U) != success)
+		return false;
+	if (!sender.takeOutputDatagram(&probePacket))
+		return false;
+
+	// Drain receiver past half window and verify receiver immediately wants to flush IKCP_CMD_WINS.
+	std::vector<std::uint8_t> sink(64U * 1024U);
+	std::size_t drained = 0;
+	for (int step = 0; step < 64; ++step)
+	{
+		std::size_t bytes = 0;
+		const auto res = receiver.read(sink.data(), sink.size(), &bytes);
+		if (res == remote::RDSKcpAdapterResult::NoDataKcpAdapterResult)
+			break;
+		if (res != success)
+			return false;
+		drained += bytes;
+	}
+	if (drained == 0 || !receiver.shouldFlushNow(now + 160U))
+		return false;
+	if (receiver.flush(now + 160U) != success)
+		return false;
+	std::vector<std::uint8_t> winsPacket;
+	bool deliveredWins = false;
+	while (receiver.takeOutputDatagram(&winsPacket))
+	{
+		if (sender.inputDatagram(winsPacket.data(), winsPacket.size(), now + 162U) != success)
+			return false;
+		deliveredWins = true;
+	}
+	return deliveredWins && sender.metrics().remoteWindow > 0;
+}
+
+bool TestConsumerAdvertisedWindowBackpressureAndReopen()
+{
+	const auto success = remote::RDSKcpAdapterResult::SuccessKcpAdapterResult;
+	remote::RDSKcpConfiguration config;
+	config.receiveWindow = 128;
+	config.sendWindow = 192;
+	remote::RDSKcpAdapter sender(47U, config);
+	remote::RDSKcpAdapter receiver(47U, config);
+
+	// Establish connection with one small packet first.
+	const std::vector<std::uint8_t> chunk(4U * 1024U, 0x3C);
+	if (sender.write(chunk.data(), chunk.size()) != success || sender.flush(0U) != success)
+		return false;
+	std::vector<std::uint8_t> packet;
+	while (sender.takeOutputDatagram(&packet))
+	{
+		if (receiver.inputDatagram(packet.data(), packet.size(), 20U) != success)
+			return false;
+	}
+
+	// Simulate viewer receive queue hitting full capacity while KCP rcv_queue is nearly empty:
+	// receiver advertises 0 free segments so sender stops before piling 145 KB into rcv_queue.
+	receiver.setAdvertisedReceiveWindowLimit(0U);
+	if (receiver.flush(20U) != success)
+		return false;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), 40U) != success)
+			return false;
+	}
+	if (sender.metrics().remoteWindow != 0)
+		return false;
+
+	// Verify already-in-flight packets still get accepted while advertised window is capped at 0.
+	std::vector<std::uint8_t> drainBuf(16U * 1024U);
+	std::size_t readNow = 0;
+	std::size_t totalRead = 0;
+	while (receiver.read(drainBuf.data(), drainBuf.size(), &readNow) == success)
+		totalRead += readNow;
+	if (totalRead != chunk.size())
+		return false;
+
+	// The first free slot must restart a stopped sender without waiting for its window probe.
+	receiver.setAdvertisedReceiveWindowLimit(1U);
+	if (!receiver.shouldFlushNow(42U) || receiver.flush(42U) != success)
+		return false;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), 45U) != success)
+			return false;
+	}
+	if (sender.metrics().remoteWindow != 1U)
+		return false;
+	receiver.setAdvertisedReceiveWindowLimit(1U);
+	if (receiver.shouldFlushNow(46U))
+		return false;
+
+	// Partially draining the consumer queue (16 free segments) must immediately trigger IKCP_CMD_WINS.
+	receiver.setAdvertisedReceiveWindowLimit(16U);
+	if (!receiver.shouldFlushNow(50U) || receiver.flush(50U) != success)
+		return false;
+	bool sawPartialWins = false;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), 70U) != success)
+			return false;
+		sawPartialWins = true;
+	}
+	if (!sawPartialWins || sender.metrics().remoteWindow != 16U)
+		return false;
+
+	// A second drain can add useful credit without reaching half the window.
+	receiver.setAdvertisedReceiveWindowLimit(24U);
+	if (!receiver.shouldFlushNow(65U) || receiver.flush(65U) != success)
+		return false;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), 85U) != success)
+			return false;
+	}
+	if (sender.metrics().remoteWindow != 24U)
+		return false;
+
+	// Clearing the limit must proactively reopen back to full 128-segment receive window.
+	receiver.setAdvertisedReceiveWindowLimit(std::nullopt);
+	if (!receiver.shouldFlushNow(90U) || receiver.flush(90U) != success)
+		return false;
+	bool sawFullWins = false;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), 110U) != success)
+			return false;
+		sawFullWins = true;
+	}
+	return sawFullWins && sender.metrics().remoteWindow == 128U;
+}
+
+bool TestLowWindowProactiveReopenWithoutZeroWindow()
+{
+	const auto success = remote::RDSKcpAdapterResult::SuccessKcpAdapterResult;
+	remote::RDSKcpConfiguration config;
+	config.receiveWindow = 128;
+	config.sendWindow = 192;
+	remote::RDSKcpAdapter sender(48U, config);
+	remote::RDSKcpAdapter receiver(48U, config);
+
+	// Fill receiver's queue to ~100 segments (unused <= 32, but NOT zero) so ikcp_recv's
+	// built-in zero-window recover flag will NOT fire; only our sticky low-window detector can.
+	const std::vector<std::uint8_t> block(12U * 1024U, 0x7E);
+	std::uint32_t now = 0U;
+	for (int round = 0; round < 32; ++round)
+	{
+		(void)sender.write(block.data(), block.size());
+		if (sender.flush(now) != success)
+			return false;
+		std::vector<std::uint8_t> packet;
+		while (sender.takeOutputDatagram(&packet))
+		{
+			if (receiver.inputDatagram(packet.data(), packet.size(), now + 2U) != success)
+				return false;
+		}
+		if (receiver.flush(now + 2U) != success)
+			return false;
+		while (receiver.takeOutputDatagram(&packet))
+		{
+			if (sender.inputDatagram(packet.data(), packet.size(), now + 4U) != success)
+				return false;
+		}
+		now += 10U;
+		if (sender.metrics().remoteWindow > 0 && sender.metrics().remoteWindow <= 32U)
+			break;
+	}
+	const auto lowWindow = sender.metrics().remoteWindow;
+	if (lowWindow == 0 || lowWindow > 32U)
+		return false;
+
+	// Drain one segment at a time. Advertise useful new credit before half of the window has drained.
+	std::vector<std::uint8_t> sink(4096U);
+	bool triggeredReopen = false;
+	for (int step = 0; step < 96; ++step)
+	{
+		std::size_t bytes = 0;
+		const auto res = receiver.read(sink.data(), sink.size(), &bytes);
+		if (res == remote::RDSKcpAdapterResult::NoDataKcpAdapterResult)
+			break;
+		if (res != success)
+			return false;
+		if (receiver.shouldFlushNow(now + 20U))
+		{
+			triggeredReopen = true;
+			break;
+		}
+	}
+	if (!triggeredReopen || receiver.flush(now + 20U) != success)
+		return false;
+	std::vector<std::uint8_t> packet;
+	while (receiver.takeOutputDatagram(&packet))
+	{
+		if (sender.inputDatagram(packet.data(), packet.size(), now + 22U) != success)
+			return false;
+	}
+	const auto reopenedWindow = sender.metrics().remoteWindow;
+	return reopenedWindow >= lowWindow + 8U && reopenedWindow < 64U;
+}
+
 int main()
 {
 	if (!TestLossyByteStream())
@@ -502,6 +747,21 @@ int main()
 	if (!TestTinyMouseMovesNeverStallBehindMssCwnd())
 	{
 		std::cerr << "KCP tiny mouse-move interactive flow test failed.\n";
+		return 1;
+	}
+	if (!TestZeroWindowFastRecovery())
+	{
+		std::cerr << "KCP zero-window fast recovery test failed.\n";
+		return 1;
+	}
+	if (!TestConsumerAdvertisedWindowBackpressureAndReopen())
+	{
+		std::cerr << "KCP consumer advertised receive-window backpressure test failed.\n";
+		return 1;
+	}
+	if (!TestLowWindowProactiveReopenWithoutZeroWindow())
+	{
+		std::cerr << "KCP low-window proactive reopen test failed.\n";
 		return 1;
 	}
 

@@ -258,6 +258,13 @@ target_compile_options(remote_files_panel_tests PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(remote_files_panel_tests PRIVATE remote_ui)
 add_test(NAME remote_files_panel_tests COMMAND remote_files_panel_tests)
 
+add_executable(remote_audio_tests
+	tests/protocol/remote_audio_tests.cpp
+)
+target_compile_options(remote_audio_tests PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(remote_audio_tests PRIVATE remote_common)
+add_test(NAME remote_audio_tests COMMAND remote_audio_tests)
+
 add_executable(command_task_runner_tests
 	server-win32/src/command/command_task_runner.cpp
 	server-win32/src/command/terminal_task_runner.cpp
@@ -313,6 +320,16 @@ add_executable(device_access_probe
 target_compile_definitions(device_access_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 target_compile_options(device_access_probe PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(device_access_probe PRIVATE remote_client_controller remote_server_controller)
+
+add_executable(remote_e2e_probe
+	common-win32/resources/desktop_compatibility.manifest
+	common-win32/resources/session_ui.rc
+	tests/integration/remote_e2e_probe.cpp
+)
+target_compile_definitions(remote_e2e_probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+target_compile_options(remote_e2e_probe PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(remote_e2e_probe PRIVATE remote_client_controller)
+add_test(NAME remote_e2e_probe_self_test COMMAND remote_e2e_probe --self-test)
 
 # Only the integration probes link the file approval fixture.
 add_library(remote_file_task_fixture STATIC common-win32/src/file_task_controller.cpp)

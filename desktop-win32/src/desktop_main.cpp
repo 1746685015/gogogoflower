@@ -32,10 +32,12 @@
 #include "remote/persistent_config.h"
 #include "remote/process_privilege.h"
 #include "remote/relay_app_window.h"
+#include "remote/scoped_display_dpi.h"
 #include "remote/session_ui_text.h"
 #include "remote/shell_path.h"
 #include "remote/tls_client_stream.h"
 #include "remote/visual_studio_debugger.h"
+#include "remote/win32_ui_chrome.h"
 
 namespace
 {
@@ -43,12 +45,13 @@ constexpr wchar_t SETTINGS_PATH[] = L"Software\\RemoteDesktopCourseProject\\Desk
 constexpr wchar_t RELAY_SETTING[] = L"Relay";
 constexpr wchar_t LONG_PASSWORD_SETTING[] = L"UseLongTermPassword";
 constexpr wchar_t RECEPTION_PAUSED_SETTING[] = L"ReceptionPaused";
+constexpr wchar_t REQUIRE_CONTROL_APPROVAL_SETTING[] = L"RequireControlApproval";
 constexpr wchar_t ELEVATED_RESTART_ARGUMENT[] = L"--elevated-restart";
 constexpr wchar_t DESKTOP_INSTANCE_MUTEX[] = L"Local\\RemoteDesktopCourseProject-Desktop-SingleInstance";
 constexpr DWORD DESKTOP_RESTART_WAIT_MS = 20000;
 constexpr wchar_t RELAY_PIN_ENVIRONMENT[] = L"RDS_RELAY_CERT_SHA256";
 constexpr UINT_PTR UI_TIMER = 1;
-constexpr UINT UI_TIMER_INTERVAL_MS = 1000;
+constexpr UINT UI_TIMER_INTERVAL_MS = 250;
 constexpr ULONGLONG TEMPORARY_LIFETIME_MS = 5 * 60 * 1000;
 constexpr UINT MAX_ADDRESS_LENGTH = 253;
 constexpr UINT MAX_DEVICE_ENTRY_LENGTH = 64;
@@ -65,15 +68,22 @@ constexpr COLORREF DESKTOP_SECONDARY_TEXT = RGB(91, 107, 126);
 constexpr COLORREF DESKTOP_BORDER = RGB(214, 224, 234);
 constexpr COLORREF DESKTOP_CARD_SHADOW = RGB(231, 238, 245);
 constexpr COLORREF DESKTOP_ACTION = RGB(15, 118, 110);
+constexpr COLORREF DESKTOP_ACTION_HOVER = RGB(13, 148, 136);
 constexpr COLORREF DESKTOP_ACTION_PRESSED = RGB(17, 94, 89);
 constexpr COLORREF DESKTOP_CONNECT = RGB(37, 99, 235);
+constexpr COLORREF DESKTOP_CONNECT_HOVER = RGB(59, 130, 246);
 constexpr COLORREF DESKTOP_CONNECT_PRESSED = RGB(29, 78, 216);
 constexpr COLORREF DESKTOP_MODE_ACTIVE_BG = RGB(239, 246, 255);
 constexpr COLORREF DESKTOP_DANGER_BG = RGB(254, 242, 242);
 constexpr COLORREF DESKTOP_DANGER_BORDER = RGB(252, 165, 165);
 constexpr COLORREF DESKTOP_DANGER_TEXT = RGB(185, 28, 28);
-constexpr COLORREF DESKTOP_ONLINE = RGB(22, 163, 74);
+constexpr COLORREF DESKTOP_ONLINE = RGB(21, 128, 61);
+constexpr COLORREF DESKTOP_ONLINE_PILL_BG = RGB(236, 253, 245);
+constexpr COLORREF DESKTOP_ONLINE_PILL_BORDER = RGB(187, 247, 208);
+constexpr COLORREF DESKTOP_OFFLINE_PILL_BG = RGB(241, 245, 249);
+constexpr COLORREF DESKTOP_OFFLINE_PILL_BORDER = RGB(203, 213, 225);
 constexpr COLORREF DESKTOP_OFFLINE_DOT = RGB(148, 163, 184);
+constexpr COLORREF DESKTOP_READONLY_FILL = RGB(248, 250, 252);
 constexpr ULONGLONG CLIPBOARD_FEEDBACK_MS = 2000;
 constexpr std::size_t MAXIMUM_CLIPBOARD_TEXT_CHARACTERS = 512;
 
@@ -267,6 +277,12 @@ INT_PTR CALLBACK RelaySettingsProcedure(HWND dialog, UINT message, WPARAM word, 
 		SendDlgItemMessageW(dialog, IDC_RELAY_ADDRESS, EM_SETLIMITTEXT, MAX_ADDRESS_LENGTH, 0);
 		SendDlgItemMessageW(dialog, IDC_RELAY_PORT, EM_SETLIMITTEXT, 5, 0);
 		SendDlgItemMessageW(dialog, IDC_RELAY_PIN, EM_SETLIMITTEXT, MAX_RELAY_PIN_LENGTH, 0);
+		remote::RDSModernEditColors editColors{};
+		editColors.outerBackground = GetSysColor(COLOR_3DFACE);
+		editColors.cornerRadiusDip = 4;
+		editColors.horizontalPaddingDip = 7;
+		for (int control : {IDC_RELAY_ADDRESS, IDC_RELAY_PORT, IDC_RELAY_PIN})
+			remote::InstallModernEditStyle(GetDlgItem(dialog, control), editColors);
 		return TRUE;
 	}
 	if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(word) == IDCANCEL))
@@ -414,11 +430,15 @@ private:
 	void restartElevated();
 	void changeMode();
 	void changePassword();
+	void autoRefreshConsumedPassword();
 	void copyAccessDetails();
 	void pasteAccessDetails();
+	void refreshLocalPasswordDisplay() const;
 	void togglePasswordVisibility();
 	void toggleTargetPasswordVisibility();
 	void setFileMode(bool fileMode);
+	void setTerminalMode();
+	void chooseFileTransferMode();
 	void stopHost();
 	void startHost();
 	void connectToDevice();
@@ -443,8 +463,11 @@ private:
 	bool m_passwordVisible;
 	bool m_targetPasswordVisible;
 	bool m_fileMode;
+	bool m_fileRequireHostAuth = false;
+	bool m_terminalMode = false;
 	bool m_isElevated;
 	bool m_receiveEnabled;
+	bool m_requireControlApproval = false;
 	bool m_localConsentPending = false;
 	std::future<RDSSystemImageLaunch> m_systemImageLaunch;
 	RDSSystemImageLaunch m_systemImage;
@@ -452,12 +475,17 @@ private:
 	bool m_hostStartFailed;
 	HBRUSH m_canvasBrush;
 	HBRUSH m_sidebarBrush;
+	HBRUSH m_readonlyEditBrush;
+	HBRUSH m_onlinePillBrush;
+	HBRUSH m_offlinePillBrush;
 	HFONT m_headingFont;
 	HFONT m_sectionFont;
 	HFONT m_codeFont;
 	HFONT m_captionFont;
+	int m_dpi;
 	bool m_highContrast;
 	bool m_localOnline;
+	bool m_hiddenForActiveSession;
 	ULONGLONG m_accessCopiedUntil;
 };
 
@@ -481,12 +509,17 @@ RDSDesktopWindow::RDSDesktopWindow(HINSTANCE instance)
 	, m_hostStartFailed(false)
 	, m_canvasBrush(nullptr)
 	, m_sidebarBrush(nullptr)
+	, m_readonlyEditBrush(nullptr)
+	, m_onlinePillBrush(nullptr)
+	, m_offlinePillBrush(nullptr)
 	, m_headingFont(nullptr)
 	, m_sectionFont(nullptr)
 	, m_codeFont(nullptr)
 	, m_captionFont(nullptr)
+	, m_dpi(96)
 	, m_highContrast(false)
 	, m_localOnline(false)
+	, m_hiddenForActiveSession(false)
 	, m_accessCopiedUntil(0)
 {
 }
@@ -499,10 +532,11 @@ RDSDesktopWindow::~RDSDesktopWindow()
 		if (font != nullptr)
 			DeleteObject(font);
 	}
-	if (m_canvasBrush != nullptr)
-		DeleteObject(m_canvasBrush);
-	if (m_sidebarBrush != nullptr)
-		DeleteObject(m_sidebarBrush);
+	for (HBRUSH brush : {m_canvasBrush, m_sidebarBrush, m_readonlyEditBrush, m_onlinePillBrush, m_offlinePillBrush})
+	{
+		if (brush != nullptr)
+			DeleteObject(brush);
+	}
 }
 
 int RDSDesktopWindow::run()
@@ -537,7 +571,18 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word, LPARAM parame
 	{
 		if (message == WM_CTLCOLORDLG)
 			return reinterpret_cast<INT_PTR>(m_canvasBrush);
-		if (message == WM_CTLCOLORSTATIC)
+		if (message == WM_ERASEBKGND)
+			return TRUE;
+		if (message == WM_CTLCOLOREDIT)
+		{
+			const auto context = reinterpret_cast<HDC>(word);
+			SetTextColor(context, DESKTOP_TEXT);
+			SetBkColor(context, RGB(255, 255, 255));
+			return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+		}
+		if (message == WM_CTLCOLORSTATIC
+			|| (message == WM_CTLCOLORBTN
+				&& GetDlgCtrlID(reinterpret_cast<HWND>(parameter)) == IDC_REQUIRE_CONTROL_APPROVAL))
 			return colorLabel(reinterpret_cast<HDC>(word), reinterpret_cast<HWND>(parameter));
 		if (message == WM_PAINT)
 		{
@@ -562,7 +607,12 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word, LPARAM parame
 			return TRUE;
 		}
 	}
-	if (message == WM_COMMAND && LOWORD(word) != IDCANCEL)
+	if (message == WM_COMMAND && LOWORD(word) == IDCANCEL)
+	{
+		// Pressing Esc in the launcher dialog must never close the app or interrupt active remote sessions.
+		return TRUE;
+	}
+	if (message == WM_COMMAND)
 	{
 		if (!m_localConsentPending)
 			handleCommand(LOWORD(word), HIWORD(word));
@@ -574,13 +624,55 @@ INT_PTR RDSDesktopWindow::handleMessage(UINT message, WPARAM word, LPARAM parame
 		updateSystemImageBackup();
 		return TRUE;
 	}
-	if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(word) == IDCANCEL))
+	if (message == WM_CLOSE)
 	{
 		if (m_localConsentPending || (m_host && m_host->window.isDispatching())
 			|| (m_client && m_client->window.isDispatching()))
 		{
 			MessageBeep(MB_ICONWARNING);
 			return TRUE;
+		}
+		const bool activeClient = clientOpen() && m_client->window.isConnectionActive();
+		const bool activeHostSession = hostOpen() && m_host->controller.hasActiveSessions();
+		if (activeClient)
+		{
+			// Never drop an ongoing outbound viewer session when the user closes the launcher window;
+			// minimize to the taskbar instead so they can always bring it back to view local codes.
+			m_hiddenForActiveSession = true;
+			ShowWindow(m_dialog, SW_MINIMIZE);
+			return TRUE;
+		}
+		if (activeHostSession)
+		{
+			const std::size_t peerCount = m_host->window.activeParticipantCount();
+			const std::wstring lead = peerCount > 0
+				? (L"当前有 " + std::to_wstring(peerCount) + L" 台设备正在连接本机。\n\n")
+				: L"当前有远程连接正在握手或恢复中。\n\n";
+			const std::wstring prompt = lead
+				+ L"• 点击「是」：断开所有连接并彻底退出程序\n"
+				+ L"• 点击「否」：最小化到任务栏并保持在线\n"
+				+ L"• 点击「取消」：留在当前界面";
+			m_localConsentPending = true;
+			const int answer = MessageBoxW(
+				m_dialog,
+				prompt.c_str(),
+				L"确认退出远程桌面",
+				MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+			m_localConsentPending = false;
+			if (answer == IDNO)
+			{
+				m_hiddenForActiveSession = true;
+				ShowWindow(m_dialog, SW_MINIMIZE);
+				return TRUE;
+			}
+			if (answer != IDYES)
+				return TRUE;
+			if ((m_host && m_host->window.isDispatching())
+				|| (m_client && m_client->window.isDispatching()))
+			{
+				MessageBeep(MB_ICONWARNING);
+				return TRUE;
+			}
 		}
 		KillTimer(m_dialog, UI_TIMER);
 		if (clientOpen())
@@ -604,9 +696,14 @@ void RDSDesktopWindow::initializeControls()
 	const std::wstring persistent = LoadText(m_instance, IDS_PERSISTENT);
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(temporary.c_str()));
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(persistent.c_str()));
+	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETMINVISIBLE, 4, 0);
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETCURSEL, 0, 0);
 	SendDlgItemMessageW(m_dialog, IDC_TARGET_CODE, EM_SETLIMITTEXT, MAX_DEVICE_ENTRY_LENGTH, 0);
 	SendDlgItemMessageW(m_dialog, IDC_TARGET_PASSWORD, EM_SETLIMITTEXT, MAX_DEVICE_ENTRY_LENGTH, 0);
+	SendDlgItemMessageW(m_dialog, IDC_TARGET_CODE, EM_SETCUEBANNER, TRUE,
+		reinterpret_cast<LPARAM>(L"输入 9 位对方设备识别码"));
+	SendDlgItemMessageW(m_dialog, IDC_TARGET_PASSWORD, EM_SETCUEBANNER, TRUE,
+		reinterpret_cast<LPARAM>(L"输入 6 位访问验证码"));
 	bool elevated = false;
 	if (remote::QueryProcessElevation(&elevated) == ERROR_SUCCESS)
 		m_isElevated = elevated;
@@ -619,14 +716,37 @@ void RDSDesktopWindow::initializeControls()
 	DWORD length = sizeof(longTerm);
 	m_persistent = RegGetValueW(HKEY_CURRENT_USER, SETTINGS_PATH, LONG_PASSWORD_SETTING,
 		RRF_RT_REG_DWORD, nullptr, &longTerm, &length) == ERROR_SUCCESS && longTerm == 1;
-	DWORD paused = 0;
-	length = sizeof(paused);
-	if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS_PATH, RECEPTION_PAUSED_SETTING,
-		RRF_RT_REG_DWORD, nullptr, &paused, &length) == ERROR_SUCCESS)
-		m_receiveEnabled = paused == 0;
+	DWORD requireApproval = 0;
+	DWORD approvalLength = sizeof(requireApproval);
+	m_requireControlApproval = RegGetValueW(HKEY_CURRENT_USER, SETTINGS_PATH, REQUIRE_CONTROL_APPROVAL_SETTING,
+		RRF_RT_REG_DWORD, nullptr, &requireApproval, &approvalLength) == ERROR_SUCCESS && requireApproval == 1;
+	CheckDlgButton(m_dialog, IDC_REQUIRE_CONTROL_APPROVAL,
+		m_requireControlApproval ? BST_CHECKED : BST_UNCHECKED);
+	// Always come online immediately at startup on both controller and host so the user
+	// never has to click "恢复接收" after launching the app; clear any stale paused flag.
+	m_receiveEnabled = true;
+	const DWORD unpaused = 0;
+	(void)RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_PATH, RECEPTION_PAUSED_SETTING, REG_DWORD,
+		&unpaused, sizeof(unpaused));
 	if (m_persistent)
 	{
-		if (remote::LoadPersistentDevicePassword(&m_localPassword) != ERROR_SUCCESS)
+		int loadResult = remote::LoadPersistentDevicePassword(&m_localPassword);
+		if (loadResult == ERROR_SUCCESS && m_localPassword.size() != 6U)
+		{
+			// Upgrade legacy 8/16/24-char saved persistent passwords to the new compact 6-char format.
+			std::wstring upgraded;
+			if (remote::GenerateDeviceAccessPassword(true, &upgraded) == ERROR_SUCCESS
+				&& remote::SavePersistentDevicePassword(upgraded) == ERROR_SUCCESS)
+			{
+				ClearSecret(&m_localPassword);
+				m_localPassword = std::move(upgraded);
+			}
+			else
+			{
+				ClearSecret(&upgraded);
+			}
+		}
+		if (loadResult != ERROR_SUCCESS)
 		{
 			m_persistent = false;
 			showError(IDS_LOAD_PASSWORD_FAILED);
@@ -636,7 +756,7 @@ void RDSDesktopWindow::initializeControls()
 		ClearSecret(&m_localPassword);
 	SendDlgItemMessageW(m_dialog, IDC_PASSWORD_MODE, CB_SETCURSEL, m_persistent ? 1 : 0, 0);
 	SetDlgItemTextW(m_dialog, IDC_LOCAL_CODE, FormatDeviceCode(m_localCode).c_str());
-	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, remote::FormatDeviceAccessPassword(m_localPassword).c_str());
+	refreshLocalPasswordDisplay();
 	setText(IDC_TARGET_STATUS, IDS_TARGET_IDLE);
 	startHost();
 	updateControls();
@@ -647,16 +767,15 @@ void RDSDesktopWindow::initializeAppearance()
 {
 	m_canvasBrush = CreateSolidBrush(DESKTOP_BACKGROUND);
 	m_sidebarBrush = CreateSolidBrush(DESKTOP_SIDEBAR);
+	m_readonlyEditBrush = CreateSolidBrush(DESKTOP_READONLY_FILL);
+	m_onlinePillBrush = CreateSolidBrush(DESKTOP_ONLINE_PILL_BG);
+	m_offlinePillBrush = CreateSolidBrush(DESKTOP_OFFLINE_PILL_BG);
 	updateSystemAppearance();
-	const HDC context = GetDC(m_dialog);
-	if (context == nullptr)
-		return;
-	const int dpi = GetDeviceCaps(context, LOGPIXELSY);
-	ReleaseDC(m_dialog, context);
-	m_headingFont = CreateDesktopFont(12, dpi, FW_BOLD);
-	m_sectionFont = CreateDesktopFont(11, dpi, FW_SEMIBOLD);
-	m_codeFont = CreateDesktopFont(13, dpi, FW_SEMIBOLD, L"Consolas");
-	m_captionFont = CreateDesktopFont(8, dpi, FW_NORMAL);
+	m_dpi = remote::DisplayDpiForWindow(m_dialog);
+	m_headingFont = CreateDesktopFont(12, m_dpi, FW_BOLD);
+	m_sectionFont = CreateDesktopFont(11, m_dpi, FW_SEMIBOLD);
+	m_codeFont = CreateDesktopFont(12, m_dpi, FW_SEMIBOLD, L"Consolas");
+	m_captionFont = CreateDesktopFont(8, m_dpi, FW_NORMAL);
 	const auto setFont = [this](int control, HFONT font)
 	{
 		if (font != nullptr)
@@ -669,9 +788,38 @@ void RDSDesktopWindow::initializeAppearance()
 	setFont(IDC_LOCAL_PASSWORD, m_codeFont);
 	setFont(IDC_TARGET_CODE, m_codeFont);
 	setFont(IDC_TARGET_PASSWORD, m_codeFont);
-	const int fieldInset = MulDiv(9, dpi, 96);
-	for (int control : {IDC_LOCAL_CODE, IDC_LOCAL_PASSWORD, IDC_TARGET_CODE, IDC_TARGET_PASSWORD})
-		SendDlgItemMessageW(m_dialog, control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(fieldInset, fieldInset));
+
+	remote::RDSModernEditColors readonlyColors{};
+	readonlyColors.outerBackground = RGB(255, 255, 255);
+	readonlyColors.fill = DESKTOP_READONLY_FILL;
+	readonlyColors.border = RGB(220, 228, 238);
+	readonlyColors.hoverBorder = RGB(186, 200, 218);
+	readonlyColors.cornerRadiusDip = 6;
+	readonlyColors.horizontalPaddingDip = 12;
+	readonlyColors.readOnlyStyle = true;
+	for (int control : {IDC_LOCAL_CODE, IDC_LOCAL_PASSWORD})
+		remote::InstallModernEditStyle(GetDlgItem(m_dialog, control), readonlyColors);
+
+	remote::RDSModernEditColors inputColors{};
+	inputColors.outerBackground = RGB(255, 255, 255);
+	inputColors.fill = RGB(255, 255, 255);
+	inputColors.border = RGB(203, 213, 225);
+	inputColors.hoverBorder = RGB(148, 163, 184);
+	inputColors.focusBorder = DESKTOP_CONNECT;
+	inputColors.cornerRadiusDip = 6;
+	inputColors.horizontalPaddingDip = 12;
+	for (int control : {IDC_TARGET_CODE, IDC_TARGET_PASSWORD})
+		remote::InstallModernEditStyle(GetDlgItem(m_dialog, control), inputColors);
+
+	for (int buttonId : {
+		IDC_NAV_REMOTE, IDC_DESKTOP_ACTIVITY, IDC_OPEN_HISTORY_MAIN, IDC_LINUX_ACCESS,
+		IDC_RELAY_SETTINGS, IDC_LOCAL_TOOLS, IDC_RECEIVE_REMOTE, IDC_OPEN_HOST,
+		IDC_REVOKE_CONTROL, IDC_COPY_ACCESS, IDC_COPY_CODE, IDC_SHOW_PASSWORD,
+		IDC_COPY_PASSWORD, IDC_CHANGE_PASSWORD, IDC_PASTE_ACCESS, IDC_SHOW_TARGET_PASSWORD,
+		IDC_MODE_DESKTOP, IDC_MODE_FILES, IDC_MODE_TERMINAL, IDC_CONNECT_REMOTE, IDC_OPEN_CLIENT})
+	{
+		remote::InstallButtonHoverTracking(GetDlgItem(m_dialog, buttonId));
+	}
 }
 
 void RDSDesktopWindow::updateSystemAppearance()
@@ -759,8 +907,17 @@ void RDSDesktopWindow::paintBackground(HDC context) const
 	if (oldFont != nullptr)
 		SelectObject(context, oldFont);
 
-	// Right workspace status dot beside IDC_LOCAL_STATUS
-	RECT topDot{136, 17, 143, 24};
+	// Top workspace status pill housing the live status dot + IDC_LOCAL_STATUS
+	RECT statusPill{132, 10, 476, 33};
+	RECT pillRadius{0, 0, 10, 10};
+	MapDialogRect(m_dialog, &statusPill);
+	MapDialogRect(m_dialog, &pillRadius);
+	SetDCBrushColor(context, m_localOnline ? DESKTOP_ONLINE_PILL_BG : DESKTOP_OFFLINE_PILL_BG);
+	SetDCPenColor(context, m_localOnline ? DESKTOP_ONLINE_PILL_BORDER : DESKTOP_OFFLINE_PILL_BORDER);
+	RoundRect(context, statusPill.left, statusPill.top, statusPill.right, statusPill.bottom,
+		pillRadius.right, pillRadius.bottom);
+
+	RECT topDot{138, 18, 144, 24};
 	MapDialogRect(m_dialog, &topDot);
 	const int topDotSize = (std::min)(topDot.right - topDot.left, topDot.bottom - topDot.top);
 	SetDCBrushColor(context, dotColor);
@@ -807,13 +964,23 @@ INT_PTR RDSDesktopWindow::colorLabel(HDC context, HWND control) const
 		SetBkColor(context, DESKTOP_SIDEBAR);
 		return reinterpret_cast<INT_PTR>(m_sidebarBrush);
 	}
-	const bool onCanvas = id == IDC_LOCAL_STATUS || id == IDC_RELAY_STATUS;
-	const bool heading = id == IDC_LOCAL_HEADING || id == IDC_TARGET_HEADING;
-	const bool credential = id == IDC_LOCAL_CODE || id == IDC_LOCAL_PASSWORD;
-	COLORREF textColor = heading || credential ? DESKTOP_TEXT : DESKTOP_SECONDARY_TEXT;
-	if (id == IDC_LOCAL_STATUS && m_localOnline)
-		textColor = DESKTOP_ONLINE;
-	SetTextColor(context, textColor);
+	if (id == IDC_LOCAL_CODE || id == IDC_LOCAL_PASSWORD)
+	{
+		SetTextColor(context, DESKTOP_TEXT);
+		SetBkColor(context, DESKTOP_READONLY_FILL);
+		return reinterpret_cast<INT_PTR>(m_readonlyEditBrush != nullptr ? m_readonlyEditBrush : GetStockObject(WHITE_BRUSH));
+	}
+	if (id == IDC_LOCAL_STATUS)
+	{
+		SetTextColor(context, m_localOnline ? DESKTOP_ONLINE : DESKTOP_SECONDARY_TEXT);
+		SetBkColor(context, m_localOnline ? DESKTOP_ONLINE_PILL_BG : DESKTOP_OFFLINE_PILL_BG);
+		HBRUSH pillBrush = m_localOnline ? m_onlinePillBrush : m_offlinePillBrush;
+		return reinterpret_cast<INT_PTR>(pillBrush != nullptr ? pillBrush : m_canvasBrush);
+	}
+	const bool onCanvas = id == IDC_RELAY_STATUS;
+	const bool heading = id == IDC_LOCAL_HEADING || id == IDC_TARGET_HEADING
+		|| id == IDC_REQUIRE_CONTROL_APPROVAL;
+	SetTextColor(context, heading ? DESKTOP_TEXT : DESKTOP_SECONDARY_TEXT);
 	SetBkColor(context, onCanvas ? DESKTOP_BACKGROUND : RGB(255, 255, 255));
 	return reinterpret_cast<INT_PTR>(onCanvas ? m_canvasBrush : GetStockObject(WHITE_BRUSH));
 }
@@ -822,59 +989,69 @@ void RDSDesktopWindow::drawButton(const DRAWITEMSTRUCT &item) const
 {
 	const bool disabled = (item.itemState & ODS_DISABLED) != 0;
 	const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+	const bool hovered = !disabled && remote::IsControlHovered(item.hwndItem);
 	const bool isNavActive = item.CtlID == IDC_NAV_REMOTE;
 	const bool isSidebarNav = isNavActive || item.CtlID == IDC_DESKTOP_ACTIVITY
 		|| item.CtlID == IDC_OPEN_HISTORY_MAIN || item.CtlID == IDC_LINUX_ACCESS
 		|| item.CtlID == IDC_RELAY_SETTINGS || item.CtlID == IDC_LOCAL_TOOLS;
 	const bool isSidebarCapsule = item.CtlID == IDC_RECEIVE_REMOTE || item.CtlID == IDC_OPEN_HOST
 		|| item.CtlID == IDC_REVOKE_CONTROL;
-	const bool isModeButton = item.CtlID == IDC_MODE_DESKTOP || item.CtlID == IDC_MODE_FILES;
-	const bool isModeActive = (item.CtlID == IDC_MODE_DESKTOP && !m_fileMode)
-		|| (item.CtlID == IDC_MODE_FILES && m_fileMode);
+	const bool isModeButton = item.CtlID == IDC_MODE_DESKTOP || item.CtlID == IDC_MODE_FILES
+		|| item.CtlID == IDC_MODE_TERMINAL;
+	const bool isModeActive = (item.CtlID == IDC_MODE_DESKTOP && !m_fileMode && !m_terminalMode)
+		|| (item.CtlID == IDC_MODE_FILES && m_fileMode)
+		|| (item.CtlID == IDC_MODE_TERMINAL && m_terminalMode);
 	const bool copyPrimary = item.CtlID == IDC_COPY_ACCESS;
 	const bool connectPrimary = item.CtlID == IDC_CONNECT_REMOTE;
 	const bool dangerButton = item.CtlID == IDC_REVOKE_CONTROL;
 
-	COLORREF background = disabled ? RGB(241, 245, 249) : (pressed ? RGB(226, 232, 240) : RGB(255, 255, 255));
+	COLORREF background = disabled ? RGB(241, 245, 249)
+		: (pressed ? RGB(226, 232, 240) : (hovered ? RGB(248, 250, 252) : RGB(255, 255, 255)));
 	COLORREF ink = disabled ? RGB(148, 163, 184) : DESKTOP_TEXT;
-	COLORREF border = DESKTOP_BORDER;
+	COLORREF border = hovered && !pressed ? RGB(148, 163, 184) : DESKTOP_BORDER;
 
 	if (isSidebarNav)
 	{
-		background = isNavActive ? DESKTOP_SIDEBAR_ACTIVE : (pressed ? DESKTOP_SIDEBAR_CARD : DESKTOP_SIDEBAR);
-		ink = isNavActive ? RGB(255, 255, 255) : DESKTOP_SIDEBAR_TEXT;
+		background = isNavActive ? DESKTOP_SIDEBAR_ACTIVE
+			: (pressed ? RGB(47, 62, 86) : (hovered ? DESKTOP_SIDEBAR_CARD : DESKTOP_SIDEBAR));
+		ink = (isNavActive || hovered) ? RGB(255, 255, 255) : DESKTOP_SIDEBAR_TEXT;
 		border = background;
 	}
 	else if (isSidebarCapsule)
 	{
 		if (dangerButton && !disabled)
 		{
-			background = pressed ? RGB(153, 27, 27) : RGB(185, 28, 28);
+			background = pressed ? RGB(153, 27, 27) : (hovered ? RGB(220, 38, 38) : RGB(185, 28, 28));
 			ink = RGB(255, 255, 255);
 			border = background;
 		}
 		else
 		{
-			background = disabled ? RGB(43, 55, 74) : (pressed ? RGB(64, 82, 108) : RGB(51, 65, 85));
-			ink = disabled ? DESKTOP_SIDEBAR_MUTED : DESKTOP_SIDEBAR_TEXT;
-			border = RGB(71, 85, 105);
+			background = disabled ? RGB(43, 55, 74)
+				: (pressed ? RGB(71, 89, 117) : (hovered ? RGB(60, 77, 102) : RGB(51, 65, 85)));
+			ink = disabled ? DESKTOP_SIDEBAR_MUTED : (hovered ? RGB(255, 255, 255) : DESKTOP_SIDEBAR_TEXT);
+			border = hovered ? RGB(100, 116, 139) : RGB(71, 85, 105);
 		}
 	}
 	else if (isModeButton)
 	{
-		background = isModeActive ? DESKTOP_MODE_ACTIVE_BG : (pressed ? RGB(241, 245, 249) : RGB(255, 255, 255));
-		ink = isModeActive ? DESKTOP_CONNECT : DESKTOP_SECONDARY_TEXT;
-		border = isModeActive ? DESKTOP_CONNECT : DESKTOP_BORDER;
+		background = isModeActive
+			? (hovered ? RGB(219, 234, 254) : DESKTOP_MODE_ACTIVE_BG)
+			: (pressed ? RGB(226, 232, 240) : (hovered ? RGB(248, 250, 252) : RGB(255, 255, 255)));
+		ink = isModeActive ? DESKTOP_CONNECT : (hovered ? DESKTOP_TEXT : DESKTOP_SECONDARY_TEXT);
+		border = isModeActive ? DESKTOP_CONNECT : (hovered ? RGB(148, 163, 184) : DESKTOP_BORDER);
 	}
 	else if (copyPrimary)
 	{
-		background = disabled ? RGB(226, 232, 240) : (pressed ? DESKTOP_ACTION_PRESSED : DESKTOP_ACTION);
+		background = disabled ? RGB(226, 232, 240)
+			: (pressed ? DESKTOP_ACTION_PRESSED : (hovered ? DESKTOP_ACTION_HOVER : DESKTOP_ACTION));
 		ink = disabled ? DESKTOP_SECONDARY_TEXT : RGB(255, 255, 255);
 		border = background;
 	}
 	else if (connectPrimary)
 	{
-		background = disabled ? RGB(226, 232, 240) : (pressed ? DESKTOP_CONNECT_PRESSED : DESKTOP_CONNECT);
+		background = disabled ? RGB(226, 232, 240)
+			: (pressed ? DESKTOP_CONNECT_PRESSED : (hovered ? DESKTOP_CONNECT_HOVER : DESKTOP_CONNECT));
 		ink = disabled ? DESKTOP_SECONDARY_TEXT : RGB(255, 255, 255);
 		border = background;
 	}
@@ -934,7 +1111,7 @@ void RDSDesktopWindow::drawButton(const DRAWITEMSTRUCT &item) const
 	RECT textBounds = bounds;
 	if (isSidebarNav)
 	{
-		textBounds.left += MulDiv(14, 96, 96);
+		textBounds.left += MulDiv(14, m_dpi, 96);
 		DrawTextW(context, label.data(), -1, &textBounds, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 	}
 	else
@@ -980,8 +1157,19 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 	case IDC_CHANGE_PASSWORD:
 		changePassword();
 		break;
+	case IDC_REQUIRE_CONTROL_APPROVAL:
+		if (notification == BN_CLICKED)
+		{
+			m_requireControlApproval = IsDlgButtonChecked(m_dialog, IDC_REQUIRE_CONTROL_APPROVAL) == BST_CHECKED;
+			const DWORD saved = m_requireControlApproval ? 1U : 0U;
+			(void)RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS_PATH, REQUIRE_CONTROL_APPROVAL_SETTING,
+				REG_DWORD, &saved, sizeof(saved));
+			if (hostOpen())
+				m_host->window.setRequireControlApproval(m_requireControlApproval);
+		}
+		break;
 	case IDC_SHOW_PASSWORD:
-		if (localPasswordAvailable())
+		if (!m_localPassword.empty())
 			togglePasswordVisibility();
 		break;
 	case IDC_SHOW_TARGET_PASSWORD:
@@ -994,14 +1182,17 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 		setFileMode(false);
 		break;
 	case IDC_MODE_FILES:
-		setFileMode(true);
+		chooseFileTransferMode();
+		break;
+	case IDC_MODE_TERMINAL:
+		setTerminalMode();
 		break;
 	case IDC_COPY_CODE:
 		if (!CopyText(m_dialog, m_localCode))
 			showError(IDS_REVEAL_CREDENTIAL_FAILED);
 		break;
 	case IDC_COPY_PASSWORD:
-		if (localPasswordAvailable() && !CopyText(m_dialog, m_localPassword))
+		if (!m_localPassword.empty() && !CopyText(m_dialog, m_localPassword))
 			showError(IDS_REVEAL_CREDENTIAL_FAILED);
 		break;
 	case IDC_COPY_ACCESS:
@@ -1053,40 +1244,61 @@ void RDSDesktopWindow::updateControls()
 {
 	updateDeviceActivity();
 	const bool expired = temporaryExpired();
-	if (!m_localConsentPending && !m_persistent && expired && hostOpen() && m_host->window.isConnectionActive()
+	if (!m_localConsentPending && !m_persistent && hostOpen() && m_host->window.isConnectionActive()
 		&& !m_host->controller.hasActiveSessions() && !m_host->window.isDispatching())
-		stopHost();
+	{
+		if (m_host->window.isTemporaryAccessConsumed() || expired)
+		{
+			if (m_receiveEnabled)
+				autoRefreshConsumedPassword();
+			else
+				stopHost();
+		}
+	}
 	const bool hostIsOpen = hostOpen();
 	const bool hostActive = hostIsOpen && m_host->window.isConnectionActive();
+	const bool hostSessionActive = hostIsOpen && m_host->controller.hasActiveSessions();
 	const bool registered = hostIsOpen && m_host->window.isRegistered();
 	const bool consumed = hostIsOpen && m_host->window.isTemporaryAccessConsumed();
 	const bool clientIsOpen = clientOpen();
 	const bool clientActive = clientIsOpen && m_client->window.isConnectionActive();
+	if (m_hiddenForActiveSession && !clientActive && !hostSessionActive)
+	{
+		m_hiddenForActiveSession = false;
+		ShowWindow(m_dialog, clientIsOpen ? SW_SHOWNOACTIVATE : SW_SHOW);
+		if (!clientIsOpen)
+		{
+			if (IsIconic(m_dialog))
+				ShowWindow(m_dialog, SW_RESTORE);
+			SetForegroundWindow(m_dialog);
+		}
+	}
 	const bool credentialsAvailable = !m_localCode.empty() && !m_localPassword.empty();
-	const bool passwordAvailable = localPasswordAvailable();
 	const bool online = hostActive && registered;
 	if (m_localOnline != online)
 	{
 		m_localOnline = online;
 		RECT statusDirty{10, 204, 108, 240};
-		RECT topDotDirty{130, 10, 150, 32};
+		RECT topPillDirty{130, 8, 478, 36};
 		MapDialogRect(m_dialog, &statusDirty);
-		MapDialogRect(m_dialog, &topDotDirty);
+		MapDialogRect(m_dialog, &topPillDirty);
 		InvalidateRect(m_dialog, &statusDirty, TRUE);
-		InvalidateRect(m_dialog, &topDotDirty, TRUE);
+		InvalidateRect(m_dialog, &topPillDirty, TRUE);
 		InvalidateRect(GetDlgItem(m_dialog, IDC_LOCAL_STATUS), nullptr, TRUE);
 	}
+	const std::size_t participantCount = hostIsOpen ? m_host->window.activeParticipantCount() : 0U;
+	const bool hasController = hostIsOpen && m_host->window.canRevokeControl();
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_HOST), hostIsOpen);
-	EnableWindow(GetDlgItem(m_dialog, IDC_REVOKE_CONTROL), hostIsOpen && m_host->window.canRevokeControl());
+	EnableWindow(GetDlgItem(m_dialog, IDC_REVOKE_CONTROL), hasController);
 	EnableWindow(GetDlgItem(m_dialog, IDC_RECEIVE_REMOTE),
 		hostIsOpen || (credentialsAvailable && !m_settings.address.empty() && m_relayPinApplied));
-	EnableWindow(GetDlgItem(m_dialog, IDC_SHOW_PASSWORD), passwordAvailable);
-	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_PASSWORD), passwordAvailable);
-	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_ACCESS), passwordAvailable);
+	EnableWindow(GetDlgItem(m_dialog, IDC_SHOW_PASSWORD), !m_localPassword.empty());
+	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_PASSWORD), !m_localPassword.empty());
+	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_ACCESS), !m_localCode.empty() && !m_localPassword.empty());
 	EnableWindow(GetDlgItem(m_dialog, IDC_COPY_CODE), !m_localCode.empty());
 	EnableWindow(GetDlgItem(m_dialog, IDC_OPEN_CLIENT), clientIsOpen);
 
-	if (!passwordAvailable && m_passwordVisible)
+	if (m_localPassword.empty() && m_passwordVisible)
 		togglePasswordVisibility();
 	setText(IDC_RELAY_STATUS, m_settings.address.empty() ? IDS_RELAY_UNSET : IDS_RELAY_CONFIGURED);
 	setText(IDC_RECEIVE_REMOTE, hostActive ? IDS_RECEIVE_STOP
@@ -1107,9 +1319,9 @@ void RDSDesktopWindow::updateControls()
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_WINDOW_FAILED);
 	else if (!m_receiveEnabled)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
-	else if (consumed)
+	else if (consumed && participantCount == 0U)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_CONSUMED);
-	else if (expired)
+	else if (expired && participantCount == 0U)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_EXPIRED);
 	else if (!hostIsOpen)
 		setText(IDC_LOCAL_STATUS, IDS_LOCAL_OFFLINE);
@@ -1132,15 +1344,32 @@ void RDSDesktopWindow::updateControls()
 		if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != locked)
 			SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, locked.c_str());
 	}
+	else if (participantCount > 0U)
+	{
+		std::wstring active = L"已上线 · " + std::to_wstring(participantCount) + L" 台设备已连接"
+			+ (hasController ? L"（1 人控制中）" : L"（仅观看）");
+		if (m_requireControlApproval)
+			active += L" · 需本机同意";
+		if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != active)
+			SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, active.c_str());
+	}
 	else if (!m_persistent && m_temporaryIssueTime != 0)
 	{
 		const ULONGLONG elapsed = GetTickCount64() - m_temporaryIssueTime;
 		const ULONGLONG remainingSec = elapsed < TEMPORARY_LIFETIME_MS ? (TEMPORARY_LIFETIME_MS - elapsed + 999) / 1000 : 0;
-		const std::wstring countdown = L"已上线 · 临时验证码一次有效（剩余 "
+		std::wstring countdown = L"已上线 · 临时验证码一次有效（剩余 "
 			+ std::to_wstring(remainingSec / 60) + L" 分 "
 			+ (remainingSec % 60 < 10 ? L"0" : L"") + std::to_wstring(remainingSec % 60) + L" 秒）";
+		if (m_requireControlApproval)
+			countdown += L" · 键鼠需同意";
 		if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != countdown)
 			SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, countdown.c_str());
+	}
+	else if (m_persistent && m_requireControlApproval)
+	{
+		const std::wstring approvalReady = L"已上线 · 可接收远程连接（键鼠需本机同意）";
+		if (ReadControl(m_dialog, IDC_LOCAL_STATUS) != approvalReady)
+			SetDlgItemTextW(m_dialog, IDC_LOCAL_STATUS, approvalReady.c_str());
 	}
 	else
 		setText(IDC_LOCAL_STATUS, m_persistent ? IDS_LOCAL_ACTIVE : IDS_TEMPORARY_ONLINE);
@@ -1152,8 +1381,26 @@ void RDSDesktopWindow::updateControls()
 	}
 	else if (clientActive && m_client->window.hasAuthenticatedSession())
 		setText(IDC_TARGET_STATUS, IDS_TARGET_CONNECTED);
+	else if (clientActive)
+		setText(IDC_TARGET_STATUS, IDS_TARGET_STARTED);
+	else if (clientIsOpen)
+		setText(IDC_TARGET_STATUS, IDS_TARGET_ENDED);
+	else if (m_fileMode)
+	{
+		const std::wstring hint = m_fileRequireHostAuth
+			? L"已选模式：远程文件传输（需远端授权安全模式 · 由被控端确认目录与上传）"
+			: L"已选模式：远程文件传输（免远端授权直传 · 全磁盘免确认，含 C 盘）";
+		if (ReadControl(m_dialog, IDC_TARGET_STATUS) != hint)
+			SetDlgItemTextW(m_dialog, IDC_TARGET_STATUS, hint.c_str());
+	}
+	else if (m_terminalMode)
+	{
+		const std::wstring hint = L"已选模式：纯终端／AI 排障（纯 TLS 通道 · 无需 RDP 与 UDP，支持终端、AI 诊断和文件）";
+		if (ReadControl(m_dialog, IDC_TARGET_STATUS) != hint)
+			SetDlgItemTextW(m_dialog, IDC_TARGET_STATUS, hint.c_str());
+	}
 	else
-		setText(IDC_TARGET_STATUS, clientActive ? IDS_TARGET_STARTED : (clientIsOpen ? IDS_TARGET_ENDED : IDS_TARGET_IDLE));
+		setText(IDC_TARGET_STATUS, IDS_TARGET_IDLE);
 }
 
 void RDSDesktopWindow::setText(int control, UINT resource) const
@@ -1206,6 +1453,8 @@ void RDSDesktopWindow::showLocalTools()
 	AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED), 3, startup.c_str());
 	AppendMenuW(menu, MF_STRING, 4, backup.c_str());
 	AppendMenuW(menu, MF_STRING | (imageBusy ? MF_GRAYED : MF_ENABLED), 5, imageBackup.c_str());
+	AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+	AppendMenuW(menu, MF_STRING, 6, L"配置本机防火墙放行（消除首次安全弹窗）");
 	RECT button{};
 	GetWindowRect(GetDlgItem(m_dialog, IDC_LOCAL_TOOLS), &button);
 	const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0,
@@ -1263,6 +1512,54 @@ void RDSDesktopWindow::showLocalTools()
 	case 5:
 		startSystemImageBackup();
 		break;
+	case 6:
+	{
+		std::array<wchar_t, 32768> executable{};
+		const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+		if (length == 0 || length >= executable.size())
+			break;
+		const std::wstring exePath(executable.data(), length);
+		const HRESULT approved = withLocalConsent([this, &exePath]()
+		{
+			const std::wstring prompt = L"将为当前程序添加 Windows 防火墙入站放行规则（需管理员授权一次），"
+				L"避免后续在 Win7/Win10/Win11 被控端首次建连时弹出 Windows 防火墙警报或触发 UAC 闪屏。\n\n"
+				L"程序路径：\n" + exePath + L"\n\n是否继续？";
+			return MessageBoxW(m_dialog, prompt.c_str(), L"配置 Windows 防火墙放行",
+				MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) == IDYES ? S_OK : S_FALSE;
+		});
+		if (approved != S_OK)
+			break;
+		const std::wstring params = L"advfirewall firewall add rule name=\"RemoteDesktopCourseProject\" "
+			L"dir=in action=allow program=\"" + exePath + L"\" enable=yes profile=any";
+		SHELLEXECUTEINFOW exec{};
+		exec.cbSize = sizeof(exec);
+		exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+		exec.hwnd = m_dialog;
+		exec.lpVerb = m_isElevated ? nullptr : L"runas";
+		exec.lpFile = L"netsh.exe";
+		exec.lpParameters = params.c_str();
+		exec.nShow = SW_HIDE;
+		if (!ShellExecuteExW(&exec))
+		{
+			if (GetLastError() != ERROR_CANCELLED)
+				MessageBoxW(m_dialog, L"无法启动 Windows 防火墙配置命令（netsh）。", L"配置 Windows 防火墙放行", MB_OK | MB_ICONWARNING);
+			break;
+		}
+		DWORD exitCode = 1;
+		if (exec.hProcess != nullptr)
+		{
+			WaitForSingleObject(exec.hProcess, 10000);
+			GetExitCodeProcess(exec.hProcess, &exitCode);
+			CloseHandle(exec.hProcess);
+		}
+		MessageBoxW(m_dialog,
+			exitCode == 0
+				? L"已成功添加 Windows 防火墙放行规则！后续同路径运行将不再弹出防火墙警报。"
+				: L"防火墙规则未能写入（请确认系统 Windows Firewall 服务已运行并授予管理员权限）。",
+			L"配置 Windows 防火墙放行",
+			MB_OK | (exitCode == 0 ? MB_ICONINFORMATION : MB_ICONWARNING));
+		break;
+	}
 	default:
 		break;
 	}
@@ -1454,7 +1751,8 @@ void RDSDesktopWindow::changeMode()
 
 	std::wstring password;
 	int result = persistent ? remote::LoadPersistentDevicePassword(&password) : ERROR_NOT_FOUND;
-	if (result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND)
+	if (result == ERROR_NOT_FOUND || result == ERROR_FILE_NOT_FOUND
+		|| (persistent && result == ERROR_SUCCESS && password.size() != 6U))
 	{
 		result = remote::GenerateDeviceAccessPassword(persistent, &password);
 		if (result == ERROR_SUCCESS && persistent)
@@ -1480,7 +1778,7 @@ void RDSDesktopWindow::changeMode()
 		togglePasswordVisibility();
 	ClearSecret(&m_localPassword);
 	m_localPassword = std::move(password);
-	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, remote::FormatDeviceAccessPassword(m_localPassword).c_str());
+	refreshLocalPasswordDisplay();
 	startHost();
 }
 
@@ -1509,15 +1807,43 @@ void RDSDesktopWindow::changePassword()
 		togglePasswordVisibility();
 	ClearSecret(&m_localPassword);
 	m_localPassword = std::move(password);
-	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, remote::FormatDeviceAccessPassword(m_localPassword).c_str());
+	refreshLocalPasswordDisplay();
 	startHost();
+}
+
+void RDSDesktopWindow::autoRefreshConsumedPassword()
+{
+	std::wstring password;
+	if (remote::GenerateDeviceAccessPassword(false, &password) != ERROR_SUCCESS)
+	{
+		stopHost();
+		return;
+	}
+	stopHost();
+	m_temporaryIssueTime = 0;
+	ClearSecret(&m_localPassword);
+	m_localPassword = std::move(password);
+	refreshLocalPasswordDisplay();
+	startHost();
+}
+
+void RDSDesktopWindow::refreshLocalPasswordDisplay() const
+{
+	if (m_dialog == nullptr)
+		return;
+	// Show exact 6 mask dots when hidden, and readable "XXX XXX" spacing when explicitly revealed.
+	const std::wstring shown = m_passwordVisible
+		? remote::FormatDeviceAccessPassword(m_localPassword)
+		: m_localPassword;
+	SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, shown.c_str());
 }
 
 void RDSDesktopWindow::togglePasswordVisibility()
 {
 	m_passwordVisible = !m_passwordVisible;
 	const HWND password = GetDlgItem(m_dialog, IDC_LOCAL_PASSWORD);
-	SendMessageW(password, EM_SETPASSWORDCHAR, m_passwordVisible ? 0 : L'*', 0);
+	SendMessageW(password, EM_SETPASSWORDCHAR, m_passwordVisible ? 0 : L'●', 0);
+	refreshLocalPasswordDisplay();
 	InvalidateRect(password, nullptr, TRUE);
 }
 
@@ -1525,15 +1851,62 @@ void RDSDesktopWindow::toggleTargetPasswordVisibility()
 {
 	m_targetPasswordVisible = !m_targetPasswordVisible;
 	const HWND password = GetDlgItem(m_dialog, IDC_TARGET_PASSWORD);
-	SendMessageW(password, EM_SETPASSWORDCHAR, m_targetPasswordVisible ? 0 : L'*', 0);
+	SendMessageW(password, EM_SETPASSWORDCHAR, m_targetPasswordVisible ? 0 : L'●', 0);
 	InvalidateRect(password, nullptr, TRUE);
 }
 
 void RDSDesktopWindow::setFileMode(bool fileMode)
 {
 	m_fileMode = fileMode;
+	m_terminalMode = false;
+	const wchar_t *filesLabel = !m_fileMode
+		? L"文件传输 ▾"
+		: (m_fileRequireHostAuth ? L"文件:需授权 ▾" : L"文件:免授权 ▾");
+	SetDlgItemTextW(m_dialog, IDC_MODE_FILES, filesLabel);
 	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_DESKTOP), nullptr, TRUE);
 	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_FILES), nullptr, TRUE);
+	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_TERMINAL), nullptr, TRUE);
+}
+
+void RDSDesktopWindow::setTerminalMode()
+{
+	m_fileMode = false;
+	m_terminalMode = true;
+	SetDlgItemTextW(m_dialog, IDC_MODE_FILES, L"文件传输 ▾");
+	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_DESKTOP), nullptr, TRUE);
+	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_FILES), nullptr, TRUE);
+	InvalidateRect(GetDlgItem(m_dialog, IDC_MODE_TERMINAL), nullptr, TRUE);
+}
+
+void RDSDesktopWindow::chooseFileTransferMode()
+{
+	const HMENU menu = CreatePopupMenu();
+	if (menu == nullptr)
+	{
+		setFileMode(true);
+		return;
+	}
+	const bool directChecked = m_fileMode && !m_fileRequireHostAuth;
+	const bool authChecked = m_fileMode && m_fileRequireHostAuth;
+	AppendMenuW(menu, MF_STRING | (directChecked ? MF_CHECKED : MF_UNCHECKED), 1,
+		L"免远端授权传输（全磁盘免确认直传，含 C 盘）");
+	AppendMenuW(menu, MF_STRING | (authChecked ? MF_CHECKED : MF_UNCHECKED), 2,
+		L"需远端授权传输（安全模式：由被控端授权目录与上传）");
+	RECT button{};
+	GetWindowRect(GetDlgItem(m_dialog, IDC_MODE_FILES), &button);
+	const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY,
+		button.left, button.bottom, 0, m_dialog, nullptr);
+	DestroyMenu(menu);
+	if (selected == 1)
+	{
+		m_fileRequireHostAuth = false;
+		setFileMode(true);
+	}
+	else if (selected == 2)
+	{
+		m_fileRequireHostAuth = true;
+		setFileMode(true);
+	}
 }
 
 void RDSDesktopWindow::pasteAccessDetails()
@@ -1601,7 +1974,7 @@ void RDSDesktopWindow::pasteAccessDetails()
 
 void RDSDesktopWindow::copyAccessDetails()
 {
-	if (!localPasswordAvailable())
+	if (m_localCode.empty() || m_localPassword.empty())
 		return;
 	std::wstring access = LoadText(m_instance, IDS_COPY_DEVICE_LABEL) + L" "
 		+ FormatDeviceCode(m_localCode) + L"\r\n" + LoadText(m_instance, IDS_COPY_PASSWORD_LABEL) + L" ";
@@ -1639,7 +2012,7 @@ void RDSDesktopWindow::startHost()
 			SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, L"");
 			return;
 		}
-		SetDlgItemTextW(m_dialog, IDC_LOCAL_PASSWORD, remote::FormatDeviceAccessPassword(m_localPassword).c_str());
+		refreshLocalPasswordDisplay();
 	}
 	std::wstring relayToken;
 	std::wstring bindingKey;
@@ -1651,7 +2024,10 @@ void RDSDesktopWindow::startHost()
 		result = m_host->window.configureDeviceAccess(m_settings.address, m_settings.port,
 			relayToken, bindingKey, L"", m_persistent);
 		if (result == ERROR_SUCCESS)
+		{
+			m_host->window.setRequireControlApproval(m_requireControlApproval);
 			result = m_host->window.init(m_instance, SW_HIDE);
+		}
 	}
 	ClearSecret(&relayToken);
 	ClearSecret(&bindingKey);
@@ -1696,23 +2072,26 @@ void RDSDesktopWindow::connectToDevice()
 		m_client->window.close();
 	updateDeviceActivity();
 	const bool fileOnly = m_fileMode;
-	m_activity.beginConnection({targetCode, fileOnly});
+	const bool terminalOnly = !fileOnly && m_terminalMode;
 	m_client = std::make_unique<RDSClientWindow>(remote::RDSRelayRole::ClientRelayRole);
 	m_client->window.setOwnerWindow(m_dialog);
 	int result = m_client->window.configureDeviceAccess(m_settings.address, m_settings.port,
-		relayToken, bindingKey, targetCode, false, fileOnly);
+		relayToken, bindingKey, targetCode, false, fileOnly, fileOnly && m_fileRequireHostAuth, terminalOnly);
 	ClearSecret(&relayToken);
 	ClearSecret(&bindingKey);
 	SetDlgItemTextW(m_dialog, IDC_TARGET_PASSWORD, L"");
 	if (result == ERROR_SUCCESS)
 		result = m_client->window.init(m_instance, SW_SHOW);
+	m_activity.beginConnection({targetCode, fileOnly});
 	if (result != ERROR_SUCCESS)
 	{
 		if (clientOpen())
 			m_client->window.close();
+		updateDeviceActivity();
 		showError(IDS_TARGET_WINDOW_FAILED);
 		return;
 	}
+	updateDeviceActivity();
 }
 
 void RDSDesktopWindow::editDeviceActivity()
@@ -1770,6 +2149,7 @@ bool RDSDesktopWindow::localPasswordAvailable() const
 
 void EnablePerMonitorDpiAwareness()
 {
+	// Windows 10 1703+ / Windows 11
 	using SetProcessDpiAwarenessContextFn = BOOL(WINAPI *)(DPI_AWARENESS_CONTEXT);
 	if (const HMODULE user32 = GetModuleHandleW(L"user32.dll"); user32 != nullptr)
 	{
@@ -1778,17 +2158,108 @@ void EnablePerMonitorDpiAwareness()
 		if (setContext != nullptr && setContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
 			return;
 	}
+	// Windows 8.1 dynamic Shcore fallback (zero static dependency so Win7/Win8 load cleanly)
+	using SetProcessDpiAwarenessFn = HRESULT(WINAPI *)(int);
+	if (const HMODULE shcore = LoadLibraryW(L"Shcore.dll"); shcore != nullptr)
+	{
+		const auto setAwareness = reinterpret_cast<SetProcessDpiAwarenessFn>(
+			GetProcAddress(shcore, "SetProcessDpiAwareness"));
+		const bool ok = setAwareness != nullptr
+			&& SUCCEEDED(setAwareness(2 /* PROCESS_PER_MONITOR_DPI_AWARE */));
+		FreeLibrary(shcore);
+		if (ok)
+			return;
+	}
+	// Windows 7 / Windows 8
 	SetProcessDPIAware();
 }
 
-BOOL CALLBACK FocusExistingDesktopWindow(HWND window, LPARAM)
+struct ExistingDesktopWindowInfo
+{
+	HWND window = nullptr;
+	DWORD processId = 0;
+};
+
+std::wstring QueryCurrentExecutablePath()
+{
+	std::wstring path(512, L'\0');
+	for (;;)
+	{
+		const DWORD copied = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+		if (copied == 0)
+			return {};
+		if (copied < path.size() - 1)
+		{
+			path.resize(copied);
+			return path;
+		}
+		if (path.size() >= 32768)
+			return {};
+		path.resize(path.size() * 2);
+	}
+}
+
+std::wstring QueryProcessExecutablePath(DWORD processId)
+{
+	if (processId == 0)
+		return {};
+	const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+	if (process == nullptr)
+		return {};
+	std::wstring path(512, L'\0');
+	for (;;)
+	{
+		DWORD size = static_cast<DWORD>(path.size());
+		if (QueryFullProcessImageNameW(process, 0, path.data(), &size) != FALSE)
+		{
+			CloseHandle(process);
+			path.resize(size);
+			return path;
+		}
+		if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || path.size() >= 32768)
+		{
+			CloseHandle(process);
+			return {};
+		}
+		path.resize(path.size() * 2);
+	}
+}
+
+BOOL CALLBACK FocusExistingDesktopWindow(HWND window, LPARAM parameter)
 {
 	if (GetPropW(window, L"RDSDesktopMainWindow") == nullptr)
 		return TRUE;
+	if (auto *info = reinterpret_cast<ExistingDesktopWindowInfo *>(parameter); info != nullptr)
+	{
+		info->window = window;
+		GetWindowThreadProcessId(window, &info->processId);
+	}
+	if (!IsWindowVisible(window))
+		ShowWindow(window, SW_SHOW);
 	if (IsIconic(window))
 		ShowWindow(window, SW_RESTORE);
 	SetForegroundWindow(window);
 	return FALSE;
+}
+
+void WarnIfDifferentInstancePath(HINSTANCE instance, const ExistingDesktopWindowInfo &info)
+{
+	if (info.processId == 0)
+		return;
+	const std::wstring existingPath = QueryProcessExecutablePath(info.processId);
+	const std::wstring currentPath = QueryCurrentExecutablePath();
+	if (existingPath.empty() || currentPath.empty()
+		|| _wcsicmp(existingPath.c_str(), currentPath.c_str()) == 0)
+	{
+		return;
+	}
+	const auto title = LoadText(instance, IDS_CONFIRM_TITLE);
+	const std::wstring message =
+		L"检测到另一路径的远程桌面程序正在运行，已切换到正在运行的窗口。\n\n"
+		L"正在运行：\n" + existingPath + L"\n\n"
+		L"本次尝试打开：\n" + currentPath + L"\n\n"
+		L"如需运行新版本，请先彻底退出正在运行的旧版本（点 × 确认退出或任务栏右键关闭）后再重新打开。";
+	MessageBoxW(nullptr, message.c_str(), title.c_str(), MB_OK | MB_ICONWARNING | MB_TOPMOST);
 }
 
 DWORD AcquireDesktopInstance(bool restarting, HANDLE *instanceMutex)
@@ -1827,11 +2298,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int)
 	{
 		if (acquired == ERROR_ALREADY_EXISTS)
 		{
-			EnumWindows(&FocusExistingDesktopWindow, 0);
+			ExistingDesktopWindowInfo existing{};
+			EnumWindows(&FocusExistingDesktopWindow, reinterpret_cast<LPARAM>(&existing));
+			WarnIfDifferentInstancePath(instance, existing);
 			return ERROR_SUCCESS;
 		}
-		if (acquired == ERROR_ACCESS_DENIED && !EnumWindows(&FocusExistingDesktopWindow, 0))
+		ExistingDesktopWindowInfo existing{};
+		if (acquired == ERROR_ACCESS_DENIED
+			&& !EnumWindows(&FocusExistingDesktopWindow, reinterpret_cast<LPARAM>(&existing)))
+		{
+			WarnIfDifferentInstancePath(instance, existing);
 			return ERROR_SUCCESS;
+		}
 		const auto title = LoadText(instance, IDS_CONFIRM_TITLE);
 		const auto error = LoadText(instance, restarting ? IDS_ELEVATE_WAIT_FAILED : IDS_INSTANCE_LOCK_FAILED);
 		MessageBoxW(nullptr, error.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);

@@ -1114,13 +1114,56 @@ bool RunRenewalFaultRegression(std::uint16_t port)
 		return false;
 	return true;
 }
+bool TestControlApprovalPolicyAndParticipantCount()
+{
+	remote::RDSServerSessionController serverController;
+	if (serverController.requireControlApproval() || serverController.activeParticipantCount() != 0U)
+	{
+		std::cerr << "Unexpected initial control approval policy or participant count.\n";
+		return false;
+	}
+	serverController.setRequireControlApproval(true);
+	remote::RDSSha256Digest binding{};
+	binding[0] = 0x5AU;
+	// Rotating credentials / updating device-access policy must preserve the host approval toggle.
+	serverController.setDeviceAccess(binding, L"");
+	serverController.setDeviceAccessPolicy(false, std::chrono::steady_clock::now() + std::chrono::seconds(60));
+	if (!serverController.requireControlApproval() || serverController.activeParticipantCount() != 0U)
+	{
+		std::cerr << "Control approval policy was not preserved across device access updates.\n";
+		return false;
+	}
+	remote::RDSRelayAppWindow serverWindow(remote::RDSRelayRole::ServerRelayRole, &serverController, false);
+	serverWindow.setRequireControlApproval(false);
+	if (serverController.requireControlApproval() || serverWindow.activeParticipantCount() != 0U)
+	{
+		std::cerr << "RDSRelayAppWindow::setRequireControlApproval failed to forward to server controller.\n";
+		return false;
+	}
+	serverWindow.setRequireControlApproval(true);
+	if (!serverController.requireControlApproval())
+	{
+		std::cerr << "RDSRelayAppWindow::setRequireControlApproval(true) did not stick.\n";
+		return false;
+	}
+	remote::RDSClientSessionController clientController;
+	remote::RDSRelayAppWindow clientWindow(remote::RDSRelayRole::ClientRelayRole, &clientController, false);
+	clientWindow.setRequireControlApproval(true);
+	if (clientWindow.activeParticipantCount() != 0U)
+	{
+		std::cerr << "Client window unexpectedly reported active participants.\n";
+		return false;
+	}
+	return true;
+}
 } // namespace
 
 int wmain(int argc, wchar_t *argv[])
 {
 	remote::RDSComApartment apartment(COINIT_APARTMENTTHREADED);
 	if (!TestRejectedBeginKeyExchangeDoesNotDoubleErase()
-		|| !TestMidHandshakeTemporaryExpiryRejectedAtConfirmation())
+		|| !TestMidHandshakeTemporaryExpiryRejectedAtConfirmation()
+		|| !TestControlApprovalPolicyAndParticipantCount())
 		return 1;
 	if (argc == 3 && std::wcscmp(argv[1], L"--relay-port") == 0)
 	{

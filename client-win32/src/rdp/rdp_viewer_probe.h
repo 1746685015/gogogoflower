@@ -14,10 +14,12 @@
 #include <ocidl.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "rdp/rdp_viewer_events.h"
+#include "remote/rdp_audio_channel.h"
 #include "remote/rdp_display_options_channel.h"
 #include "remote/rdp_whiteboard_channel.h"
 #include "remote/relay_app_controller.h"
@@ -66,13 +68,19 @@ public:
 	HRESULT enableWhiteboard(RDSRdpWhiteboardChannel::Receive receive);
 	HRESULT sendWhiteboard(const RDSWhiteboardMessage &message);
 	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
-		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch);
+		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch,
+		RDSRdpDisplayOptionsChannel::ReceiveTelemetry receiveTelemetry = {});
 	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
+	HRESULT sendDisplayTelemetry(const RDSDisplayTelemetryMessage &message);
 	HRESULT sendBatch(const RDSRdpBatchMessage &message);
+	HRESULT enableAudio(RDSRdpAudioChannel::Receive receive);
+	HRESULT sendAudioControl(RDSAudioChannelMessageKind kind);
 	HRESULT requestColorDepth(long bitsPerPixel);
 	long colorDepth() const;
 	void setCursorMode(RDSViewerCursorMode mode);
 	RDSViewerCursorMode cursorMode() const;
+	void setControlGranted(bool granted);
+	bool isControlGranted() const;
 	void setHostCursorKind(RDSHostCursorKind kind);
 	RDSHostCursorKind hostCursorKind() const;
 	void setHostCursorHidden(bool hidden);
@@ -80,6 +88,17 @@ public:
 	void focusViewer();
 	void setDotCursorEnabled(bool enabled);
 	bool isDotCursorEnabled() const;
+	void setScaleMode(RDSViewerScaleMode mode);
+	RDSViewerScaleMode scaleMode() const;
+	void setAvoidSmallUpscale(bool avoid);
+	void setWheelCoalescing(bool enabled, UINT windowMs = 45U);
+	std::uint64_t paintFrameCount() const;
+	bool hasPaintCounter() const;
+	bool isHardwareModeEnabled() const;
+	bool isSmartSizingActive() const;
+	ULONG appliedZoomLevel() const;
+	bool isViewportSmallerThanDesktop() const;
+	bool queryWhiteboardGeometry(RECT *clipBounds, RECT *desktopBounds) const;
 	void refreshCursorHooks();
 	RDSViewerConnectionState connectionState() const;
 	HRESULT lastConnectionError() const;
@@ -106,8 +125,19 @@ private:
 	HWND m_hostWindow;
 	bool m_isConnected;
 	bool m_smartSizingEnabled;
+	bool m_innerHardwareModeApplied = false;
+	bool m_wheelCoalescingEnabled = false;
+	UINT m_wheelCoalesceMs = 45U;
+	bool m_avoidSmallUpscale = false;
+	ULONG m_appliedZoomLevel = 100UL;
+	bool m_zoomLevelUnsupported = false;
+	SIZE m_zoomBaseSize{};
+	SIZE m_lastReportedDesktop{};
+	RECT m_lastHostBounds{};
 	long m_colorDepth;
 	RDSViewerCursorMode m_cursorMode;
+	RDSViewerScaleMode m_scaleMode = RDSViewerScaleMode::SmartFillScaleMode;
+	bool m_controlGranted;
 	RDSHostCursorKind m_hostCursorKind;
 	bool m_hostCursorHidden;
 	int m_cursorPixelSize;
@@ -118,6 +148,7 @@ private:
 	RDSViewerCursorSharedState *m_cursorState;
 	RDSRdpWhiteboardChannel m_whiteboardChannel;
 	RDSRdpDisplayOptionsChannel m_displayOptionsChannel;
+	RDSRdpAudioChannel m_audioChannel;
 };
 }
 

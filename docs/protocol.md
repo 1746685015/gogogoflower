@@ -167,6 +167,13 @@ KCP 激活后通过 TLS 控制面发送 `TRANSPORT_READY`：`RTR2`(4)、version=
 对应 attendee 已获得 VIEW 后返回 `STREAMING`。两者沿用 ready 上下文，request ID=2，等待上限 30 秒。
 TLS/TCP 使用 route=0、generation=1、epoch=0 的独立上下文。重复确认不重置期限，Streaming 前禁止控制和任务授权。
 
+### 纯 TLS 终端／AI 模式与 RDP 缺失自动降级（2026-12-05）
+
+- 在常规设备码会话完成 SPAKE2-P256 v4 与 `KEY_CONFIRMATION` 双向身份认证后，若主控端显式选择「纯终端/AI」模式，或在桌面建连阶段任一端检测到系统缺失 Windows RDP Sharing/Viewer 组件（`REGDB_E_CLASSNOTREG`、`CO_E_DLLNOTFOUND` 等），端点可跳过 UDP/KCP 绑定与 `IRDPSRAPI*` 会话创建，直接在已认证的 TLS 控制通道上握手：
+  - 主控端发送 `VIEWER_READY`（载荷为 ASCII 标记 `RDS_TERM_ONLY_V1`）。
+  - 被控端收到该标记或在本地打开 RDP Sharing 失败且判定组件缺失时，清理待建 KCP/RDP 资源，初始化 `fileTasks` 与纯 TLS 任务会话，并回复 `STREAMING`（显式模式载荷为 `RDS_TERM_ONLY_V1`，自动降级载荷为 `RDS_RDP_DEGRADED_V1`）。
+- 中继按既有不透明任务帧转发，**无需修改或重启 Go 中继**；进入纯 TLS 模式后，交互终端（`TERMINAL_*`）、单条命令（`COMMAND_*`）、AI 诊断摘要（`DIAGNOSTIC_*`）及双向文件传输（`FILE_*`）均立即可用，权限模型（每次终端/命令/诊断均须被控端本机明确确认，键鼠控制权禁用）与常规会话一致。
+
 ### KEY_REVEAL v2 与长期设备身份
 
 - 每个 Windows 用户首次使用时由 Microsoft Software Key Storage Provider 创建 ECDSA P-256 设备密钥；

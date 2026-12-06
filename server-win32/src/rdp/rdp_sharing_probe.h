@@ -15,8 +15,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 
+#include "remote/rdp_audio_channel.h"
 #include "remote/rdp_display_options_channel.h"
 #include "remote/rdp_whiteboard_channel.h"
 
@@ -28,6 +30,8 @@ enum class RDSDisplayQualityMode
 	Balanced = 1,
 	Crisp = 2
 };
+
+class RDSHostCursorOverlay;
 
 class RDSSharingProbe
 {
@@ -60,17 +64,29 @@ public:
 	bool isWhiteboardAttendee(long attendee) const;
 	void resetWhiteboardAttendee();
 	HRESULT enableDisplayOptions(RDSRdpDisplayOptionsChannel::Receive receive,
-		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch);
+		RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch,
+		RDSRdpDisplayOptionsChannel::ReceiveTelemetry receiveTelemetry = {});
 	HRESULT sendDisplayOption(RDSDisplayOptionOperation operation);
+	HRESULT sendDisplayTelemetry(const RDSDisplayTelemetryMessage &message);
 	HRESULT sendBatchGrant(std::uint64_t controlGeneration);
 	bool isDisplayOptionsAttendee(long attendee) const;
+	HRESULT enableAudio(RDSRdpAudioChannel::Receive receive);
+	HRESULT sendAudioControl(long attendee, RDSAudioChannelMessageKind kind, std::wstring_view errorCode = {});
+	HRESULT sendAudioData(long attendee, const std::uint8_t *data, std::size_t length);
+	bool isAudioChannelOpen() const;
+	void disableAudio();
+	const std::wstring &legacyOpenAudit() const { return m_legacyOpenAudit; }
+	void onControlEnded();
 	void resetDisplayOptionsAttendee();
 	HRESULT setWallpaperHidden(bool hidden);
 	bool isWallpaperHidden() const;
 	HRESULT setHostCursorHidden(bool hidden);
 	bool isHostCursorHidden() const;
+	bool supportsCaptureExcludedCursor() const;
 	HRESULT setDisplayQualityMode(RDSDisplayQualityMode mode);
 	RDSDisplayQualityMode displayQualityMode() const;
+	RDSDisplayTelemetryMessage buildHostDisplayStatus() const;
+	HRESULT lastCapturePacingResult() const;
 	HRESULT updateCapturePacing(std::uint64_t queuedMilliseconds);
 	void syncHostCursorShape();
 	void close();
@@ -90,19 +106,29 @@ private:
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
+	bool m_modernCapture;
 	RDSDisplayQualityMode m_qualityMode;
+	long m_actualColorDepth = 32;
+	bool m_animationsSuppressed = false;
 	long m_minimumCaptureIntervalMs;
 	long m_captureIntervalMs;
 	bool m_capturePacingSupported;
+	HRESULT m_capturePacingLastHr = S_OK;
+	DWORD m_savedPriorityClass = 0;
+	bool m_priorityBoosted = false;
+	unsigned int m_capturePressureStreak = 0;
 	std::chrono::steady_clock::time_point m_lastCapturePressure;
 	RDSRdpWhiteboardChannel m_whiteboardChannel;
 	long m_whiteboardAttendee = CONST_ATTENDEE_ID_HOST;
 	RDSRdpDisplayOptionsChannel m_displayOptionsChannel;
 	long m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
+	RDSRdpAudioChannel m_audioChannel;
+	std::wstring m_legacyOpenAudit;
 	HCURSOR m_classifiedCursor = nullptr;
 	std::chrono::steady_clock::time_point m_cursorRecheckAt{};
 	bool m_hasSentHostCursor = false;
 	RDSDisplayOptionOperation m_lastSentHostCursor = RDSDisplayOptionOperation::HostCursorArrowDisplayOption;
+	std::unique_ptr<RDSHostCursorOverlay> m_cursorOverlay;
 	ANIMATIONINFO m_savedAnimation{};
 	bool m_savedAnimationValid = false;
 	BOOL m_savedClientAreaAnimation = FALSE;
@@ -111,6 +137,14 @@ private:
 	bool m_savedDragFullWindowsValid = false;
 	BOOL m_savedMenuAnimation = FALSE;
 	bool m_savedMenuAnimationValid = false;
+	BOOL m_savedDropShadow = FALSE;
+	bool m_savedDropShadowValid = false;
+	BOOL m_savedSmoothScrolling = FALSE;
+	bool m_savedSmoothScrollingValid = false;
+	BOOL m_savedComboAnimation = FALSE;
+	bool m_savedComboAnimationValid = false;
+	BOOL m_savedTooltipAnimation = FALSE;
+	bool m_savedTooltipAnimationValid = false;
 	std::wstring m_savedWallpaper;
 	bool m_savedWallpaperWasSolid = false;
 	bool m_wallpaperUsedCom = false;

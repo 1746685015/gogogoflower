@@ -417,18 +417,39 @@ bool OfferMetadataMatches(
 		&& stored.kind == offer.kind && stored.scope == offer.scope && stored.folder == offer.folder;
 }
 
-std::wstring FileStagingPath(const std::wstring &target, const remote::RDSFileOffer &offer, bool managed)
+std::wstring FileStagingPath(
+	const std::wstring &target,
+	const remote::RDSFileOffer &offer,
+	bool managed,
+	DWORD *win32Error = nullptr)
 {
-	const auto directory = std::filesystem::path(target).parent_path() / L".rds-transfer";
-	if ((!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-		|| (managed && !remote::HasSafePathComponents(directory.wstring(), false)))
+	const auto setErr = [win32Error](DWORD code)
 	{
+		if (win32Error != nullptr)
+			*win32Error = (code == ERROR_SUCCESS) ? ERROR_ACCESS_DENIED : code;
+	};
+	const auto directory = std::filesystem::path(target).parent_path() / L".rds-transfer";
+	if (!CreateDirectoryW(directory.c_str(), nullptr))
+	{
+		const DWORD createErr = GetLastError();
+		if (createErr != ERROR_ALREADY_EXISTS)
+		{
+			setErr(createErr);
+			return {};
+		}
+	}
+	if (managed && !remote::HasSafePathComponents(directory.wstring(), false))
+	{
+		setErr(ERROR_ACCESS_DENIED);
 		return {};
 	}
 	const DWORD attributes = GetFileAttributesW(directory.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
 		|| (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+	{
+		setErr(attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_ACCESS_DENIED);
 		return {};
+	}
 	std::wstring key = target + offer.scope + static_cast<wchar_t>(offer.kind);
 	if (!managed)
 	{
@@ -782,9 +803,12 @@ HRESULT RDSFileSink::prepare(
 	const std::wstring legacyPath = targetPath + L".rds.part";
 	const bool canResumeLegacy = !managed && allowResume && FileExists(legacyPath)
 		&& OfferMetadataMatches(legacyPath + L".meta", offer);
-	const std::wstring stagingPath = canResumeLegacy ? legacyPath : FileStagingPath(targetPath, offer, managed);
+	DWORD stagingError = ERROR_ACCESS_DENIED;
+	const std::wstring stagingPath = canResumeLegacy
+		? legacyPath
+		: FileStagingPath(targetPath, offer, managed, &stagingError);
 	if (stagingPath.empty())
-		return E_ACCESSDENIED;
+		return HRESULT_FROM_WIN32(stagingError == ERROR_SUCCESS ? ERROR_ACCESS_DENIED : stagingError);
 	const std::wstring metadataPath = stagingPath + L".meta";
 	if (managed && (!HasSafePathComponents(stagingPath, true) || !HasSafePathComponents(metadataPath, true)))
 		return E_ACCESSDENIED;

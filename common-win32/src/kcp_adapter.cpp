@@ -32,13 +32,15 @@ constexpr IINT32 KCP_MAXIMUM_ACK_ALLOWANCE_MS = 100;
 constexpr IINT32 KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS = 60000;
 constexpr IINT32 KCP_PACING_MIN_RTT_THRESHOLD_MS = 8;
 constexpr IUINT32 KCP_MIN_RTT_WINDOW_MS = 10000U;
-constexpr std::uint64_t KCP_MIN_PACING_BYTES_PER_SEC = 32ULL * 1024ULL;
-constexpr std::uint64_t KCP_CLEAN_MIN_PACING_BYTES_PER_SEC = 128ULL * 1024ULL;
+constexpr std::uint64_t KCP_MIN_PACING_BYTES_PER_SEC = 64ULL * 1024ULL;
+constexpr std::uint64_t KCP_CLEAN_MIN_PACING_BYTES_PER_SEC = 512ULL * 1024ULL;
 constexpr std::size_t KCP_BW_WINDOW_ROUNDS = 8U;
 constexpr std::size_t KCP_SENT_HISTORY_SIZE = 512U;
 constexpr IUINT32 KCP_ACK_COALESCE_COUNT = 4U;
 constexpr IINT32 KCP_ACK_COALESCE_MAX_DELAY_MS = 2;
 constexpr IUINT32 KCP_INTERACTIVE_SMALL_SEGMENT_CWND = 48U;
+constexpr IUINT32 KCP_PROBE_ASK_TELL_FLAG = 2U; // Matches IKCP_ASK_TELL in third_party/kcp/ikcp.c
+constexpr IUINT32 KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS = 150U;
 
 enum class RDSCongestionPhase
 {
@@ -59,7 +61,7 @@ struct RDSSentPacketMeta
 };
 
 constexpr std::array<std::uint64_t, 6> KCP_PROBE_BW_GAINS_PCT = {
-	115ULL, 85ULL, 100ULL, 100ULL, 100ULL, 100ULL
+	125ULL, 75ULL, 100ULL, 100ULL, 100ULL, 100ULL
 };
 
 struct RDSDesktopCongestionState
@@ -71,6 +73,8 @@ struct RDSDesktopCongestionState
 	IUINT32 recoveryEndSequence = 0;
 	IUINT32 drainEndSequence = 0;
 	std::uint32_t consecutiveTimeouts = 0;
+	std::uint32_t startupHighQueueRounds = 0;
+	std::uint64_t probeRoundStartBw = 0;
 
 	// Windowed propagation min-RTT tracker (BBR RTprop style).
 	IINT32 minRttMs = 0;
@@ -136,8 +140,9 @@ std::uint64_t ComputePacingBytesPerSec(const ikcpcb *control, const RDSDesktopCo
 	}
 	else if (state->inRecovery || state->phase == RDSCongestionPhase::Drain)
 	{
-		// Drain standing router queues cleanly after startup overshoot or packet loss.
-		rate = (state->estimatedBwBytesPerSec * 75ULL) / 100ULL;
+		// Drain standing router queues cleanly after startup overshoot or packet loss
+		// without collapsing WAN desktop throughput on an isolated 0.5% Wi-Fi drop.
+		rate = (state->estimatedBwBytesPerSec * 85ULL) / 100ULL;
 	}
 	else if (state->phase == RDSCongestionPhase::Startup)
 	{
@@ -153,19 +158,20 @@ std::uint64_t ComputePacingBytesPerSec(const ikcpcb *control, const RDSDesktopCo
 			KCP_PROBE_BW_GAINS_PCT[state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size()];
 		rate = (state->estimatedBwBytesPerSec * gainPct) / 100ULL;
 	}
-	const std::uint64_t floorRate = (state->inRecovery || state->consecutiveTimeouts > 0)
-		? KCP_MIN_PACING_BYTES_PER_SEC
-		: KCP_CLEAN_MIN_PACING_BYTES_PER_SEC;
+	// Once a delivery rate is known, Drain and ProbeBW must be able to pace
+	// below the startup floor on slow links.
+	const bool starting = state->phase == RDSCongestionPhase::Startup && !state->inRecovery;
+	const std::uint64_t floorRate = starting ? KCP_CLEAN_MIN_PACING_BYTES_PER_SEC : KCP_MIN_PACING_BYTES_PER_SEC;
 	return (std::max)(floorRate, rate);
 }
 
 std::uint64_t ComputePacingBurstBytes(const ikcpcb *control, std::uint64_t pacingRate)
 {
 	const std::uint64_t mss = control->mss;
-	const std::uint64_t minBurst = 4ULL * mss;
-	const std::uint64_t maxBurst = 20ULL * mss;
-	const std::uint64_t tenMsBurst = (pacingRate * 10ULL) / 1000ULL;
-	return (std::min)(maxBurst, (std::max)(minBurst, tenMsBurst));
+	const std::uint64_t minBurst = 6ULL * mss;
+	const std::uint64_t maxBurst = 24ULL * mss;
+	const std::uint64_t frameBurst = (pacingRate * 14ULL) / 1000ULL;
+	return (std::min)(maxBurst, (std::max)(minBurst, frameBurst));
 }
 
 std::uint64_t SumQueueSegmentBytes(const struct IQUEUEHEAD *head, std::size_t maxCount)
@@ -382,9 +388,11 @@ void AccountPacketSent(ikcpcb *control, IUINT32 sn, IUINT32 ts, IUINT32 len, IUI
 void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUINT32 priorInFlight)
 {
 	auto *state = static_cast<RDSDesktopCongestionState *>(control->congest);
-	const IUINT32 limit = (std::max)(IUINT32{1}, (std::min)(control->snd_wnd, control->rmt_wnd));
+	const IUINT32 sendLimit = control->snd_wnd;
+	const IUINT32 flightLimit = (std::min)(sendLimit, control->rmt_wnd);
 	if (state != nullptr)
 	{
+		const bool receiverLimited = flightLimit < state->targetCwnd;
 		control->cwnd = state->targetCwnd;
 		state->consecutiveTimeouts = 0;
 		state->totalDeliveredBytes += deliveredBytes;
@@ -405,15 +413,31 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 			{
 				const std::uint64_t sampleBw =
 					(deliveredDelta * 1000ULL) / static_cast<std::uint64_t>(intervalMs);
-				if (!meta.appLimited || sampleBw > state->estimatedBwBytesPerSec)
+				if ((!meta.appLimited && !receiverLimited) || sampleBw > state->estimatedBwBytesPerSec)
 					UpdateInstantBandwidth(state, sampleBw);
 			}
 		}
 
-		if (state->inRecovery
-			&& static_cast<IINT32>(control->snd_una - state->recoveryEndSequence) >= 0)
+		if (state->inRecovery)
 		{
-			state->inRecovery = false;
+			if (static_cast<IINT32>(control->snd_una - state->recoveryEndSequence) >= 0)
+			{
+				state->inRecovery = false;
+			}
+			else if (deliveredBytes > 0 && state->targetCwnd < control->ssthresh)
+			{
+				// After an RTO dropped cwnd to 1, resume climbing back toward ssthresh on
+				// the very first ACK that proves packets are flowing again, rather than
+				// limping at 1 segment/RTT for the entire recovery flight.
+				const IUINT32 ackedSegs = static_cast<IUINT32>((std::max<std::uint64_t>)(
+					1ULL, (deliveredBytes + control->mss - 1ULL) / control->mss));
+				const IUINT32 nextTarget = (std::min)(
+					sendLimit,
+					(std::min)(control->ssthresh, state->targetCwnd + ackedSegs));
+				state->targetCwnd = nextTarget;
+				control->cwnd = nextTarget;
+				control->incr = nextTarget * control->mss;
+			}
 		}
 		if (state->phase == RDSCongestionPhase::Drain)
 		{
@@ -443,6 +467,7 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 		if (roundCompleted)
 		{
 			const bool roundLimited = state->roundAppLimited
+				|| receiverLimited
 				|| state->inRecovery
 				|| state->phase == RDSCongestionPhase::Drain;
 			CommitRoundBandwidth(state, state->currentRoundMaxBw, roundLimited);
@@ -467,35 +492,64 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 							exitStartup = true;
 						}
 					}
-					if (!exitStartup && state->roundRttSamples >= 4U && state->roundMinRttMs > 0)
+					if (!exitStartup && !roundLimited && state->roundRttSamples >= 4U && state->roundMinRttMs > 0)
 					{
-						const IINT32 startupQueueThreshold = (std::min)(
-							IINT32{28},
-							(std::max)(IINT32{18}, state->minRttMs / 4));
+						// Require two consecutive non-app-limited rounds of real sustained router queueing
+						// (> max(85 ms, minRtt)) before exiting Startup so normal 35-55 ms WAN/Wi-Fi/VM
+						// jitter never traps a high-bandwidth (e.g. 100 Mbps) ECS link at ~4-5 Mbps.
+						const IINT32 startupQueueThreshold = (std::max)(IINT32{60}, state->minRttMs);
 						if (state->roundMinRttMs - state->minRttMs > startupQueueThreshold)
-							exitStartup = true;
+						{
+							if (++state->startupHighQueueRounds >= 2U)
+								exitStartup = true;
+						}
+						else
+						{
+							state->startupHighQueueRounds = 0;
+						}
+					}
+					else if (!exitStartup)
+					{
+						state->startupHighQueueRounds = 0;
 					}
 					if (exitStartup)
 					{
 						const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
 						control->ssthresh = (std::min)(
-							limit,
+							sendLimit,
 							(std::max)(KCP_MIN_CONGESTION_WINDOW, bdpSegs * 2U));
 						state->phase = RDSCongestionPhase::Drain;
 						state->drainEndSequence = control->snd_nxt;
+						state->startupHighQueueRounds = 0;
 					}
 				}
 				else if (state->phase == RDSCongestionPhase::ProbeBandwidth)
 				{
-					state->probeCycleIndex =
-						(state->probeCycleIndex + 1U) % KCP_PROBE_BW_GAINS_PCT.size();
-					// If ProbeBW sees heavy sustained queueing (> 35 ms), shift immediately to drain slot.
-					if (state->roundRttSamples >= 4U && state->roundMinRttMs > 0)
+					const bool wasProbeUpRound = (state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size()) == 0U;
+					const bool highQueueing = state->roundRttSamples >= 4U
+						&& state->roundMinRttMs > 0
+						&& (state->roundMinRttMs - state->minRttMs
+							> (std::max)(IINT32{25}, state->minRttMs / 2));
+					if (highQueueing)
 					{
-						const IINT32 probeQueueThreshold = (std::max)(IINT32{32}, state->minRttMs / 2);
-						if (state->roundMinRttMs - state->minRttMs > probeQueueThreshold)
-							state->probeCycleIndex = 1U; // 0.75x drain round.
+						state->probeCycleIndex = 1U; // 0.75x drain round.
 					}
+					else if (wasProbeUpRound && !state->inRecovery
+						&& state->probeRoundStartBw > 0
+						&& state->estimatedBwBytesPerSec * 100ULL >= state->probeRoundStartBw * 105ULL)
+					{
+						// Bandwidth grew during ProbeUp without sustained queueing;
+						// chain another 1.25x probe round immediately so high-bandwidth ECS
+						// links scale cleanly past 10-30 Mbps instead of stalling near 5 Mbps.
+						state->probeCycleIndex = 0U;
+					}
+					else
+					{
+						state->probeCycleIndex =
+							(state->probeCycleIndex + 1U) % KCP_PROBE_BW_GAINS_PCT.size();
+					}
+					if (state->probeCycleIndex == 0U)
+						state->probeRoundStartBw = state->estimatedBwBytesPerSec;
 				}
 			}
 
@@ -506,8 +560,8 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 			state->roundRttSamples = 0;
 		}
 
-		// On WAN links with an established BBR model, pace controls send rate while cwnd stays
-		// at ~2x BDP so ACK coalescing and jitter never starve the pacer.
+		// KCP applies the peer's receive window when admitting packets. Preserve
+		// the congestion window across transient viewer stalls.
 		if (state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS
 			&& state->estimatedBwBytesPerSec > 0
 			&& state->phase != RDSCongestionPhase::Startup
@@ -515,8 +569,8 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 		{
 			const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
 			const IUINT32 target = (std::min)(
-				limit,
-				(std::max)(IUINT32{10}, bdpSegs * 2U + 4U));
+				sendLimit,
+				(std::max)(IUINT32{10}, (bdpSegs * 3U) / 2U + 4U));
 			state->targetCwnd = target;
 			control->cwnd = target;
 			control->incr = target * control->mss;
@@ -526,7 +580,7 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 
 	// KCP can pack many acknowledgements into one datagram. Give credit for the
 	// payload delivered, including when a receiver aggregates an entire flight.
-	if (deliveredBytes == 0 || control->cwnd >= limit
+	if (deliveredBytes == 0 || control->cwnd >= flightLimit
 		|| (control->nsnd_que == 0 && priorInFlight < control->cwnd))
 	{
 		return;
@@ -534,14 +588,14 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 	if (state != nullptr && state->inRecovery)
 		return;
 
-	IUINT32 effectiveLimit = limit;
+	IUINT32 effectiveLimit = flightLimit;
 	if (state != nullptr && state->estimatedBwBytesPerSec > 0
 		&& state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS)
 	{
 		// Keep cwnd bounded near 2.25x BDP during Startup so packets stay paced smoothly.
 		const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
 		const IUINT32 bdpCap = (std::max)(IUINT32{20}, (bdpSegs * 9U) / 4U + 4U);
-		effectiveLimit = (std::min)(limit, bdpCap);
+		effectiveLimit = (std::min)(flightLimit, bdpCap);
 		if (control->cwnd >= effectiveLimit)
 			return;
 	}
@@ -592,7 +646,7 @@ void ReduceWindowOnFastRetransmit(ikcpcb *control, IUINT32, IUINT32, IUINT32 pri
 			state->probeCycleIndex = 1U; // 0.75x drain after loss.
 		}
 	}
-	const IUINT32 limit = (std::max)(IUINT32{1}, (std::min)(control->snd_wnd, control->rmt_wnd));
+	const IUINT32 limit = control->snd_wnd;
 	const IUINT32 base = state != nullptr ? state->targetCwnd : (std::max)(priorCwnd, control->cwnd);
 	IUINT32 target = (std::max)(KCP_MIN_CONGESTION_WINDOW, (base * 3U) / 4U);
 	if (state != nullptr && state->estimatedBwBytesPerSec > 0
@@ -626,12 +680,15 @@ void ReduceWindowOnTimeout(ikcpcb *control, IUINT32 priorCwnd)
 		state->phase = RDSCongestionPhase::Drain;
 		state->drainEndSequence = control->snd_nxt;
 		streak = ++state->consecutiveTimeouts;
-		if (streak >= 2U && state->estimatedBwBytesPerSec > 0)
+		// Do not permanently collapse cached link bandwidth when the peer advertised
+		// a zero receive window (receiver backpressure, not network congestion).
+		if (streak >= 2U && control->rmt_wnd > 0 && state->estimatedBwBytesPerSec > 0)
 		{
-			// On repeated RTOs, decay stale cached bandwidth so pacing backs off cleanly.
+			// On repeated RTOs, decay stale cached bandwidth gently so pacing backs off cleanly
+			// without crashing weak-network throughput to the floor.
 			const std::uint64_t decayed = (std::max)(
 				KCP_MIN_PACING_BYTES_PER_SEC,
-				(state->estimatedBwBytesPerSec * 70ULL) / 100ULL);
+				(state->estimatedBwBytesPerSec * 80ULL) / 100ULL);
 			for (std::uint64_t &entry : state->bwWindowBytesPerSec)
 				entry = (std::min)(entry, decayed);
 			RecomputeEstimatedBandwidth(state);
@@ -688,7 +745,7 @@ void AllowForAckScheduling(ikcpcb *control, IINT32 rtt)
 	// A burst of ACKs with equal timestamps drives KCP's RTT variance almost to
 	// zero. Allow for both endpoints' scheduling jitter while avoiding sluggish RTOs.
 	// Fast retransmit can still repair a gap as soon as later packets are ACKed.
-	const auto flushMargin = static_cast<IINT32>(control->interval) * 2;
+	const auto flushMargin = (std::max)(IINT32{20}, static_cast<IINT32>(control->interval) * 2);
 	const auto margin = (std::min)(KCP_MAXIMUM_ACK_ALLOWANCE_MS, (std::max)(flushMargin, control->rx_srtt));
 	const auto floor = (std::min)(std::int64_t{KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS},
 		std::int64_t{control->rx_srtt} + margin);
@@ -755,9 +812,9 @@ RDSKcpConfiguration::RDSKcpConfiguration()
 	, maximumOutputBytes(4U * 1024U * 1024U)
 	, maximumPendingSegments(512)
 	, mtu(static_cast<int>(KCP_MAXIMUM_DATAGRAM_SIZE))
-	, sendWindow(384)
-	, receiveWindow(384)
-	, updateIntervalMilliseconds(10)
+	, sendWindow(256)
+	, receiveWindow(192)
+	, updateIntervalMilliseconds(5)
 	, fastResend(1)
 	, noDelay(true)
 	, disableCongestionControl(false)
@@ -802,6 +859,7 @@ public:
 	RDSKcpAdapterResult flush(std::uint32_t currentMilliseconds);
 	std::uint32_t nextUpdateTime(std::uint32_t currentMilliseconds) const;
 	bool shouldFlushNow(std::uint32_t currentMilliseconds) const;
+	void setAdvertisedReceiveWindowLimit(std::optional<std::uint32_t> maximumFreeSegments);
 	bool takeOutputDatagram(std::vector<std::uint8_t> *datagram);
 	std::size_t pendingOutputDatagramCount() const;
 	std::size_t pendingOutputByteCount() const;
@@ -813,6 +871,9 @@ public:
 		int length,
 		ikcpcb *controlBlock,
 		void *context);
+
+	IUINT32 effectiveAdvertisedUnused() const;
+	void noteReceiveWindowChange();
 
 	const std::uint32_t m_conversationId;
 	const RDSKcpConfiguration m_configuration;
@@ -826,6 +887,9 @@ public:
 	std::size_t m_readOffset;
 	bool m_hasFirstPendingAck;
 	std::uint32_t m_firstPendingAckMs;
+	std::optional<std::uint32_t> m_advertisedReceiveWindowLimit;
+	bool m_lowAdvertisedWindow;
+	IUINT32 m_lastAdvertisedUnused;
 };
 
 RDSKcpAdapter::RDSKcpAdapterData::RDSKcpAdapterData(
@@ -841,6 +905,9 @@ RDSKcpAdapter::RDSKcpAdapterData::RDSKcpAdapterData(
 	, m_readOffset(0)
 	, m_hasFirstPendingAck(false)
 	, m_firstPendingAckMs(0)
+	, m_advertisedReceiveWindowLimit(std::nullopt)
+	, m_lowAdvertisedWindow(false)
+	, m_lastAdvertisedUnused(static_cast<IUINT32>(configuration.receiveWindow))
 {
 	if (conversationId == 0 || !IsConfigurationValid(configuration))
 		return;
@@ -866,9 +933,9 @@ RDSKcpAdapter::RDSKcpAdapterData::RDSKcpAdapterData(
 	}
 
 	m_controlBlock->stream = 1;
-	// With IKCP_FASTACK_CONSERVE and fastResend=1, fastlimit=2 allows a second fast repair
-	// if the first repair datagram also dropped, without spamming duplicate retransmits.
-	m_controlBlock->fastlimit = 2;
+	// With IKCP_FASTACK_CONSERVE and fastResend=1, fastlimit=3 allows fast repair chains
+	// under 5-10% weak-network loss without falling back into 250-400 ms RTO stalls.
+	m_controlBlock->fastlimit = 3;
 	if (!configuration.disableCongestionControl
 		&& ikcp_setcc(m_controlBlock.get(), &DESKTOP_CONGESTION_CONTROL) != 0)
 	{
@@ -950,6 +1017,7 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::read(
 			nextSize);
 		if (received != nextSize)
 			return RDSKcpAdapterResult::ProtocolErrorKcpAdapterResult;
+		noteReceiveWindowChange();
 		m_readOffset = 0;
 	}
 
@@ -996,9 +1064,61 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::inputDatagram(
 		m_firstPendingAckMs = arrivalMilliseconds ? *arrivalMilliseconds : m_controlBlock->current;
 	}
 	m_acknowledgedSegments += static_cast<std::uint32_t>(m_controlBlock->snd_una - oldUnacknowledgedSequence);
+	if (result == 0 && effectiveAdvertisedUnused() <= m_controlBlock->rcv_wnd / 4U)
+		m_lowAdvertisedWindow = true;
 	return result == 0
 		? RDSKcpAdapterResult::SuccessKcpAdapterResult
 		: RDSKcpAdapterResult::ProtocolErrorKcpAdapterResult;
+}
+
+IUINT32 RDSKcpAdapter::RDSKcpAdapterData::effectiveAdvertisedUnused() const
+{
+	if (!isReady())
+		return 0U;
+	const IUINT32 rcvWnd = m_controlBlock->rcv_wnd;
+	const IUINT32 rawUnused = m_controlBlock->nrcv_que < rcvWnd
+		? (rcvWnd - m_controlBlock->nrcv_que) : 0U;
+	if (!m_advertisedReceiveWindowLimit)
+		return rawUnused;
+	return (std::min)(rawUnused, static_cast<IUINT32>(*m_advertisedReceiveWindowLimit));
+}
+
+void RDSKcpAdapter::RDSKcpAdapterData::noteReceiveWindowChange()
+{
+	if (!isReady())
+		return;
+	const IUINT32 rcvWnd = m_controlBlock->rcv_wnd;
+	const IUINT32 advertised = effectiveAdvertisedUnused();
+	// A zero-window sender needs notice of the first credit. Batch subsequent increases.
+	const IUINT32 reopenIncrement = m_lastAdvertisedUnused == 0U
+		? 1U : (std::min)(IUINT32{8}, (std::max)(IUINT32{1}, rcvWnd / 4U));
+	if (m_lastAdvertisedUnused <= rcvWnd / 4U
+		&& advertised > m_lastAdvertisedUnused && advertised - m_lastAdvertisedUnused >= reopenIncrement)
+	{
+		// Notify a stopped or window-limited sender as the viewer drains.
+		m_controlBlock->probe |= KCP_PROBE_ASK_TELL_FLAG;
+		m_lowAdvertisedWindow = (advertised < rcvWnd / 2U);
+		return;
+	}
+	if (advertised <= rcvWnd / 4U)
+	{
+		m_lowAdvertisedWindow = true;
+		return;
+	}
+	if (m_lowAdvertisedWindow && advertised >= rcvWnd / 2U)
+	{
+		m_controlBlock->probe |= KCP_PROBE_ASK_TELL_FLAG;
+		m_lowAdvertisedWindow = false;
+	}
+}
+
+void RDSKcpAdapter::RDSKcpAdapterData::setAdvertisedReceiveWindowLimit(
+	std::optional<std::uint32_t> maximumFreeSegments)
+{
+	if (!isOwnerThread() || !isReady())
+		return;
+	m_advertisedReceiveWindowLimit = maximumFreeSegments;
+	noteReceiveWindowChange();
 }
 
 RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::update(
@@ -1010,7 +1130,35 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::update(
 		return RDSKcpAdapterResult::NotReadyKcpAdapterResult;
 
 	m_outputOverflow = false;
+	if (m_controlBlock->rmt_wnd == 0 && m_controlBlock->probe_wait > KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS)
+	{
+		m_controlBlock->probe_wait = KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		if (static_cast<IINT32>(m_controlBlock->ts_probe - currentMilliseconds)
+			> static_cast<IINT32>(KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS))
+		{
+			m_controlBlock->ts_probe = currentMilliseconds + KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		}
+	}
+	const IUINT32 savedRcvWnd = m_controlBlock->rcv_wnd;
+	const IUINT32 advertisedUnused = effectiveAdvertisedUnused();
+	const std::size_t outputBefore = m_outputDatagrams.size();
+	if (m_advertisedReceiveWindowLimit)
+		m_controlBlock->rcv_wnd = m_controlBlock->nrcv_que + advertisedUnused;
 	ikcp_update(m_controlBlock.get(), currentMilliseconds);
+	m_controlBlock->rcv_wnd = savedRcvWnd;
+	if (m_outputDatagrams.size() > outputBefore)
+	{
+		m_lastAdvertisedUnused = advertisedUnused;
+		if (advertisedUnused <= savedRcvWnd / 4U)
+			m_lowAdvertisedWindow = true;
+		else if (advertisedUnused >= savedRcvWnd / 2U)
+			m_lowAdvertisedWindow = false;
+	}
+	if (m_controlBlock->rmt_wnd == 0 && m_controlBlock->probe_wait > KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS)
+	{
+		m_controlBlock->probe_wait = KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		m_controlBlock->ts_probe = currentMilliseconds + KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+	}
 	RestoreTargetCwnd(m_controlBlock.get());
 	if (m_controlBlock->ackcount == 0)
 		m_hasFirstPendingAck = false;
@@ -1030,6 +1178,20 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::flush(
 		return RDSKcpAdapterResult::NotReadyKcpAdapterResult;
 
 	m_outputOverflow = false;
+	if (m_controlBlock->rmt_wnd == 0 && m_controlBlock->probe_wait > KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS)
+	{
+		m_controlBlock->probe_wait = KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		if (static_cast<IINT32>(m_controlBlock->ts_probe - currentMilliseconds)
+			> static_cast<IINT32>(KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS))
+		{
+			m_controlBlock->ts_probe = currentMilliseconds + KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		}
+	}
+	const IUINT32 savedRcvWnd = m_controlBlock->rcv_wnd;
+	const IUINT32 advertisedUnused = effectiveAdvertisedUnused();
+	const std::size_t outputBefore = m_outputDatagrams.size();
+	if (m_advertisedReceiveWindowLimit)
+		m_controlBlock->rcv_wnd = m_controlBlock->nrcv_que + advertisedUnused;
 	if (m_controlBlock->updated == 0)
 	{
 		ikcp_update(m_controlBlock.get(), currentMilliseconds);
@@ -1039,6 +1201,20 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::flush(
 		m_controlBlock->current = currentMilliseconds;
 		m_controlBlock->ts_flush = currentMilliseconds + m_controlBlock->interval;
 		ikcp_flush(m_controlBlock.get());
+	}
+	m_controlBlock->rcv_wnd = savedRcvWnd;
+	if (m_outputDatagrams.size() > outputBefore)
+	{
+		m_lastAdvertisedUnused = advertisedUnused;
+		if (advertisedUnused <= savedRcvWnd / 4U)
+			m_lowAdvertisedWindow = true;
+		else if (advertisedUnused >= savedRcvWnd / 2U)
+			m_lowAdvertisedWindow = false;
+	}
+	if (m_controlBlock->rmt_wnd == 0 && m_controlBlock->probe_wait > KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS)
+	{
+		m_controlBlock->probe_wait = KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		m_controlBlock->ts_probe = currentMilliseconds + KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
 	}
 	RestoreTargetCwnd(m_controlBlock.get());
 	if (m_controlBlock->ackcount == 0)
@@ -1056,6 +1232,12 @@ std::uint32_t RDSKcpAdapter::RDSKcpAdapterData::nextUpdateTime(
 	if (!isOwnerThread() || !isReady())
 		return currentMilliseconds;
 	std::uint32_t nextTime = ikcp_check(m_controlBlock.get(), currentMilliseconds);
+	if (m_controlBlock->rmt_wnd == 0)
+	{
+		const std::uint32_t probeDue = currentMilliseconds + KCP_MAXIMUM_ZERO_WINDOW_PROBE_MS;
+		if (static_cast<IINT32>(probeDue - nextTime) < 0)
+			nextTime = probeDue;
+	}
 	if (shouldFlushNow(currentMilliseconds))
 		return currentMilliseconds;
 
@@ -1250,6 +1432,7 @@ RDSKcpMetrics RDSKcpAdapter::RDSKcpAdapterData::metrics() const
 	snapshot.retransmissionTimeoutMilliseconds = m_controlBlock->rx_rto;
 	snapshot.pendingSendSegments = ikcp_waitsnd(m_controlBlock.get());
 	snapshot.queuedSendSegments = static_cast<int>(m_controlBlock->nsnd_que);
+	snapshot.receiveQueueSegments = static_cast<int>(m_controlBlock->nrcv_que);
 	snapshot.estimatedBandwidthBytesPerSecond = state != nullptr ? state->estimatedBwBytesPerSec : 0;
 	return snapshot;
 }
@@ -1343,6 +1526,12 @@ std::uint32_t RDSKcpAdapter::nextUpdateTime(
 bool RDSKcpAdapter::shouldFlushNow(std::uint32_t currentMilliseconds) const
 {
 	return m_data->shouldFlushNow(currentMilliseconds);
+}
+
+void RDSKcpAdapter::setAdvertisedReceiveWindowLimit(
+	std::optional<std::uint32_t> maximumFreeSegments)
+{
+	m_data->setAdvertisedReceiveWindowLimit(maximumFreeSegments);
 }
 
 bool RDSKcpAdapter::takeOutputDatagram(std::vector<std::uint8_t> *datagram)

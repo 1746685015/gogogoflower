@@ -34,9 +34,10 @@ namespace
 constexpr long MAXIMUM_BUFFER_BYTES = 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_BYTES = 2 * 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_REQUESTS = 32;
-constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(2);
+constexpr std::size_t KCP_WRITE_CHUNK_BYTES = 32 * 1024;
+constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(1);
 constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(20);
-constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(25);
+constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(2);
 constexpr long MAXIMUM_DIRECT_TPKT_PREFIX_SCAN = 64;
 
 bool IsTpktPacket(const BYTE *storage, long start, long payloadSize)
@@ -638,6 +639,7 @@ void RDSRdpTransportStream::runWorker()
 		RDSWriteRequest writeRequest;
 		bool hasWriteRequest = false;
 		RDSKcpUdpSession *readSession = nullptr;
+		Microsoft::WRL::ComPtr<IRDPSRAPITransportStreamBuffer> readHintBuffer;
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
 			const auto kcpReadReady = [this]()
@@ -714,6 +716,8 @@ void RDSRdpTransportStream::runWorker()
 			else if (kcpReadReady())
 			{
 				readSession = m_kcpSession;
+				if (!m_pendingReads.empty())
+					readHintBuffer = m_pendingReads.front();
 			}
 		}
 
@@ -734,10 +738,14 @@ void RDSRdpTransportStream::runWorker()
 		if (readSession != nullptr)
 		{
 			std::array<std::uint8_t, RELAY_DEFAULT_MAXIMUM_PAYLOAD> data{};
+			std::size_t readCapacity = data.size();
+			long hintSize = 0;
+			if (readHintBuffer && SUCCEEDED(readHintBuffer->get_StorageSize(&hintSize)) && hintSize > 0)
+				readCapacity = (std::min)(readCapacity, static_cast<std::size_t>(hintSize));
 			std::size_t bytesRead = 0;
 			const int readResult = readSession->read(
 				data.data(),
-				data.size(),
+				readCapacity,
 				&bytesRead,
 				0);
 			if (readResult == ERROR_SUCCESS && bytesRead != 0)
@@ -763,9 +771,11 @@ void RDSRdpTransportStream::runWorker()
 		if (writeRequest.kcpSession != nullptr)
 		{
 			const std::uint64_t activityBeforeWrite = m_kcpActivityEpoch.load(std::memory_order_acquire);
+			const std::size_t chunkSize = (std::min)(
+				KCP_WRITE_CHUNK_BYTES, writeRequest.data.size() - writeRequest.acceptedBytes);
+			// Recheck backpressure between chunks even when RDP submits one large graphics update.
 			const int sendResult = writeRequest.kcpSession->write(
-				writeRequest.data.data(),
-				writeRequest.data.size());
+				writeRequest.data.data() + writeRequest.acceptedBytes, chunkSize);
 			if (sendResult == WSAEWOULDBLOCK || sendResult == WSAENOTCONN)
 			{
 				const auto now = std::chrono::steady_clock::now();
@@ -782,7 +792,18 @@ void RDSRdpTransportStream::runWorker()
 			else if (sendResult != ERROR_SUCCESS)
 				result = HRESULT_FROM_WIN32(sendResult);
 			else
-				sent = writeRequest.data.size();
+			{
+				writeRequest.acceptedBytes += chunkSize;
+				if (writeRequest.acceptedBytes < writeRequest.data.size())
+				{
+					const auto now = std::chrono::steady_clock::now();
+					deferredWrite = std::move(writeRequest);
+					deferredWriteActivityEpoch = activityBeforeWrite;
+					nextWriteAttempt = now;
+					writeDeadline = now + KCP_WRITE_TIMEOUT;
+					continue;
+				}
+			}
 		}
 		while (writeRequest.connection != nullptr
 			&& sent < writeRequest.data.size())

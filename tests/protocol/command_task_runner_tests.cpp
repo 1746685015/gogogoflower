@@ -19,6 +19,8 @@
 
 #include "command/command_task_runner.h"
 #include "command/terminal_task_runner.h"
+#include "remote/diagnostics.h"
+#include "remote/task_protocol.h"
 
 namespace
 {
@@ -122,6 +124,57 @@ bool TestLargeOutputDoesNotDeadlock()
 		&& result.exitCode == 0
 		&& output.size() == 1024U * 1024U;
 }
+bool TestInteractiveTerminalCrossDriveCdNormalization()
+{
+	using remote::NormalizeInteractiveTerminalCommand;
+	if (NormalizeInteractiveTerminalCommand(L"cd c:") != L"c:"
+		|| NormalizeInteractiveTerminalCommand(L"  CD C:  ") != L"C:"
+		|| NormalizeInteractiveTerminalCommand(L"cd c:\\Users") != L"cd /d c:\\Users"
+		|| NormalizeInteractiveTerminalCommand(L"cd \"C:\\Program Files\"") != L"cd /d \"C:\\Program Files\""
+		|| NormalizeInteractiveTerminalCommand(L"chdir d:\\") != L"cd /d d:\\"
+		|| NormalizeInteractiveTerminalCommand(L"cd /d C:\\Users") != L"cd /d C:\\Users"
+		|| NormalizeInteractiveTerminalCommand(L"cd ..") != L"cd .."
+		|| NormalizeInteractiveTerminalCommand(L"cd c:\\ && dir") != L"cd c:\\ && dir")
+	{
+		return false;
+	}
+	return true;
+}
+
+bool TestRichAiDiagnosticsCollector()
+{
+	std::wstring report;
+	if (FAILED(remote::CollectSelectedDiagnostics(remote::TASK_DIAGNOSTIC_ALL, 1U, true, &report))
+		|| report.empty())
+	{
+		return false;
+	}
+	for (const wchar_t *requiredKey : {
+		L"privacy=user-content-not-collected",
+		L"system.os_version=",
+		L"system.architecture=",
+		L"system.memory_mb=",
+		L"system.disks=",
+		L"system.services=",
+		L"system.top_processes_mem=",
+		L"display.count=",
+		L"application.rdp_sharer_dll="})
+	{
+		if (report.find(requiredKey) == std::wstring::npos)
+			return false;
+	}
+	std::vector<std::uint8_t> encoded;
+	if (remote::EncodeTaskText(report, &encoded) != remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+		|| encoded.empty()
+		|| encoded.size() > remote::TASK_MAXIMUM_TEXT_BYTES)
+	{
+		return false;
+	}
+	std::wstring decoded;
+	return remote::DecodeTaskText(encoded, &decoded)
+		== remote::RDSTaskDecodeResult::SuccessTaskDecodeResult
+		&& decoded == report;
+}
 }
 
 int main()
@@ -150,6 +203,16 @@ int main()
 	{
 		std::cerr << "Large command output draining test failed.\n";
 		return 5;
+	}
+	if (!TestInteractiveTerminalCrossDriveCdNormalization())
+	{
+		std::cerr << "Interactive terminal cross-drive cd normalization test failed.\n";
+		return 6;
+	}
+	if (!TestRichAiDiagnosticsCollector())
+	{
+		std::cerr << "Rich AI diagnostics collector test failed.\n";
+		return 7;
 	}
 	std::cout << "Command task runner tests passed.\n";
 	return 0;

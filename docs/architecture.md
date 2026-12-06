@@ -50,13 +50,13 @@ sequenceDiagram
 | Viewer Adapter | `AtlAxWin` ActiveX 宿主、invitation 与自定义 transport | 权限仲裁、Relay 会话表 |
 | RDP Transport | COM buffer、异步读写完成、Relay 字节适配、关闭与指标 | 解析或修改 RDP 内容 |
 | Relay Connection | 后台 DNS/TCP、TLS 后 HELLO、动态帧上限、心跳、帧收发、取消与清理 | 阻塞 UI、记录凭证 |
-| Win32 UI | 配置输入、状态/错误/活动日志、窗口生命周期 | 网络线程内直接操作控件 |
+| Win32 UI | 原生对话框与自绘工具栏/居中圆角输入框、全屏可收起/固定浮窗收纳篮、意外断连保护、状态/日志与 AI 提示词导出 | 网络线程内直接操作控件、非 Win32 UI 框架 |
 | Permission | 控制请求、唯一控制者、拒绝/释放/撤销和断开回收 | 隐蔽授权、跨 session 授权 |
-| Command Task | 逐次确认、Job Object、输出/退出码、超时/取消和审计 | 继承键鼠授权、隐蔽执行 |
-| File Task | 双向 offer、分块/偏移、ACK、resume、SHA-256 和原子提交 | 未经接收方选择目标、解析 RDP |
-| Terminal Task | 显式批准、持续 stdin/stdout、超时/中断、Job Object 清理 | 隐蔽 shell、继承其他权限 |
-| Diagnostics | 用户批准的有界系统/显示/会话摘要 | 自动上传 AI、自动执行建议、采集用户内容 |
-| Display / Recorder | 共享矩形切换、可见 AVI 录制和磁盘检查 | 隐蔽录制、音频、压缩编码 |
+| Command Task | 逐次确认、Job Object、输出/退出码、超时/取消、RDP 侧信道 `.bat` 下发和审计 | 继承键鼠授权、隐蔽执行 |
+| File Task | 双向 offer、分块/偏移、ACK、resume、SHA-256、原子提交、免授权全盘直传与需授权安全模式 | 解析 RDP |
+| Terminal Task | 显式批准、持续 stdin/stdout、跨盘 `cd /d` 规整、`cls` 清屏、超时/中断、纯 TLS 无 RDP 终端与自动降级通道 | 隐蔽 shell、继承其他权限 |
+| Diagnostics | 用户批准的有界脱敏系统/硬件/磁盘/网卡/服务/Top-10 进程/显示/DPI/RDP DLL 摘要与一键 Markdown 提示词导出 | 自动上传 AI、自动执行建议、采集用户隐私或密钥 |
+| Display / Recorder | 共享矩形切换、主控/被控双端可见 8 FPS VFW `MSVC` 压缩 AVI 录屏（含光标、1.9 GB 上限、UAC 帧保持）与磁盘检查 | 隐蔽录制、音频 |
 | Remote Browser / Backup | 授权根目录、路径限制、流式归档、复用校验传输 | 驱动级盘符、整机默认采集 |
 | Persistent Config | Credential Manager 仅保存 Relay 地址/端口、可见 HKCU 登录启动 | 持久化一次性 token、Windows 服务、规避安全软件 |
 | Device Identity | CNG 持久化不可导出 ECDSA P-256、签名临时 ECDH、信任指纹/最后连接/权限范围/撤销 | 把配对 token 当长期身份、自动授予键鼠权限 |

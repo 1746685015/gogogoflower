@@ -189,7 +189,7 @@ void RunRecording(RDSScreenRecorder::RDSRecorderData *data)
 			screen,
 			data->bounds.left,
 			data->bounds.top,
-			SRCCOPY | CAPTUREBLT) || !GdiFlush()))
+			SRCCOPY) || !GdiFlush()))
 			result = CaptureFailure();
 		if (SUCCEEDED(result))
 		{

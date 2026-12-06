@@ -20,7 +20,12 @@ namespace
 constexpr wchar_t DISPLAY_OPTIONS_CHANNEL_NAME[] = L"RDSOpt";
 constexpr std::wstring_view BATCH_GRANT_PREFIX = L"2G";
 constexpr std::wstring_view BATCH_SUBMIT_PREFIX = L"2B";
+constexpr std::wstring_view TELEMETRY_STATUS_PREFIX = L"3S";
+constexpr std::wstring_view TELEMETRY_PROBE_PREFIX = L"3P";
+constexpr std::wstring_view TELEMETRY_REPLY_PREFIX = L"3A";
+constexpr std::wstring_view TELEMETRY_FOLDER_PREFIX = L"3F";
 constexpr std::size_t MAXIMUM_BATCH_UNITS = CONST_MAX_CHANNEL_MESSAGE_SIZE / sizeof(wchar_t);
+constexpr std::size_t MAXIMUM_TELEMETRY_TEXT_UNITS = 96U;
 
 bool IsBatchText(std::wstring_view text)
 {
@@ -28,8 +33,10 @@ bool IsBatchText(std::wstring_view text)
 		&& text.find(L'\0') == std::wstring_view::npos;
 }
 
-bool ReadBatchNumber(std::wstring_view text, std::uint64_t *number)
+bool ReadUnsignedNumber(std::wstring_view text, std::uint64_t *number)
 {
+	if (text.empty())
+		return false;
 	*number = 0;
 	for (const auto character : text)
 	{
@@ -40,7 +47,12 @@ bool ReadBatchNumber(std::wstring_view text, std::uint64_t *number)
 			return false;
 		*number = *number * 10 + digit;
 	}
-	return *number != 0;
+	return true;
+}
+
+bool ReadBatchNumber(std::wstring_view text, std::uint64_t *number)
+{
+	return ReadUnsignedNumber(text, number) && *number != 0;
 }
 
 class RDSDisplayOptionsChannelEvents final : public Microsoft::WRL::RuntimeClass<
@@ -48,9 +60,11 @@ class RDSDisplayOptionsChannelEvents final : public Microsoft::WRL::RuntimeClass
 {
 public:
 	RDSDisplayOptionsChannelEvents(remote::RDSRdpDisplayOptionsChannel::Receive receive,
-		remote::RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch)
+		remote::RDSRdpDisplayOptionsChannel::ReceiveBatch receiveBatch,
+		remote::RDSRdpDisplayOptionsChannel::ReceiveTelemetry receiveTelemetry)
 		: m_receive(std::move(receive))
 		, m_receiveBatch(std::move(receiveBatch))
+		, m_receiveTelemetry(std::move(receiveTelemetry))
 	{
 	}
 
@@ -100,6 +114,12 @@ public:
 		remote::RDSDisplayOptionOperation operation = remote::RDSDisplayOptionOperation::RestoreWallpaperDisplayOption;
 		if (remote::DecodeDisplayOptionMessage(message, &operation))
 			m_receive(args[1].lVal, operation);
+		else if (m_receiveTelemetry && !message.empty() && message[0] == L'3')
+		{
+			remote::RDSDisplayTelemetryMessage telemetry;
+			if (remote::DecodeDisplayTelemetryMessage(message, &telemetry))
+				m_receiveTelemetry(args[1].lVal, std::move(telemetry));
+		}
 		else if (m_receiveBatch)
 		{
 			remote::RDSRdpBatchMessage batch;
@@ -112,6 +132,7 @@ public:
 private:
 	remote::RDSRdpDisplayOptionsChannel::Receive m_receive;
 	remote::RDSRdpDisplayOptionsChannel::ReceiveBatch m_receiveBatch;
+	remote::RDSRdpDisplayOptionsChannel::ReceiveTelemetry m_receiveTelemetry;
 };
 }
 
@@ -340,6 +361,139 @@ bool DecodeRdpBatchMessage(std::wstring_view encoded, RDSRdpBatchMessage *messag
 	return true;
 }
 
+bool EncodeDisplayTelemetryMessage(const RDSDisplayTelemetryMessage &message, std::wstring *encoded)
+{
+	if (encoded == nullptr)
+		return false;
+	switch (message.operation)
+	{
+	case RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry:
+		if ((message.colorDepth != 8 && message.colorDepth != 16 && message.colorDepth != 24 && message.colorDepth != 32)
+			|| message.qualityMode < 0 || message.qualityMode > 2)
+		{
+			return false;
+		}
+		*encoded = std::wstring(TELEMETRY_STATUS_PREFIX)
+			+ (message.modernCapture ? L"1," : L"0,")
+			+ (message.pacingSupported ? L"1," : L"0,")
+			+ std::to_wstring(message.colorDepth) + L","
+			+ (message.animationsSuppressed ? L"1," : L"0,")
+			+ std::to_wstring(message.qualityMode) + L","
+			+ (message.mirrorCursorSupported ? L"1" : L"0");
+		return true;
+	case RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry:
+		if (message.sequence == 0)
+			return false;
+		*encoded = std::wstring(TELEMETRY_PROBE_PREFIX) + std::to_wstring(message.sequence);
+		return true;
+	case RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry:
+		if (message.sequence == 0)
+			return false;
+		*encoded = std::wstring(TELEMETRY_REPLY_PREFIX)
+			+ std::to_wstring(message.sequence) + L","
+			+ std::to_wstring(message.hostQueueMs) + L","
+			+ std::to_wstring(message.hostPendingKb);
+		return true;
+	case RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry:
+		if (message.text.size() > MAXIMUM_TELEMETRY_TEXT_UNITS || !IsBatchText(message.text))
+			return false;
+		*encoded = std::wstring(TELEMETRY_FOLDER_PREFIX) + message.text;
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool DecodeDisplayTelemetryMessage(std::wstring_view encoded, RDSDisplayTelemetryMessage *message)
+{
+	if (message == nullptr || encoded.size() < 3 || encoded.size() > MAXIMUM_BATCH_UNITS)
+		return false;
+	auto nextField = [](std::wstring_view &remaining, std::wstring_view *field)
+	{
+		if (remaining.empty())
+			return false;
+		const std::size_t comma = remaining.find(L',');
+		if (comma == std::wstring_view::npos)
+		{
+			*field = remaining;
+			remaining = {};
+			return true;
+		}
+		*field = remaining.substr(0, comma);
+		remaining.remove_prefix(comma + 1);
+		return !remaining.empty();
+	};
+	RDSDisplayTelemetryMessage parsed;
+	if (encoded.substr(0, TELEMETRY_STATUS_PREFIX.size()) == TELEMETRY_STATUS_PREFIX)
+	{
+		std::wstring_view rest = encoded.substr(TELEMETRY_STATUS_PREFIX.size());
+		std::wstring_view fields[6];
+		for (auto &field : fields)
+		{
+			if (!nextField(rest, &field))
+				return false;
+		}
+		if (!rest.empty())
+			return false;
+		std::uint64_t values[6] = {};
+		for (std::size_t i = 0; i < 6; ++i)
+		{
+			if (!ReadUnsignedNumber(fields[i], &values[i]))
+				return false;
+		}
+		if (values[0] > 1 || values[1] > 1 || values[3] > 1 || values[4] > 2 || values[5] > 1
+			|| (values[2] != 8 && values[2] != 16 && values[2] != 24 && values[2] != 32))
+		{
+			return false;
+		}
+		parsed.operation = RDSDisplayTelemetryOperation::HostStatusDisplayTelemetry;
+		parsed.modernCapture = values[0] != 0;
+		parsed.pacingSupported = values[1] != 0;
+		parsed.colorDepth = static_cast<long>(values[2]);
+		parsed.animationsSuppressed = values[3] != 0;
+		parsed.qualityMode = static_cast<long>(values[4]);
+		parsed.mirrorCursorSupported = values[5] != 0;
+		*message = std::move(parsed);
+		return true;
+	}
+	if (encoded.substr(0, TELEMETRY_PROBE_PREFIX.size()) == TELEMETRY_PROBE_PREFIX)
+	{
+		if (!ReadBatchNumber(encoded.substr(TELEMETRY_PROBE_PREFIX.size()), &parsed.sequence))
+			return false;
+		parsed.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
+		*message = std::move(parsed);
+		return true;
+	}
+	if (encoded.substr(0, TELEMETRY_REPLY_PREFIX.size()) == TELEMETRY_REPLY_PREFIX)
+	{
+		std::wstring_view rest = encoded.substr(TELEMETRY_REPLY_PREFIX.size());
+		std::wstring_view f0;
+		std::wstring_view f1;
+		std::wstring_view f2;
+		if (!nextField(rest, &f0) || !nextField(rest, &f1) || !nextField(rest, &f2) || !rest.empty()
+			|| !ReadBatchNumber(f0, &parsed.sequence)
+			|| !ReadUnsignedNumber(f1, &parsed.hostQueueMs)
+			|| !ReadUnsignedNumber(f2, &parsed.hostPendingKb))
+		{
+			return false;
+		}
+		parsed.operation = RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry;
+		*message = std::move(parsed);
+		return true;
+	}
+	if (encoded.substr(0, TELEMETRY_FOLDER_PREFIX.size()) == TELEMETRY_FOLDER_PREFIX)
+	{
+		const std::wstring_view folder = encoded.substr(TELEMETRY_FOLDER_PREFIX.size());
+		if (folder.size() > MAXIMUM_TELEMETRY_TEXT_UNITS || !IsBatchText(folder))
+			return false;
+		parsed.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
+		parsed.text.assign(folder);
+		*message = std::move(parsed);
+		return true;
+	}
+	return false;
+}
+
 RDSRdpDisplayOptionsChannel::~RDSRdpDisplayOptionsChannel()
 {
 	close();
@@ -349,7 +503,8 @@ HRESULT RDSRdpDisplayOptionsChannel::open(
 	IUnknown *owner,
 	IRDPSRAPIVirtualChannelManager *manager,
 	Receive receive,
-	ReceiveBatch receiveBatch)
+	ReceiveBatch receiveBatch,
+	ReceiveTelemetry receiveTelemetry)
 {
 	if (m_channel)
 		return S_OK;
@@ -363,10 +518,11 @@ HRESULT RDSRdpDisplayOptionsChannel::open(
 	if (SUCCEEDED(result))
 		result = container->FindConnectionPoint(__uuidof(_IRDPSessionEvents), m_events.GetAddressOf());
 	if (SUCCEEDED(result))
-		result = manager->CreateVirtualChannel(name.value(), CHANNEL_PRIORITY_MED, CHANNEL_FLAGS_LEGACY, m_channel.GetAddressOf());
+		result = manager->CreateVirtualChannel(name.value(), CHANNEL_PRIORITY_HI, CHANNEL_FLAGS_LEGACY, m_channel.GetAddressOf());
 	if (SUCCEEDED(result))
 	{
-		auto events = Microsoft::WRL::Make<RDSDisplayOptionsChannelEvents>(std::move(receive), std::move(receiveBatch));
+		auto events = Microsoft::WRL::Make<RDSDisplayOptionsChannelEvents>(
+			std::move(receive), std::move(receiveBatch), std::move(receiveTelemetry));
 		result = events ? m_events->Advise(events.Get(), &m_cookie) : E_OUTOFMEMORY;
 	}
 	if (FAILED(result))
@@ -397,6 +553,17 @@ HRESULT RDSRdpDisplayOptionsChannel::sendBatch(long attendee, const RDSRdpBatchM
 		return CO_E_NOTINITIALIZED;
 	std::wstring encoded;
 	if (!EncodeRdpBatchMessage(message, &encoded))
+		return E_INVALIDARG;
+	RDSScopedBStr data(encoded.c_str());
+	return data.isValid() ? m_channel->SendData(data.value(), attendee, 0) : E_OUTOFMEMORY;
+}
+
+HRESULT RDSRdpDisplayOptionsChannel::sendTelemetry(long attendee, const RDSDisplayTelemetryMessage &message)
+{
+	if (!m_channel)
+		return CO_E_NOTINITIALIZED;
+	std::wstring encoded;
+	if (!EncodeDisplayTelemetryMessage(message, &encoded))
 		return E_INVALIDARG;
 	RDSScopedBStr data(encoded.c_str());
 	return data.isValid() ? m_channel->SendData(data.value(), attendee, 0) : E_OUTOFMEMORY;

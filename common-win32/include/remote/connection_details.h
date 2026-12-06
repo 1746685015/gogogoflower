@@ -25,6 +25,7 @@ public:
 	void show(HWND owner, HINSTANCE instance, std::function<RDSConnectionCounters()> counters,
 		std::function<HWND()> surface);
 	void close();
+	HWND handle() const { return m_dialog; }
 
 private:
 	RDSConnectionDetails(const RDSConnectionDetails &) = delete;
@@ -46,6 +47,8 @@ private:
 	bool m_hasSignature = false;
 	unsigned int m_samples = 0;
 	unsigned int m_changedSamples = 0;
+	bool m_useFallbackSampling = false;
+	unsigned int m_zeroPaintActiveTicks = 0;
 	ULONGLONG m_lastUpdate = 0;
 	RDSConnectionCounters m_previous{};
 	std::function<RDSConnectionCounters()> m_counters;

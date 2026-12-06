@@ -670,6 +670,8 @@ bool MeasureVisualLatency(
 	{
 		return false;
 	}
+	// The marker coordinates below assume an adaptive/aspect-preserving viewport.
+	viewer->setScaleMode(remote::RDSViewerScaleMode::SmartFillScaleMode);
 	viewer->resize(viewportWidth, viewportHeight);
 	RECT markerBounds{};
 	if (!GetWindowRect(marker.get(), &markerBounds))
