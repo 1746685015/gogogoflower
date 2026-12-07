@@ -24,6 +24,7 @@ constexpr std::wstring_view TELEMETRY_STATUS_PREFIX = L"3S";
 constexpr std::wstring_view TELEMETRY_PROBE_PREFIX = L"3P";
 constexpr std::wstring_view TELEMETRY_REPLY_PREFIX = L"3A";
 constexpr std::wstring_view TELEMETRY_FOLDER_PREFIX = L"3F";
+constexpr std::wstring_view TELEMETRY_CONTROL_POLICY_PREFIX = L"3C";
 constexpr std::size_t MAXIMUM_BATCH_UNITS = CONST_MAX_CHANNEL_MESSAGE_SIZE / sizeof(wchar_t);
 constexpr std::size_t MAXIMUM_TELEMETRY_TEXT_UNITS = 96U;
 
@@ -399,6 +400,11 @@ bool EncodeDisplayTelemetryMessage(const RDSDisplayTelemetryMessage &message, st
 			return false;
 		*encoded = std::wstring(TELEMETRY_FOLDER_PREFIX) + message.text;
 		return true;
+	case RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry:
+		*encoded = std::wstring(TELEMETRY_CONTROL_POLICY_PREFIX)
+			+ (message.requireControlApproval ? L"1," : L"0,")
+			+ (message.controlOccupied ? L"1" : L"0");
+		return true;
 	default:
 		return false;
 	}
@@ -488,6 +494,25 @@ bool DecodeDisplayTelemetryMessage(std::wstring_view encoded, RDSDisplayTelemetr
 			return false;
 		parsed.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
 		parsed.text.assign(folder);
+		*message = std::move(parsed);
+		return true;
+	}
+	if (encoded.substr(0, TELEMETRY_CONTROL_POLICY_PREFIX.size()) == TELEMETRY_CONTROL_POLICY_PREFIX)
+	{
+		std::wstring_view rest = encoded.substr(TELEMETRY_CONTROL_POLICY_PREFIX.size());
+		std::wstring_view f0;
+		std::wstring_view f1;
+		std::uint64_t approval = 0;
+		std::uint64_t occupied = 0;
+		if (!nextField(rest, &f0) || !nextField(rest, &f1) || !rest.empty()
+			|| !ReadUnsignedNumber(f0, &approval) || !ReadUnsignedNumber(f1, &occupied)
+			|| approval > 1 || occupied > 1)
+		{
+			return false;
+		}
+		parsed.operation = RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry;
+		parsed.requireControlApproval = approval != 0;
+		parsed.controlOccupied = occupied != 0;
 		*message = std::move(parsed);
 		return true;
 	}

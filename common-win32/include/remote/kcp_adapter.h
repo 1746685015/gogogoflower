@@ -47,6 +47,7 @@ struct RDSKcpMetrics
 	RDSKcpMetrics();
 
 	std::uint64_t acknowledgedSegments;
+	std::uint64_t selectiveAcknowledgedSegments = 0;
 	std::uint64_t settledDatagrams = 0;
 	std::uint64_t missingDatagrams = 0;
 	std::uint32_t timeoutRetransmissions;

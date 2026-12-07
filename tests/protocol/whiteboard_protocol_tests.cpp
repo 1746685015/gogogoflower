@@ -160,8 +160,33 @@ bool CheckDisplayTelemetryProtocol()
 		return false;
 	}
 
+	RDSDisplayTelemetryMessage policy;
+	policy.operation = RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry;
+	policy.requireControlApproval = true;
+	policy.controlOccupied = false;
+	if (!EncodeDisplayTelemetryMessage(policy, &encoded)
+		|| encoded != L"3C1,0"
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != policy.operation
+		|| !decoded.requireControlApproval
+		|| decoded.controlOccupied)
+	{
+		return false;
+	}
+	policy.requireControlApproval = false;
+	policy.controlOccupied = true;
+	if (!EncodeDisplayTelemetryMessage(policy, &encoded)
+		|| encoded != L"3C0,1"
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.requireControlApproval
+		|| !decoded.controlOccupied)
+	{
+		return false;
+	}
+
 	for (const auto *invalid : {L"", L"3", L"3S", L"3S0,0,16,1,0", L"3S0,0,99,1,0,0",
-		L"3P0", L"3A0,10,20", L"3A1,10", L"3F", L"3Fbad\nfolder"})
+		L"3P0", L"3A0,10,20", L"3A1,10", L"3F", L"3Fbad\nfolder",
+		L"3C", L"3C1", L"3C2,0", L"3C0,1,0"})
 	{
 		if (DecodeDisplayTelemetryMessage(invalid, &decoded))
 			return false;

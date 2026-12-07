@@ -307,6 +307,8 @@ void RDSServerSessionController::setDeviceAccessPolicy(
 void RDSServerSessionController::setRequireControlApproval(bool requireApproval)
 {
 	m_requireControlApproval = requireApproval;
+	if (m_sharing.isOpen())
+		sendHostDisplayStatus();
 }
 
 unsigned int RDSServerSessionController::authLockoutRemainingSeconds() const
@@ -550,6 +552,11 @@ void RDSServerSessionController::sendHostDisplayStatus()
 	if (!m_sharing.isOpen())
 		return;
 	(void)m_sharing.sendDisplayTelemetry(m_sharing.buildHostDisplayStatus());
+	RDSDisplayTelemetryMessage policy;
+	policy.operation = RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry;
+	policy.requireControlApproval = m_requireControlApproval;
+	policy.controlOccupied = m_controllerSessionId != RDSRelaySessionId{};
+	(void)m_sharing.sendDisplayTelemetry(policy);
 }
 
 void RDSServerSessionController::receiveAudio(long sender, const RDSAudioChannelMessage &message)
@@ -1038,139 +1045,211 @@ HRESULT RDSServerSessionController::openParticipant(
 	if (kcpSession && kcpSession->state() != RDSKcpUdpSessionState::ActiveKcpUdpSessionState)
 		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
-	*operation = L"Open Windows RDP Sharing";
-	HRESULT result = ensureSharingOpen(!loopback);
-	if (FAILED(result))
-		return result;
-	m_connection = connection;
-
-	RDSServerParticipant participant;
-	participant.fileApprovalPending = false;
-	participant.readiness = readiness;
-	*operation = L"Start RDP Viewer negotiation";
-	if (!participant.readiness.beginViewerStartup())
-		return HRESULT_FROM_WIN32(ERROR_NOT_READY);
-	std::wstring connectionString;
-	std::vector<std::uint8_t> invitation;
-	const std::wstring participantName = ParticipantName(sessionId);
-	*operation = L"Create Windows RDP invitation";
-	result = m_sharing.createInvitation(participantName, &connectionString);
-	if (FAILED(result) && m_sharing.isAudioChannelOpen()
-		&& !m_sharing.buildHostDisplayStatus().modernCapture)
+	bool hasOtherDesktopParticipant = false;
+	for (const auto &entry : m_participants)
 	{
-		m_sharing.disableAudio();
-		result = m_sharing.createInvitation(participantName, &connectionString);
-	}
-	std::uint16_t localPort = 0;
-	std::wstring localAddress;
-	if (SUCCEEDED(result) && loopback)
-	{
-		*operation = L"Read Windows RDP invitation TCP endpoint";
-		result = GetInvitationTcpEndpoint(connectionString, &localAddress, &localPort);
-	}
-	if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
-	{
-		*operation = L"Encode RDP invitation";
-		result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-	}
-	ClearSensitiveString(&connectionString);
-	participant.name = participantName;
-	participant.controlPending = false;
-	participant.authorizedFileRoot.clear();
-	participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
-	participant.kcpSession = std::move(kcpSession);
-	participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
-	if (participant.kcpSession)
-	{
-		const auto hostStatus = m_sharing.buildHostDisplayStatus();
-		if (!hostStatus.modernCapture)
+		if (!entry.second.fileOnly && !entry.second.terminalOnly)
 		{
-			const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
-			std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
-				? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
-			if (!m_audioAttendees.empty())
-				baseQueueMs = (std::min<std::uint64_t>)(baseQueueMs, 24ULL);
-			const std::uint64_t targetQueueMs = (m_controllerSessionId != RDSRelaySessionId{}
-				&& sessionId != m_controllerSessionId)
-				? (std::max<std::uint64_t>)(baseQueueMs, 50ULL) : baseQueueMs;
-			participant.kcpSession->setTargetUnsentQueueMilliseconds(targetQueueMs);
+			hasOtherDesktopParticipant = true;
+			break;
 		}
 	}
-	if (participant.kcpSession)
+
+	HRESULT result = E_FAIL;
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
-			participant.kcpSession.get());
-	}
-	else
-	{
-		participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
-			connection,
-			sessionId);
-	}
-	if (SUCCEEDED(result))
-	{
-		participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
-		participant.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
+		const bool reusedWarmSharing = m_sharing.isOpen() && !hasOtherDesktopParticipant;
+		*operation = L"Open Windows RDP Sharing";
+		result = ensureSharingOpen(!loopback);
+		if (FAILED(result))
 		{
-			return withRemoteInputPaused(action);
-		});
-		participant.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
-			std::wstring *destination)
-		{
-			return approveManagedDestination(sessionId, offer, destination);
-		});
-		participant.fileTasks->setReceiveFolderCallback([this, sessionId](const std::wstring &folderDisplayName)
-		{
-			if (m_displayOptionsSessionId == sessionId && !folderDisplayName.empty())
+			if (attempt == 0 && reusedWarmSharing && !m_screenRecorder.isRecording()
+				&& !IsMissingRdpComponent(result)
+				&& !(!loopback && result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)))
 			{
-				RDSDisplayTelemetryMessage message;
-				message.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
-				message.text = folderDisplayName;
-				(void)m_sharing.sendDisplayTelemetry(message);
+				stopRemoteAudioCapture();
+				m_sharingIdleCloseDeadline = {};
+				m_sharing.close();
+				continue;
 			}
-		});
-	}
-	if (SUCCEEDED(result) && !participant.stream)
-	{
-		*operation = L"Allocate RDP transport stream";
-		result = E_OUTOFMEMORY;
-	}
-	if (SUCCEEDED(result))
-	{
-		if (loopback)
+			if (kcpSession)
+				kcpSession->stop();
+			if (!hasOtherDesktopParticipant && m_pendingTransports.empty()
+				&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
+			{
+				stopRemoteAudioCapture();
+				m_sharingIdleCloseDeadline = {};
+				m_sharing.close();
+			}
+			return result;
+		}
+		m_connection = connection;
+
+		RDSServerParticipant participant;
+		participant.fileApprovalPending = false;
+		participant.readiness = readiness;
+		*operation = L"Start RDP Viewer negotiation";
+		if (!participant.readiness.beginViewerStartup())
 		{
-			*operation = L"Start local RDP bridge";
-			participant.bridge = std::make_unique<RDSLoopbackBridge>();
-			result = participant.bridge->connect(participant.stream.Get(), localAddress, localPort);
+			if (kcpSession)
+				kcpSession->stop();
+			if (!hasOtherDesktopParticipant && m_pendingTransports.empty()
+				&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
+			{
+				stopRemoteAudioCapture();
+				m_sharingIdleCloseDeadline = {};
+				m_sharing.close();
+			}
+			return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+		}
+		std::wstring connectionString;
+		std::vector<std::uint8_t> invitation;
+		const std::wstring participantName = ParticipantName(sessionId);
+		*operation = L"Create Windows RDP invitation";
+		result = m_sharing.createInvitation(participantName, &connectionString);
+		if (FAILED(result) && m_sharing.isAudioChannelOpen()
+			&& !m_sharing.buildHostDisplayStatus().modernCapture)
+		{
+			m_sharing.disableAudio();
+			result = m_sharing.createInvitation(participantName, &connectionString);
+		}
+		std::uint16_t localPort = 0;
+		std::wstring localAddress;
+		if (SUCCEEDED(result) && loopback)
+		{
+			*operation = L"Read Windows RDP invitation TCP endpoint";
+			result = GetInvitationTcpEndpoint(connectionString, &localAddress, &localPort);
+		}
+		if (SUCCEEDED(result) && !WideToInvitation(connectionString, &invitation))
+		{
+			*operation = L"Encode RDP invitation";
+			result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+		}
+		ClearSensitiveString(&connectionString);
+		participant.name = participantName;
+		participant.controlPending = false;
+		participant.authorizedFileRoot.clear();
+		participant.fileTasks = std::make_shared<RDSFileTaskController>(L"server", true);
+		participant.kcpSession = std::move(kcpSession);
+		participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
+		if (participant.kcpSession)
+		{
+			const auto hostStatus = m_sharing.buildHostDisplayStatus();
+			if (!hostStatus.modernCapture)
+			{
+				const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+				std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
+					? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
+				if (!m_audioAttendees.empty())
+					baseQueueMs = (std::min<std::uint64_t>)(baseQueueMs, 24ULL);
+				const std::uint64_t targetQueueMs = (m_controllerSessionId != RDSRelaySessionId{}
+					&& sessionId != m_controllerSessionId)
+					? (std::max<std::uint64_t>)(baseQueueMs, 50ULL) : baseQueueMs;
+				participant.kcpSession->setTargetUnsentQueueMilliseconds(targetQueueMs);
+			}
+		}
+		if (participant.kcpSession)
+		{
+			participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
+				participant.kcpSession.get());
 		}
 		else
 		{
-			*operation = L"Start direct RDP transport";
-			result = m_sharing.connectUsingTransportStream(
-				participant.stream.Get(), participant.name, participant.name);
+			participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
+				connection,
+				sessionId);
 		}
-	}
-	if (SUCCEEDED(result))
-	{
-		*operation = L"Send RDP invitation to the relay";
-		const int sendResult = connection->sendInvitation(sessionId, invitation);
-		if (sendResult != ERROR_SUCCESS)
-			result = HRESULT_FROM_WIN32(sendResult);
-	}
-	ClearSensitiveBytes(&invitation);
-	if (FAILED(result))
-	{
+		if (SUCCEEDED(result))
+		{
+			participant.fileTasks->initialize(GetParent(m_sessionHost), connection, sessionId);
+			participant.fileTasks->setLocalApproval([this](const std::function<HRESULT()> &action)
+			{
+				return withRemoteInputPaused(action);
+			});
+			participant.fileTasks->setManagedDestination([this, sessionId](std::uint64_t, const RDSFileOffer &offer,
+				std::wstring *destination)
+			{
+				return approveManagedDestination(sessionId, offer, destination);
+			});
+			participant.fileTasks->setReceiveFolderCallback([this, sessionId](const std::wstring &folderDisplayName)
+			{
+				if (m_displayOptionsSessionId == sessionId && !folderDisplayName.empty())
+				{
+					RDSDisplayTelemetryMessage message;
+					message.operation = RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry;
+					message.text = folderDisplayName;
+					(void)m_sharing.sendDisplayTelemetry(message);
+				}
+			});
+		}
+		if (SUCCEEDED(result) && !participant.stream)
+		{
+			*operation = L"Allocate RDP transport stream";
+			result = E_OUTOFMEMORY;
+		}
+		if (SUCCEEDED(result))
+		{
+			if (loopback)
+			{
+				*operation = L"Start local RDP bridge";
+				participant.bridge = std::make_unique<RDSLoopbackBridge>();
+				result = participant.bridge->connect(participant.stream.Get(), localAddress, localPort);
+			}
+			else
+			{
+				*operation = L"Start direct RDP transport";
+				result = m_sharing.connectUsingTransportStream(
+					participant.stream.Get(), participant.name, participant.name);
+			}
+		}
+		bool relaySendFailed = false;
+		if (SUCCEEDED(result))
+		{
+			*operation = L"Send RDP invitation to the relay";
+			const int sendResult = connection->sendInvitation(sessionId, invitation);
+			if (sendResult != ERROR_SUCCESS)
+			{
+				relaySendFailed = true;
+				result = HRESULT_FROM_WIN32(sendResult);
+			}
+		}
+		ClearSensitiveBytes(&invitation);
+		if (SUCCEEDED(result))
+		{
+			m_participants.emplace(sessionId, std::move(participant));
+			return S_OK;
+		}
 		if (participant.bridge)
 			participant.bridge->stop();
+		if (participant.fileTasks)
+			participant.fileTasks->stop();
 		if (participant.stream)
 			participant.stream->shutdown();
+		// If a cached warm Win7/8 sharing session is wedged, recycle it once before failing the reconnect.
+		if (attempt == 0 && reusedWarmSharing && !relaySendFailed && !m_screenRecorder.isRecording()
+			&& !IsMissingRdpComponent(result)
+			&& !(!loopback && result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+			&& (!participant.kcpSession
+				|| participant.kcpSession->state() == RDSKcpUdpSessionState::ActiveKcpUdpSessionState))
+		{
+			kcpSession = std::move(participant.kcpSession);
+			stopRemoteAudioCapture();
+			m_sharingIdleCloseDeadline = {};
+			m_sharing.close();
+			continue;
+		}
 		if (participant.kcpSession)
 			participant.kcpSession->stop();
+		if (!hasOtherDesktopParticipant && m_pendingTransports.empty()
+			&& m_recoveringSessions.empty() && !m_screenRecorder.isRecording())
+		{
+			stopRemoteAudioCapture();
+			m_sharingIdleCloseDeadline = {};
+			m_sharing.close();
+		}
 		return result;
 	}
-
-	m_participants.emplace(sessionId, std::move(participant));
-	return S_OK;
+	return result;
 }
 
 HRESULT RDSServerSessionController::onDataOffer(
@@ -1754,6 +1833,8 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		participant->second.kcpSession->stop();
 	if (participant->second.fileTasks)
 		participant->second.fileTasks->stop();
+	if (!participant->second.fileOnly && !participant->second.terminalOnly)
+		m_sharing.disconnectAttendee(participant->second.name);
 	if (controllerDisconnected)
 	{
 		m_whiteboard.close();
@@ -3267,6 +3348,12 @@ HRESULT RDSServerSessionController::recoverTransport(
 	std::wstring *status)
 {
 	onParticipantDisconnected(sessionId);
+	if (m_sharingIdleCloseDeadline != std::chrono::steady_clock::time_point{})
+	{
+		// Abnormal transport failure: recycle Win7/8 sharing session cleanly instead of holding it warm.
+		m_sharingIdleCloseDeadline = {};
+		m_sharing.close();
+	}
 	if (m_deviceAccessBinding != RDSSha256Digest{})
 	{
 		m_connection->closeSession(sessionId);
@@ -3451,6 +3538,11 @@ HRESULT RDSServerSessionController::updateControlLease(
 					*status = RdpFailure(L"Local RDP bridge closed", result);
 					m_connection->closeSession(sessionId);
 					onParticipantDisconnected(sessionId);
+					if (m_sharingIdleCloseDeadline != std::chrono::steady_clock::time_point{})
+					{
+						m_sharingIdleCloseDeadline = {};
+						m_sharing.close();
+					}
 					*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
 					return S_OK;
 				}
@@ -3462,6 +3554,11 @@ HRESULT RDSServerSessionController::updateControlLease(
 				const RDSRelaySessionId sessionId = participant.first;
 				m_connection->closeSession(sessionId);
 				onParticipantDisconnected(sessionId);
+				if (m_sharingIdleCloseDeadline != std::chrono::steady_clock::time_point{})
+				{
+					m_sharingIdleCloseDeadline = {};
+					m_sharing.close();
+				}
 				*status = ParticipantName(sessionId) + L" [Viewer Failed] Authentication timed out; session closed.";
 				*nextButtonLabel = m_controllerSessionId == RDSRelaySessionId() ? L"Approve request" : L"Revoke control";
 				return S_OK;

@@ -74,6 +74,10 @@ int wmain()
 		WSANO_DATA,
 		WSANO_RECOVERY,
 		WSAEADDRNOTAVAIL,
+		WSAEWOULDBLOCK,
+		WSAENOBUFS,
+		WSAENOTCONN,
+		WSAESHUTDOWN,
 	};
 	for (const int code : retryableErrors)
 	{

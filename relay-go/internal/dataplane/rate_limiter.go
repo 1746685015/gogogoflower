@@ -7,14 +7,14 @@ import (
 )
 
 const (
-	defaultMaximumPacketsPerSecond = 5000
-	defaultMaximumBytesPerSecond   = 10 * 1024 * 1024
-	defaultPacketBurst             = 1000
-	defaultByteBurst               = 2 * 1024 * 1024
-	DefaultGlobalPacketsPerSecond  = 20_000
-	DefaultGlobalBytesPerSecond    = 16 * 1024 * 1024
-	DefaultGlobalPacketBurst       = 4000
-	DefaultGlobalByteBurst         = 4 * 1024 * 1024
+	defaultMaximumPacketsPerSecond = 20_000
+	defaultMaximumBytesPerSecond   = 20 * 1024 * 1024
+	defaultPacketBurst             = 4000
+	defaultByteBurst               = 4 * 1024 * 1024
+	DefaultGlobalPacketsPerSecond  = 50_000
+	DefaultGlobalBytesPerSecond    = 40 * 1024 * 1024
+	DefaultGlobalPacketBurst       = 10_000
+	DefaultGlobalByteBurst         = 8 * 1024 * 1024
 	defaultMaximumTrackedRoutes    = 8192
 	defaultLimiterIdleTime         = 5 * time.Minute
 )

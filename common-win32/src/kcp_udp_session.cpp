@@ -53,16 +53,18 @@ constexpr std::size_t KCP_WORKER_READ_CHUNK_SIZE = 32U * 1024U;
 constexpr std::size_t KCP_WORKER_WRITE_CHUNK_SIZE = 16U * 1024U;
 constexpr std::size_t KCP_MINIMUM_UNSENT_BUDGET_BYTES = 16U * 1024U;
 constexpr std::size_t KCP_INITIAL_UNSENT_BUDGET_BYTES = 32U * 1024U;
-constexpr std::size_t KCP_MAXIMUM_UNSENT_BUDGET_BYTES = 128U * 1024U;
+constexpr std::size_t KCP_MAXIMUM_UNSENT_BUDGET_BYTES = 320U * 1024U;
 constexpr std::uint64_t KCP_TARGET_UNSENT_QUEUE_MS = 40ULL;
 constexpr std::size_t KCP_SEGMENT_PAYLOAD_MSS = remote::KCP_MAXIMUM_DATAGRAM_SIZE - 24U;
-constexpr std::size_t KCP_RECEIVE_STAGING_BYTES = 128U * 1024U;
+constexpr std::size_t KCP_RECEIVE_STAGING_BYTES = 512U * 1024U;
 constexpr std::size_t KCP_RECEIVE_PRESSURE_DIVISOR = 4U;
-constexpr std::size_t KCP_MAXIMUM_RECEIVE_BATCH = 256;
-constexpr int KCP_UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024;
+constexpr std::size_t KCP_MAXIMUM_RECEIVE_BATCH = 512;
+constexpr int KCP_UDP_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024;
 constexpr auto KCP_FAST_REBIND_PROBE_IDLE = std::chrono::milliseconds(2000);
 constexpr auto KCP_FAST_REBIND_PROBE_COOLDOWN = std::chrono::milliseconds(1500);
 constexpr auto KCP_SOCKET_RECREATE_COOLDOWN = std::chrono::milliseconds(1000);
+constexpr auto KCP_SILENT_NAT_RECREATE_IDLE = std::chrono::milliseconds(10000);
+constexpr auto KCP_SILENT_NAT_RECREATE_COOLDOWN = std::chrono::milliseconds(10000);
 
 bool IsTransientUdpNetworkError(int errorCode)
 {
@@ -320,12 +322,12 @@ namespace remote
 {
 
 RDSKcpUdpSessionConfiguration::RDSKcpUdpSessionConfiguration()
-	: maximumPendingWriteBytes(256U * 1024U)
+	: maximumPendingWriteBytes(512U * 1024U)
 	, maximumPendingReadBytes(KCP_RECEIVE_STAGING_BYTES)
 	, helloIntervalMilliseconds(500)
 	, pollIntervalMilliseconds(5)
 	, bindingTimeoutMilliseconds(15000)
-	, acknowledgementTimeoutMilliseconds(15000)
+	, acknowledgementTimeoutMilliseconds(30000)
 	, keepaliveIntervalMilliseconds(5000)
 	, keyUpdateIntervalMilliseconds(30U * 60U * 1000U)
 	, keyUpdateByteLimit(1024ULL * 1024ULL * 1024ULL)
@@ -962,6 +964,8 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 	auto lastInboundAt = progressAt;
 	std::uint64_t lastReceivedDatagrams = m_receivedDatagrams.load();
 	std::uint64_t acknowledgedSegments = 0;
+	std::uint64_t selectiveAcknowledgedSegments = 0;
+	auto nextSilentNatRecreate = std::chrono::steady_clock::time_point::min();
 	bool pendingReceiveDrain = false;
 	bool hasTinyBatchDeadline = false;
 	std::uint32_t tinyBatchDeadlineMs = 0;
@@ -1125,11 +1129,11 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 					if (kcpRecvQueued == 0
 						&& (activeNow - lastReceiveWindowRampAt) >= std::chrono::milliseconds(20))
 					{
-						if (receiveWindowRampSegments >= 128U)
+						if (receiveWindowRampSegments >= 512U)
 							receiveWindowRampSegments = 0U;
 						else
 							receiveWindowRampSegments = (std::min)(
-								std::uint32_t{128U}, receiveWindowRampSegments * 2U);
+								std::uint32_t{512U}, receiveWindowRampSegments * 2U);
 						lastReceiveWindowRampAt = activeNow;
 					}
 					channel->setAdvertisedReceiveWindowLimit(
@@ -1239,11 +1243,31 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 			nextFastProbe = activeNow + KCP_FAST_REBIND_PROBE_COOLDOWN;
 			nextHello = std::chrono::steady_clock::time_point::min();
 		}
-		// Inbound traffic cannot keep a stalled sender alive without ACK progress.
-		if (metrics.pendingSendSegments == 0 || metrics.acknowledgedSegments != acknowledgedSegments)
+		// If same-socket HELLO probes still get zero inbound replies for 10s, the local NAT mapping
+		// may have silently blackholed the port (send() rarely returns an error for UDP). Rebind on
+		// a fresh ephemeral socket so kturn's authenticated rebind challenge/proof can restore traffic.
+		if (metrics.pendingSendSegments > 0
+			&& activeNow - lastInboundAt >= KCP_SILENT_NAT_RECREATE_IDLE
+			&& activeNow >= nextSilentNatRecreate
+			&& activeNow >= nextSocketRecreate)
+		{
+			nextSilentNatRecreate = activeNow + KCP_SILENT_NAT_RECREATE_COOLDOWN;
+			nextSocketRecreate = activeNow + KCP_SOCKET_RECREATE_COOLDOWN;
+			if (createSocket(socketHolder) == ERROR_SUCCESS)
+			{
+				WSAEventSelect(socketHolder->get(), socketEvent.get(), FD_READ);
+				nextHello = std::chrono::steady_clock::time_point::min();
+				bindingHelloAttempts = 0;
+			}
+		}
+		// Inbound traffic cannot keep a stalled sender alive without ACK/SACK delivery progress.
+		if (metrics.pendingSendSegments == 0
+			|| metrics.acknowledgedSegments != acknowledgedSegments
+			|| metrics.selectiveAcknowledgedSegments != selectiveAcknowledgedSegments)
 		{
 			progressAt = activeNow;
 			acknowledgedSegments = metrics.acknowledgedSegments;
+			selectiveAcknowledgedSegments = metrics.selectiveAcknowledgedSegments;
 		}
 		else if (activeNow - progressAt >= std::chrono::milliseconds(m_configuration.acknowledgementTimeoutMilliseconds))
 		{

@@ -55,6 +55,60 @@ bool IsEnvFlagEnabled(const wchar_t *name)
 		name, value, static_cast<DWORD>(std::size(value)));
 	return length == 1U && value[0] == L'1';
 }
+
+struct RDSLegacyTaskbarRefreshContext
+{
+	DWORD shellPid = 0;
+	bool notifyTooltips = false;
+	bool redrawStartOrb = false;
+};
+
+BOOL CALLBACK EnumLegacyTaskbarWindowProc(HWND hwnd, LPARAM param)
+{
+	const auto *ctx = reinterpret_cast<const RDSLegacyTaskbarRefreshContext *>(param);
+	if (ctx == nullptr || hwnd == nullptr)
+		return TRUE;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (pid != ctx->shellPid)
+		return TRUE;
+	wchar_t className[64] = {};
+	const int len = GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
+	if (len <= 0)
+		return TRUE;
+	if (ctx->notifyTooltips && _wcsicmp(className, L"tooltips_class32") == 0)
+	{
+		(void)PostMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETTOOLTIPANIMATION, 0);
+		(void)PostMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETTOOLTIPFADE, 0);
+	}
+	else if (ctx->redrawStartOrb && _wcsicmp(className, L"Button") == 0 && IsWindowVisible(hwnd) != FALSE)
+	{
+		// Asynchronously invalidate Win7's top-level Start Orb button after mirror-driver attach
+		// switches Aero to Windows 7 Basic, without mutating explorer.exe's WS_EX_LAYERED style.
+		(void)RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+	}
+	return TRUE;
+}
+
+void RefreshLegacyTaskbarLayeredElements(bool notifyTooltips, bool redrawStartOrb)
+{
+	if (!notifyTooltips && !redrawStartOrb)
+		return;
+	const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+	if (tray == nullptr)
+		return;
+	DWORD trayPid = 0;
+	GetWindowThreadProcessId(tray, &trayPid);
+	if (trayPid == 0)
+		return;
+	RDSLegacyTaskbarRefreshContext ctx{};
+	ctx.shellPid = trayPid;
+	ctx.notifyTooltips = notifyTooltips;
+	ctx.redrawStartOrb = redrawStartOrb;
+	(void)EnumWindows(&EnumLegacyTaskbarWindowProc, reinterpret_cast<LPARAM>(&ctx));
+	if (redrawStartOrb)
+		(void)RedrawWindow(tray, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+}
 constexpr wchar_t HOST_CURSOR_OVERLAY_CLASS[] = L"RDSHostCursorMirrorClass";
 constexpr wchar_t HOST_RAWINPUT_CLASS[] = L"RDSHostRawMouseWatchClass";
 constexpr UINT_PTR HOST_CURSOR_OVERLAY_TIMER_ID = 1U;
@@ -878,6 +932,9 @@ HRESULT RDSSharingProbe::open()
 	}
 	else
 	{
+		// Disable alpha-fade menu/balloon/selection transitions BEFORE Open() attaches the Win7
+		// mirror driver so the "Windows 7 Basic" tray balloon and Start menu never fade through black.
+		suppressWindowAnimations();
 		std::vector<long> candidates;
 		if (IsEnvFlagEnabled(L"RDS_LEGACY_24BPP"))
 			candidates = {LEGACY_OPT_IN_24BPP_COLOR_DEPTH, LEGACY_HOST_COLOR_DEPTH, 0, -1};
@@ -932,6 +989,8 @@ HRESULT RDSSharingProbe::open()
 			}
 			needReinit = true;
 		}
+		if (FAILED(result))
+			restoreWindowAnimations();
 	}
 	if (SUCCEEDED(result))
 	{
@@ -959,6 +1018,9 @@ HRESULT RDSSharingProbe::open()
 			// Probe FrameCaptureIntervalInMs once honestly so host telemetry reports OS support truthfully.
 			(void)applyCaptureInterval(LEGACY_CAPTURE_INTERVAL_MS);
 			m_qualityMode = RDSDisplayQualityMode::Fast;
+			// Notify Explorer's taskbar tooltip cache and asynchronously repaint the Start Orb
+			// once Win7 finishes transitioning into Windows 7 Basic behind the mirror driver.
+			RefreshLegacyTaskbarLayeredElements(true, true);
 		}
 		else
 		{
@@ -1067,6 +1129,48 @@ HRESULT RDSSharingProbe::setAttendeeInputLevel(const std::wstring &attendeeName,
 {
 	int changedAttendees = 0;
 	return setAttendeeControlLevel(attendeeName, controlLevel, false, &changedAttendees);
+}
+
+void RDSSharingProbe::disconnectAttendee(const std::wstring &attendeeName)
+{
+	if (!m_isOpen || !m_session || attendeeName.empty())
+		return;
+	Microsoft::WRL::ComPtr<IRDPSRAPIAttendeeManager> manager;
+	if (FAILED(m_session->get_Attendees(manager.GetAddressOf())) || !manager)
+		return;
+	Microsoft::WRL::ComPtr<IUnknown> unknownEnumerator;
+	if (FAILED(manager->get__NewEnum(unknownEnumerator.GetAddressOf())) || !unknownEnumerator)
+		return;
+	Microsoft::WRL::ComPtr<IEnumVARIANT> enumerator;
+	if (FAILED(unknownEnumerator.As(&enumerator)) || !enumerator)
+		return;
+	while (true)
+	{
+		VARIANT item;
+		VariantInit(&item);
+		ULONG fetched = 0;
+		const HRESULT nextResult = enumerator->Next(1, &item, &fetched);
+		if (nextResult != S_OK || fetched != 1)
+		{
+			VariantClear(&item);
+			break;
+		}
+		Microsoft::WRL::ComPtr<IRDPSRAPIAttendee> attendee;
+		if (item.vt == VT_DISPATCH && item.pdispVal != nullptr)
+			item.pdispVal->QueryInterface(IID_PPV_ARGS(attendee.GetAddressOf()));
+		else if (item.vt == VT_UNKNOWN && item.punkVal != nullptr)
+			item.punkVal->QueryInterface(IID_PPV_ARGS(attendee.GetAddressOf()));
+		if (attendee)
+		{
+			RDSScopedBStr remoteName;
+			if (SUCCEEDED(attendee->get_RemoteName(remoteName.receive()))
+				&& remoteName.string() == attendeeName)
+			{
+				(void)attendee->TerminateConnection();
+			}
+		}
+		VariantClear(&item);
+	}
 }
 
 HRESULT RDSSharingProbe::setAttendeeControlLevel(
@@ -1431,10 +1535,11 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
-	// On Windows 10/11, DWM fade/zoom/shadow/smooth-scroll animations emit extra blended frames.
-	// On legacy Win7/8, skip SPI_SETCLIENTAREAANIMATION / SPI_SETDROPSHADOW / list/combo/tooltip
-	// flags because toggling shadows & client-area flags forces Explorer/browser frame repaints.
-	if (m_modernCapture && !m_savedClientAreaAnimationValid)
+	// Disable client-area control animations (including Win7 UxTheme Start Orb / taskbar hover
+	// cross-fades that premultiply onto black under the 16bpp mirror driver) in session memory
+	// only (flags=0). On legacy Win7/8, still skip SPI_SETDROPSHADOW / combo animation flags so
+	// we avoid triggering Explorer/browser frame repaints.
+	if (!m_savedClientAreaAnimationValid)
 	{
 		BOOL enabled = FALSE;
 		if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled != FALSE)
@@ -1470,6 +1575,33 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
+	// On Win7 16-bit RdpEncom mirror driver, WS_EX_LAYERED alpha-fade animations premultiply onto
+	// a black backing buffer, causing the Start menu, right-click "刷新" selection, and the
+	// "Windows 7 Basic" tray balloon to slowly turn solid black for several seconds before vanishing.
+	if (!m_savedMenuFadeValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETMENUFADE, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETMENUFADE, 0, nullptr, 0))
+			{
+				m_savedMenuFade = enabled;
+				m_savedMenuFadeValid = true;
+			}
+		}
+	}
+	if (!m_savedSelectionFadeValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETSELECTIONFADE, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETSELECTIONFADE, 0, nullptr, 0))
+			{
+				m_savedSelectionFade = enabled;
+				m_savedSelectionFadeValid = true;
+			}
+		}
+	}
 	if (m_modernCapture && !m_savedDropShadowValid)
 	{
 		BOOL enabled = FALSE;
@@ -1482,7 +1614,7 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
-	if (m_modernCapture && !m_savedSmoothScrollingValid)
+	if (!m_savedSmoothScrollingValid)
 	{
 		BOOL enabled = FALSE;
 		if (SystemParametersInfoW(SPI_GETLISTBOXSMOOTHSCROLLING, 0, &enabled, 0) && enabled != FALSE)
@@ -1506,7 +1638,8 @@ void RDSSharingProbe::suppressWindowAnimations()
 			}
 		}
 	}
-	if (m_modernCapture && !m_savedTooltipAnimationValid)
+	bool tooltipSettingChanged = false;
+	if (!m_savedTooltipAnimationValid)
 	{
 		BOOL enabled = FALSE;
 		if (SystemParametersInfoW(SPI_GETTOOLTIPANIMATION, 0, &enabled, 0) && enabled != FALSE)
@@ -1515,9 +1648,25 @@ void RDSSharingProbe::suppressWindowAnimations()
 			{
 				m_savedTooltipAnimation = enabled;
 				m_savedTooltipAnimationValid = true;
+				tooltipSettingChanged = true;
 			}
 		}
 	}
+	if (!m_savedTooltipFadeValid)
+	{
+		BOOL enabled = FALSE;
+		if (SystemParametersInfoW(SPI_GETTOOLTIPFADE, 0, &enabled, 0) && enabled != FALSE)
+		{
+			if (SystemParametersInfoW(SPI_SETTOOLTIPFADE, 0, nullptr, 0))
+			{
+				m_savedTooltipFade = enabled;
+				m_savedTooltipFadeValid = true;
+				tooltipSettingChanged = true;
+			}
+		}
+	}
+	if (!m_modernCapture && tooltipSettingChanged)
+		RefreshLegacyTaskbarLayeredElements(true, false);
 	m_animationsSuppressed = true;
 }
 
@@ -1529,17 +1678,20 @@ HRESULT RDSSharingProbe::setWallpaperHidden(bool hidden)
 	{
 		// Prefer IDesktopWallpaper::Enable(FALSE) on Windows 8/10/11: works cleanly with
 		// Windows Spotlight, slideshows, and multi-monitor setups without touching registry paths.
-		Microsoft::WRL::ComPtr<IDesktopWallpaper> desktopWallpaper;
-		if (SUCCEEDED(CoCreateInstance(
-			CLSID_DesktopWallpaper,
-			nullptr,
-			CLSCTX_LOCAL_SERVER,
-			IID_PPV_ARGS(desktopWallpaper.GetAddressOf())))
-			&& SUCCEEDED(desktopWallpaper->Enable(FALSE)))
+		if (IsWindows8OrGreater() != FALSE)
 		{
-			m_wallpaperUsedCom = true;
-			m_wallpaperHidden = true;
-			return S_OK;
+			Microsoft::WRL::ComPtr<IDesktopWallpaper> desktopWallpaper;
+			if (SUCCEEDED(CoCreateInstance(
+				CLSID_DesktopWallpaper,
+				nullptr,
+				CLSCTX_LOCAL_SERVER,
+				IID_PPV_ARGS(desktopWallpaper.GetAddressOf())))
+				&& SUCCEEDED(desktopWallpaper->Enable(FALSE)))
+			{
+				m_wallpaperUsedCom = true;
+				m_wallpaperHidden = true;
+				return S_OK;
+			}
 		}
 		m_wallpaperUsedCom = false;
 		std::array<wchar_t, 4096> currentWallpaper{};
@@ -1747,6 +1899,18 @@ HRESULT RDSSharingProbe::lastCapturePacingResult() const
 
 void RDSSharingProbe::restoreWindowAnimations()
 {
+	const bool restoreLegacyTooltips = !m_modernCapture
+		&& (m_savedTooltipFadeValid || m_savedTooltipAnimationValid);
+	if (m_savedTooltipFadeValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETTOOLTIPFADE,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedTooltipFade != FALSE ? 1U : 0U)),
+			0);
+		m_savedTooltipFadeValid = false;
+		m_savedTooltipFade = FALSE;
+	}
 	if (m_savedTooltipAnimationValid)
 	{
 		SystemParametersInfoW(
@@ -1787,6 +1951,26 @@ void RDSSharingProbe::restoreWindowAnimations()
 		m_savedDropShadowValid = false;
 		m_savedDropShadow = FALSE;
 	}
+	if (m_savedSelectionFadeValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETSELECTIONFADE,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedSelectionFade != FALSE ? 1U : 0U)),
+			0);
+		m_savedSelectionFadeValid = false;
+		m_savedSelectionFade = FALSE;
+	}
+	if (m_savedMenuFadeValid)
+	{
+		SystemParametersInfoW(
+			SPI_SETMENUFADE,
+			0,
+			reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(m_savedMenuFade != FALSE ? 1U : 0U)),
+			0);
+		m_savedMenuFadeValid = false;
+		m_savedMenuFade = FALSE;
+	}
 	if (m_savedMenuAnimationValid)
 	{
 		SystemParametersInfoW(
@@ -1819,6 +2003,8 @@ void RDSSharingProbe::restoreWindowAnimations()
 		m_savedAnimationValid = false;
 		m_savedAnimation = {};
 	}
+	if (restoreLegacyTooltips)
+		RefreshLegacyTaskbarLayeredElements(true, false);
 	m_animationsSuppressed = false;
 }
 

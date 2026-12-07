@@ -25,17 +25,25 @@ constexpr int KCP_PROTOCOL_HEADER_SIZE = 24;
 constexpr int KCP_MAXIMUM_FRAGMENTS_PER_SEND = 127;
 
 constexpr IUINT32 KCP_INITIAL_WINDOW_SEGMENTS = 10;
-constexpr IUINT32 KCP_INITIAL_SLOW_START_THRESHOLD = 384;
+constexpr IUINT32 KCP_INITIAL_SLOW_START_THRESHOLD = 1024;
 constexpr IUINT32 KCP_MIN_CONGESTION_WINDOW = 4;
 constexpr IINT32 KCP_INITIAL_DESKTOP_RTO_MS = 250;
-constexpr IINT32 KCP_MAXIMUM_ACK_ALLOWANCE_MS = 100;
+constexpr IINT32 KCP_MAXIMUM_ACK_ALLOWANCE_MS = 160;
+constexpr IINT32 KCP_WAN_MIN_ACK_ALLOWANCE_MS = 60;
+constexpr IINT32 KCP_WAN_ACK_JITTER_PADDING_MS = 30;
 constexpr IINT32 KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS = 60000;
 constexpr IINT32 KCP_PACING_MIN_RTT_THRESHOLD_MS = 8;
 constexpr IUINT32 KCP_MIN_RTT_WINDOW_MS = 10000U;
+constexpr IUINT32 KCP_EARLY_PROBE_RTT_WINDOW_MS = 3000U;
+constexpr IUINT32 KCP_PROBE_RTT_MIN_DURATION_MS = 150U;
+constexpr IUINT32 KCP_PROBE_RTT_MAX_DURATION_MS = 260U;
+constexpr IUINT32 KCP_PROBE_RTT_HARD_GUARD_MS = 300U;
+constexpr std::uint32_t KCP_MAX_CONSECUTIVE_DRAIN_ROUNDS = 2U;
+constexpr std::uint32_t KCP_EARLY_PROBE_RTT_QUEUE_STREAK = 8U;
 constexpr std::uint64_t KCP_MIN_PACING_BYTES_PER_SEC = 64ULL * 1024ULL;
 constexpr std::uint64_t KCP_CLEAN_MIN_PACING_BYTES_PER_SEC = 512ULL * 1024ULL;
 constexpr std::size_t KCP_BW_WINDOW_ROUNDS = 8U;
-constexpr std::size_t KCP_SENT_HISTORY_SIZE = 512U;
+constexpr std::size_t KCP_SENT_HISTORY_SIZE = 2048U;
 constexpr IUINT32 KCP_ACK_COALESCE_COUNT = 4U;
 constexpr IINT32 KCP_ACK_COALESCE_MAX_DELAY_MS = 2;
 constexpr IUINT32 KCP_INTERACTIVE_SMALL_SEGMENT_CWND = 48U;
@@ -47,6 +55,7 @@ enum class RDSCongestionPhase
 	Startup,
 	Drain,
 	ProbeBandwidth,
+	ProbeRtt,
 };
 
 struct RDSSentPacketMeta
@@ -61,7 +70,7 @@ struct RDSSentPacketMeta
 };
 
 constexpr std::array<std::uint64_t, 6> KCP_PROBE_BW_GAINS_PCT = {
-	125ULL, 75ULL, 100ULL, 100ULL, 100ULL, 100ULL
+	125ULL, 75ULL, 99ULL, 99ULL, 99ULL, 99ULL
 };
 
 struct RDSDesktopCongestionState
@@ -73,15 +82,24 @@ struct RDSDesktopCongestionState
 	IUINT32 recoveryEndSequence = 0;
 	IUINT32 drainEndSequence = 0;
 	std::uint32_t consecutiveTimeouts = 0;
+	std::uint32_t recentTimeoutCount = 0;
+	bool hasLastTimeoutMs = false;
+	IUINT32 lastTimeoutMs = 0;
 	std::uint32_t startupHighQueueRounds = 0;
+	std::uint32_t consecutiveDrainRounds = 0;
+	std::uint32_t sustainedHighQueueRounds = 0;
 	std::uint64_t probeRoundStartBw = 0;
 
-	// Windowed propagation min-RTT tracker (BBR RTprop style).
+	// Windowed propagation min-RTT tracker with gentle BBRv2-style ProbeRTT.
 	IINT32 minRttMs = 0;
 	IUINT32 minRttStampMs = 0;
 	IINT32 recentMinRttMs = 0;
 	IINT32 roundMinRttMs = 0;
 	std::uint32_t roundRttSamples = 0;
+	bool probeRttPending = false;
+	IUINT32 probeRttEndMs = 0;
+	IINT32 probeRttMinMs = 0;
+	std::uint32_t probeRttSamples = 0;
 
 	// Per-packet delivery rate sampler (RFC BBR tcp_rate style).
 	std::array<RDSSentPacketMeta, KCP_SENT_HISTORY_SIZE> sentHistory{};
@@ -97,9 +115,21 @@ struct RDSDesktopCongestionState
 	std::uint64_t currentRoundMaxBw = 0;
 	std::array<std::uint64_t, KCP_BW_WINDOW_ROUNDS> bwWindowBytesPerSec{};
 	std::size_t bwWindowCursor = 0;
+	bool bwCursorHasUncommittedPeak = false;
 	std::uint64_t estimatedBwBytesPerSec = 0;
+	std::uint64_t lastCleanBwBytesPerSec = 0;
 	std::uint64_t fullPipeBw = 0;
 	std::uint32_t fullPipeCount = 0;
+	std::uint32_t cleanRecoveryRounds = 0;
+	std::uint32_t probeUpGrowthStreak = 0;
+	std::uint32_t roundSentPackets = 0;
+	std::uint32_t roundRetransmits = 0;
+	std::uint32_t prevRoundSentPackets = 0;
+	std::uint32_t prevRoundRetransmits = 0;
+	IUINT32 sackWindowStartMs = 0;
+	std::uint64_t sackDeliveredBytes = 0;
+	bool sackWindowInit = false;
+	bool roundHadLoss = false;
 	std::size_t probeCycleIndex = 0;
 
 	// Smooth send token bucket (in payload bytes).
@@ -138,6 +168,11 @@ std::uint64_t ComputePacingBytesPerSec(const ikcpcb *control, const RDSDesktopCo
 		// Before the first full RTT delivery sample completes, pace smoothly above cwnd/RTT.
 		rate = (cwndRate * 150ULL) / 100ULL;
 	}
+	else if (state->phase == RDSCongestionPhase::ProbeRtt)
+	{
+		// Gentle BBRv2-style ProbeRTT pacing drain to clear standing router queues and sample true RTprop.
+		rate = (state->estimatedBwBytesPerSec * 75ULL) / 100ULL;
+	}
 	else if (state->inRecovery || state->phase == RDSCongestionPhase::Drain)
 	{
 		// Drain standing router queues cleanly after startup overshoot or packet loss
@@ -154,8 +189,11 @@ std::uint64_t ComputePacingBytesPerSec(const ikcpcb *control, const RDSDesktopCo
 	else
 	{
 		// Steady ProbeBW cycling: 1.25x probe -> 0.75x drain -> 4 rounds cruising at 1.00x bottleneck.
-		const std::uint64_t gainPct =
-			KCP_PROBE_BW_GAINS_PCT[state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size()];
+		// Escalate consecutive clean growth ProbeUp rounds to 1.45x so link upgrades recover swiftly.
+		const std::size_t slot = state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size();
+		const std::uint64_t gainPct = (slot == 0U && state->probeUpGrowthStreak >= 2U)
+			? 145ULL
+			: KCP_PROBE_BW_GAINS_PCT[slot];
 		rate = (state->estimatedBwBytesPerSec * gainPct) / 100ULL;
 	}
 	// Once a delivery rate is known, Drain and ProbeBW must be able to pace
@@ -169,7 +207,10 @@ std::uint64_t ComputePacingBurstBytes(const ikcpcb *control, std::uint64_t pacin
 {
 	const std::uint64_t mss = control->mss;
 	const std::uint64_t minBurst = 6ULL * mss;
-	const std::uint64_t maxBurst = 24ULL * mss;
+	// Keep single-flush UDP micro-bursts <= 32 MSS (~35.7 KB) so back-to-back sends do not
+	// overflow shallow 48-64 KB NAT/Wi-Fi/ISP token buckets, while nextUpdateTime() paces at
+	// 1-2 ms granularity (supporting > 120 Mbps smoothly). 1-18 Mbps stays on 14 ms smoothing.
+	const std::uint64_t maxBurst = 32ULL * mss;
 	const std::uint64_t frameBurst = (pacingRate * 14ULL) / 1000ULL;
 	return (std::min)(maxBurst, (std::max)(minBurst, frameBurst));
 }
@@ -260,8 +301,17 @@ void CommitRoundBandwidth(RDSDesktopCongestionState *state, std::uint64_t sample
 {
 	if (sampleBytesPerSec == 0)
 		return;
-	if (!limited || sampleBytesPerSec > state->estimatedBwBytesPerSec)
+	if (!limited || sampleBytesPerSec >= state->estimatedBwBytesPerSec)
 	{
+		// UpdateInstantBandwidth() peeks into bwWindowBytesPerSec[bwWindowCursor] mid-round without
+		// advancing the cursor. Only protect a freshly-written uncommitted peak once so it survives
+		// KCP_BW_WINDOW_ROUNDS rounds, while still letting aged peaks expire cleanly on wraparound.
+		if (state->bwCursorHasUncommittedPeak)
+		{
+			state->bwCursorHasUncommittedPeak = false;
+			if (sampleBytesPerSec < state->bwWindowBytesPerSec[state->bwWindowCursor])
+				state->bwWindowCursor = (state->bwWindowCursor + 1U) % state->bwWindowBytesPerSec.size();
+		}
 		state->bwWindowBytesPerSec[state->bwWindowCursor] = sampleBytesPerSec;
 		state->bwWindowCursor = (state->bwWindowCursor + 1U) % state->bwWindowBytesPerSec.size();
 		RecomputeEstimatedBandwidth(state);
@@ -277,6 +327,7 @@ void UpdateInstantBandwidth(RDSDesktopCongestionState *state, std::uint64_t samp
 	if (sampleBytesPerSec > state->estimatedBwBytesPerSec)
 	{
 		state->bwWindowBytesPerSec[state->bwWindowCursor] = sampleBytesPerSec;
+		state->bwCursorHasUncommittedPeak = true;
 		state->estimatedBwBytesPerSec = sampleBytesPerSec;
 	}
 }
@@ -302,11 +353,73 @@ void ReleaseDesktopWindow(ikcpcb *control)
 	control->congest = nullptr;
 }
 
+void EnterProbeRtt(ikcpcb *control, RDSDesktopCongestionState *state)
+{
+	if (control == nullptr || state == nullptr)
+		return;
+	const IUINT32 rttBasedMs = state->minRttMs > 0
+		? static_cast<IUINT32>((state->minRttMs * 3) / 2)
+		: KCP_PROBE_RTT_MIN_DURATION_MS;
+	const IUINT32 durationMs = (std::max)(
+		KCP_PROBE_RTT_MIN_DURATION_MS,
+		(std::min)(KCP_PROBE_RTT_MAX_DURATION_MS, rttBasedMs));
+	state->phase = RDSCongestionPhase::ProbeRtt;
+	state->probeRttPending = false;
+	state->probeRttEndMs = control->current + durationMs;
+	state->probeRttMinMs = 0;
+	state->probeRttSamples = 0;
+	state->consecutiveDrainRounds = 0;
+	state->sustainedHighQueueRounds = 0;
+	state->probeUpGrowthStreak = 0;
+	const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
+	const IUINT32 probeCwnd = (std::min)(
+		control->snd_wnd,
+		(std::max)(IUINT32{6}, bdpSegs / 2U));
+	state->targetCwnd = probeCwnd;
+	control->cwnd = probeCwnd;
+	control->incr = probeCwnd * control->mss;
+}
+
+void MaybeFinishProbeRtt(ikcpcb *control, RDSDesktopCongestionState *state)
+{
+	if (control == nullptr || state == nullptr || state->phase != RDSCongestionPhase::ProbeRtt)
+		return;
+	const IINT32 pastEnd = static_cast<IINT32>(control->current - state->probeRttEndMs);
+	if (pastEnd < 0)
+		return;
+	if (state->probeRttSamples == 0U && pastEnd < static_cast<IINT32>(KCP_PROBE_RTT_HARD_GUARD_MS))
+		return;
+	if (state->probeRttMinMs > 0)
+		state->minRttMs = state->probeRttMinMs;
+	else if (state->recentMinRttMs > 0)
+		state->minRttMs = state->recentMinRttMs;
+	state->minRttStampMs = control->current;
+	state->recentMinRttMs = state->minRttMs;
+	state->probeRttPending = false;
+	state->probeRttMinMs = 0;
+	state->probeRttSamples = 0;
+	state->consecutiveDrainRounds = 0;
+	state->sustainedHighQueueRounds = 0;
+	state->phase = RDSCongestionPhase::ProbeBandwidth;
+	state->probeCycleIndex = 2U;
+	if (state->estimatedBwBytesPerSec > 0 && state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS)
+	{
+		const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
+		const IUINT32 restored = (std::min)(
+			control->snd_wnd,
+			(std::max)(IUINT32{10}, (bdpSegs * 3U) / 2U + 4U));
+		state->targetCwnd = restored;
+		control->cwnd = restored;
+		control->incr = restored * control->mss;
+	}
+}
+
 void ApplyPacingOnTick(ikcpcb *control)
 {
 	auto *state = static_cast<RDSDesktopCongestionState *>(control->congest);
 	if (state == nullptr)
 		return;
+	MaybeFinishProbeRtt(control, state);
 	state->pacingWindowClamped = false;
 	const IUINT32 limit = (std::max)(IUINT32{1}, (std::min)(control->snd_wnd, control->rmt_wnd));
 	IUINT32 effectiveTargetCwnd = state->targetCwnd;
@@ -316,6 +429,7 @@ void ApplyPacingOnTick(ikcpcb *control)
 	// Allow tiny-payload flights to use up to 48 segments so interactive input never stalls
 	// behind a small MSS-based cwnd while total bytes in flight are still < 8 KB.
 	if (!state->inRecovery && state->consecutiveTimeouts == 0
+		&& state->phase != RDSCongestionPhase::ProbeRtt
 		&& inFlightPayloadBytes + queuedPayloadBytes <= 8ULL * control->mss)
 	{
 		effectiveTargetCwnd = (std::min)(limit, (std::max)(effectiveTargetCwnd, KCP_INTERACTIVE_SMALL_SEGMENT_CWND));
@@ -328,19 +442,28 @@ void ApplyPacingOnTick(ikcpcb *control)
 
 	RefillPacingTokens(control, state, control->current, rate);
 	const IUINT32 inFlightSpan = static_cast<IUINT32>(control->snd_nxt - control->snd_una);
+	// KCP removes selectively-ACKed segments from snd_buf immediately while snd_una waits for
+	// one head-of-line repair. Credit those already-delivered holes (sackedSpan) up to limit
+	// whenever there is no active RTO timeout (including fast-retransmit recovery, where targetCwnd
+	// is already cut to 0.75x and pacing slowed to 0.85x), so actual unacked packets on the wire
+	// (nsnd_buf) stay strictly bounded without hard-freezing the pipe for a full RTT on 0.2% loss.
+	const IUINT32 sackedSpan = (state->consecutiveTimeouts == 0
+		&& inFlightSpan > control->nsnd_buf)
+		? (inFlightSpan - control->nsnd_buf) : 0U;
+	const IUINT32 spanCap = (std::min)(limit, effectiveTargetCwnd + sackedSpan);
 	// Never delay tiny interactive frames (mouse moves, cursor updates, small scroll deltas)
 	// when total bytes in flight + queued fit inside one small 4-MSS burst.
 	if (!state->inRecovery && state->consecutiveTimeouts == 0
 		&& inFlightPayloadBytes + queuedPayloadBytes <= 4ULL * control->mss)
 	{
-		control->cwnd = effectiveTargetCwnd;
-		state->pacingWindowClamped = (effectiveTargetCwnd != state->targetCwnd);
+		control->cwnd = spanCap;
+		state->pacingWindowClamped = (spanCap != state->targetCwnd);
 		return;
 	}
 	IUINT32 budgetSegs = CountBudgetSegmentsForQueue(control, state->pacingTokensBytes);
-	if (inFlightSpan == 0 && budgetSegs == 0)
+	if (control->nsnd_buf == 0 && budgetSegs == 0)
 		budgetSegs = 1U;
-	const IUINT32 pacedCwnd = (std::min)(effectiveTargetCwnd, inFlightSpan + budgetSegs);
+	const IUINT32 pacedCwnd = (std::min)(spanCap, inFlightSpan + budgetSegs);
 	control->cwnd = (std::max)(IUINT32{1}, pacedCwnd);
 	state->pacingWindowClamped = true;
 }
@@ -369,11 +492,13 @@ void AccountPacketSent(ikcpcb *control, IUINT32 sn, IUINT32 ts, IUINT32 len, IUI
 		slot.deliveredAtSend = state->totalDeliveredBytes;
 		slot.valid = true;
 		slot.appLimited = (control->nsnd_que == 0 && inflight < state->targetCwnd);
+		++state->roundSentPackets;
 	}
 	else
 	{
 		// Invalidate retransmitted segments so Karn's ambiguity never skews delivery rate.
 		slot.valid = false;
+		++state->roundRetransmits;
 	}
 
 	if (state->lastPacingBytesPerSec == 0)
@@ -439,6 +564,8 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 				control->incr = nextTarget * control->mss;
 			}
 		}
+		if (state->phase == RDSCongestionPhase::ProbeRtt)
+			MaybeFinishProbeRtt(control, state);
 		if (state->phase == RDSCongestionPhase::Drain)
 		{
 			const IUINT32 inFlightSpan = static_cast<IUINT32>(control->snd_nxt - control->snd_una);
@@ -466,11 +593,55 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 			static_cast<IINT32>(control->snd_una - state->roundEndSequence) >= 0;
 		if (roundCompleted)
 		{
+			// Intentional 0.75x pacing drain rounds and rounds experiencing packet loss are
+			// pacing/loss-limited rather than true bottleneck ceilings; exclude them from
+			// pushing the 8-round max-bandwidth filter downward (prevents the 0.75x ratchet trap).
+			const bool isPacingDrainRound = state->phase == RDSCongestionPhase::ProbeBandwidth
+				&& ((state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size()) == 1U);
+			// Any segment retransmission in a round stalls KCP's cumulative snd_una for an extra RTT,
+			// depressing sampleBw below the true link capacity; never let that pull the max-BW filter
+			// downward or falsely trigger Startup full-pipe exit.
 			const bool roundLimited = state->roundAppLimited
 				|| receiverLimited
 				|| state->inRecovery
-				|| state->phase == RDSCongestionPhase::Drain;
+				|| state->roundHadLoss
+				|| state->roundRetransmits > 0U
+				|| isPacingDrainRound
+				|| state->phase == RDSCongestionPhase::Drain
+				|| state->phase == RDSCongestionPhase::ProbeRtt;
 			CommitRoundBandwidth(state, state->currentRoundMaxBw, roundLimited);
+
+			// If a round sustains BOTH real router queueing AND heavy retransmission loss (> 12%),
+			// the underlying bottleneck genuinely shrank (e.g. 15 Mbps -> 1.5 Mbps downgrade).
+			// Gently decay estimatedBw toward the measured rate while preserving lastCleanBw so
+			// temporary bursts still rebound via Startup in ~0.5 s once clean rounds return.
+			const bool roundCongestedQueue = state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS
+				&& ((state->roundRttSamples >= 2U
+					&& state->roundMinRttMs > state->minRttMs
+					&& (state->roundMinRttMs - state->minRttMs) > (std::max)(IINT32{30}, state->minRttMs / 2))
+					|| (control->rx_srtt > state->minRttMs
+						&& (control->rx_srtt - state->minRttMs) > (std::max)(IINT32{45}, (state->minRttMs * 3) / 4)));
+			const bool roundHeavyLoss = (state->roundSentPackets >= 8U
+				&& static_cast<std::uint64_t>(state->roundRetransmits) * 100ULL
+					> static_cast<std::uint64_t>(state->roundSentPackets) * 12ULL)
+				|| (state->roundSentPackets > 0U && state->roundRetransmits >= 4U
+					&& state->roundRetransmits >= state->roundSentPackets);
+			if (roundCongestedQueue && roundHeavyLoss && state->estimatedBwBytesPerSec > 0
+				&& !receiverLimited
+				&& (state->currentRoundMaxBw == 0
+					|| state->currentRoundMaxBw * 100ULL < state->estimatedBwBytesPerSec * 75ULL))
+			{
+				if (state->lastCleanBwBytesPerSec < state->estimatedBwBytesPerSec)
+					state->lastCleanBwBytesPerSec = state->estimatedBwBytesPerSec;
+				const std::uint64_t floorDecay = (state->estimatedBwBytesPerSec * 75ULL) / 100ULL;
+				const std::uint64_t targetBw = (std::max)(
+					KCP_MIN_PACING_BYTES_PER_SEC,
+					(std::max)(state->currentRoundMaxBw, floorDecay));
+				for (std::uint64_t &entry : state->bwWindowBytesPerSec)
+					entry = (std::min)(entry, targetBw);
+				state->bwCursorHasUncommittedPeak = false;
+				RecomputeEstimatedBandwidth(state);
+			}
 
 			if (state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS
 				&& state->estimatedBwBytesPerSec > 0)
@@ -492,12 +663,14 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 							exitStartup = true;
 						}
 					}
-					if (!exitStartup && !roundLimited && state->roundRttSamples >= 4U && state->roundMinRttMs > 0)
+					if (!exitStartup && !state->inRecovery && !state->roundHadLoss
+						&& state->roundRttSamples >= 4U && state->roundMinRttMs > 0)
 					{
-						// Require two consecutive non-app-limited rounds of real sustained router queueing
-						// (> max(85 ms, minRtt)) before exiting Startup so normal 35-55 ms WAN/Wi-Fi/VM
-						// jitter never traps a high-bandwidth (e.g. 100 Mbps) ECS link at ~4-5 Mbps.
-						const IINT32 startupQueueThreshold = (std::max)(IINT32{60}, state->minRttMs);
+						// Require two consecutive rounds of real sustained standing router queueing
+						// (> max(45 ms, 2/3 * minRtt)) on the round MINIMUM RTT before exiting Startup,
+						// even if frame pauses briefly made nsnd_que == 0 (an under-utilized pipe cannot
+						// sustain a +45 ms minimum RTT across two full RTT rounds).
+						const IINT32 startupQueueThreshold = (std::max)(IINT32{45}, (state->minRttMs * 2) / 3);
 						if (state->roundMinRttMs - state->minRttMs > startupQueueThreshold)
 						{
 							if (++state->startupHighQueueRounds >= 2U)
@@ -518,43 +691,118 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 						control->ssthresh = (std::min)(
 							sendLimit,
 							(std::max)(KCP_MIN_CONGESTION_WINDOW, bdpSegs * 2U));
+						// Record the newly measured pipe ceiling so permanently downgraded links
+						// (e.g. 15 Mbps -> 1 Mbps) converge cleanly without oscillating back into Startup.
+						state->lastCleanBwBytesPerSec = state->estimatedBwBytesPerSec;
 						state->phase = RDSCongestionPhase::Drain;
 						state->drainEndSequence = control->snd_nxt;
 						state->startupHighQueueRounds = 0;
+						state->cleanRecoveryRounds = 0;
+						state->probeUpGrowthStreak = 0;
 					}
 				}
 				else if (state->phase == RDSCongestionPhase::ProbeBandwidth)
 				{
-					const bool wasProbeUpRound = (state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size()) == 0U;
+					const std::size_t slot = state->probeCycleIndex % KCP_PROBE_BW_GAINS_PCT.size();
+					const bool wasProbeUpRound = slot == 0U;
+					const bool wasDrainRound = slot == 1U;
+					const IINT32 queueDeltaMs = (state->roundRttSamples >= 4U
+						&& state->roundMinRttMs > state->minRttMs)
+						? (state->roundMinRttMs - state->minRttMs) : 0;
+					const IINT32 highQueueThreshMs = (std::max)(IINT32{28}, state->minRttMs / 3);
+					const IINT32 drainClearThreshMs = (std::max)(IINT32{18}, state->minRttMs / 5);
 					const bool highQueueing = state->roundRttSamples >= 4U
 						&& state->roundMinRttMs > 0
-						&& (state->roundMinRttMs - state->minRttMs
-							> (std::max)(IINT32{45}, (state->minRttMs * 3) / 4));
+						&& queueDeltaMs > highQueueThreshMs;
+					const bool stillQueuedInDrain = wasDrainRound
+						&& state->roundRttSamples >= 4U
+						&& state->roundMinRttMs > 0
+						&& queueDeltaMs > drainClearThreshMs
+						&& state->consecutiveDrainRounds < KCP_MAX_CONSECUTIVE_DRAIN_ROUNDS;
 					if (highQueueing)
+						++state->sustainedHighQueueRounds;
+					else
+						state->sustainedHighQueueRounds = 0;
+
+					const IUINT32 minRttAgeMs = static_cast<IUINT32>(control->current - state->minRttStampMs);
+					const bool triggerEarlyProbeRtt = !state->inRecovery
+						&& state->sustainedHighQueueRounds >= KCP_EARLY_PROBE_RTT_QUEUE_STREAK
+						&& minRttAgeMs >= KCP_EARLY_PROBE_RTT_WINDOW_MS;
+					if ((state->probeRttPending || triggerEarlyProbeRtt) && !state->inRecovery)
 					{
-						state->probeCycleIndex = 1U; // 0.75x drain round.
-					}
-					else if (wasProbeUpRound && !state->inRecovery
-						&& state->probeRoundStartBw > 0
-						&& state->estimatedBwBytesPerSec * 100ULL >= state->probeRoundStartBw * 105ULL)
-					{
-						// Bandwidth grew during ProbeUp without sustained queueing;
-						// chain another 1.25x probe round immediately so high-bandwidth ECS
-						// links scale cleanly past 10-30 Mbps instead of stalling near 5 Mbps.
-						state->probeCycleIndex = 0U;
+						EnterProbeRtt(control, state);
 					}
 					else
 					{
-						state->probeCycleIndex =
-							(state->probeCycleIndex + 1U) % KCP_PROBE_BW_GAINS_PCT.size();
+						const bool cleanRound = !state->roundHadLoss && !state->inRecovery
+							&& !highQueueing && !receiverLimited;
+						if (cleanRound)
+						{
+							++state->cleanRecoveryRounds;
+							if (state->estimatedBwBytesPerSec > state->lastCleanBwBytesPerSec)
+								state->lastCleanBwBytesPerSec = state->estimatedBwBytesPerSec;
+						}
+						else
+						{
+							state->cleanRecoveryRounds = 0;
+						}
+
+						// After a transient packet-loss burst clears (3 consecutive clean, low-queue,
+						// backlogged rounds), if estimatedBw is still well below the proven pre-loss ceiling,
+						// re-enter paced Startup (1.65x) so bandwidth rebounds in ~0.5-1.5 s instead of 13+ s.
+						if (cleanRound && !state->roundAppLimited
+							&& state->cleanRecoveryRounds >= 3U
+							&& state->lastCleanBwBytesPerSec > 0
+							&& state->estimatedBwBytesPerSec * 100ULL < state->lastCleanBwBytesPerSec * 65ULL)
+						{
+							state->phase = RDSCongestionPhase::Startup;
+							state->fullPipeBw = state->estimatedBwBytesPerSec;
+							state->fullPipeCount = 0;
+							state->startupHighQueueRounds = 0;
+							state->consecutiveDrainRounds = 0;
+							state->sustainedHighQueueRounds = 0;
+							state->cleanRecoveryRounds = 0;
+							state->probeUpGrowthStreak = 0;
+							control->ssthresh = (std::min)(sendLimit, KCP_INITIAL_SLOW_START_THRESHOLD);
+						}
+						else if ((highQueueing && state->consecutiveDrainRounds < KCP_MAX_CONSECUTIVE_DRAIN_ROUNDS)
+							|| stillQueuedInDrain)
+						{
+							state->probeUpGrowthStreak = 0;
+							++state->consecutiveDrainRounds;
+							state->probeCycleIndex = 1U; // 0.75x drain round (capped at 2 consecutive rounds).
+						}
+						else if (wasProbeUpRound && !state->inRecovery && !state->roundHadLoss
+							&& state->probeRoundStartBw > 0
+							&& state->estimatedBwBytesPerSec * 100ULL >= state->probeRoundStartBw * 105ULL)
+						{
+							// Bandwidth grew during ProbeUp without sustained queueing;
+							// chain another probe round immediately (escalating 1.25x -> 1.45x on streak).
+							state->consecutiveDrainRounds = 0;
+							++state->probeUpGrowthStreak;
+							state->probeCycleIndex = 0U;
+						}
+						else
+						{
+							state->consecutiveDrainRounds = 0;
+							if (wasProbeUpRound || state->roundHadLoss || state->inRecovery)
+								state->probeUpGrowthStreak = 0;
+							state->probeCycleIndex =
+								(state->probeCycleIndex + 1U) % KCP_PROBE_BW_GAINS_PCT.size();
+						}
+						if (state->phase == RDSCongestionPhase::ProbeBandwidth && state->probeCycleIndex == 0U)
+							state->probeRoundStartBw = state->estimatedBwBytesPerSec;
 					}
-					if (state->probeCycleIndex == 0U)
-						state->probeRoundStartBw = state->estimatedBwBytesPerSec;
 				}
 			}
 
 			state->roundEndSequence = control->snd_nxt;
 			state->roundAppLimited = (control->nsnd_que == 0);
+			state->roundHadLoss = false;
+			state->prevRoundSentPackets = state->roundSentPackets;
+			state->prevRoundRetransmits = state->roundRetransmits;
+			state->roundSentPackets = 0;
+			state->roundRetransmits = 0;
 			state->currentRoundMaxBw = 0;
 			state->roundMinRttMs = 0;
 			state->roundRttSamples = 0;
@@ -565,6 +813,7 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 		if (state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS
 			&& state->estimatedBwBytesPerSec > 0
 			&& state->phase != RDSCongestionPhase::Startup
+			&& state->phase != RDSCongestionPhase::ProbeRtt
 			&& !state->inRecovery)
 		{
 			const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
@@ -585,7 +834,7 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 	{
 		return;
 	}
-	if (state != nullptr && state->inRecovery)
+	if (state != nullptr && (state->inRecovery || state->phase == RDSCongestionPhase::ProbeRtt))
 		return;
 
 	IUINT32 effectiveLimit = flightLimit;
@@ -634,10 +883,45 @@ void ReduceWindowOnFastRetransmit(ikcpcb *control, IUINT32, IUINT32, IUINT32 pri
 		{
 			return;
 		}
+		// BBRv2-style congestion vs. random wireless loss / reordering discriminator:
+		// Once the WAN pipe has a measured delivery rate, do not slash cwnd by 25% per RTT on
+		// isolated random Wi-Fi drops (<= 7.5% over two RTT rounds) or minor UDP reordering while
+		// RTT queueing remains flat. KCP fastResend=1 still repairs the missing segment in 1 RTT;
+		// real router congestion (inflated RTT or > 7.5% tail-drop loss) triggers full 0.75x backoff.
+		if (state->estimatedBwBytesPerSec > 0 && state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS)
+		{
+			const IINT32 queueMs = (control->rx_srtt > state->minRttMs)
+				? (control->rx_srtt - state->minRttMs) : 0;
+			const bool congestedQueue = queueMs > (std::max)(IINT32{35}, state->minRttMs / 2);
+			const std::uint32_t winSent = state->roundSentPackets + state->prevRoundSentPackets;
+			// ikcp_flush invokes on_fast_retransmit after calling AccountPacketSent for the repairs,
+			// so roundRetransmits already reflects the repaired segment(s).
+			const std::uint32_t winLost = state->roundRetransmits + state->prevRoundRetransmits;
+			const bool heavyLoss = winSent >= 30U
+				? (static_cast<std::uint64_t>(winLost) * 1000ULL > static_cast<std::uint64_t>(winSent) * 75ULL)
+				: (winLost >= 4U);
+			if (!congestedQueue && !heavyLoss)
+			{
+				const IUINT32 preserved = (std::min)(control->snd_wnd, (std::max)(IUINT32{1}, state->targetCwnd));
+				control->cwnd = preserved;
+				control->incr = preserved * control->mss;
+				state->pacingWindowClamped = false;
+				return;
+			}
+		}
 		state->inRecovery = true;
+		state->roundHadLoss = true;
+		state->cleanRecoveryRounds = 0;
+		state->probeUpGrowthStreak = 0;
 		state->recoveryEndSequence = control->snd_nxt;
 		if (state->phase == RDSCongestionPhase::Startup)
 		{
+			if (state->lastCleanBwBytesPerSec > state->estimatedBwBytesPerSec && state->estimatedBwBytesPerSec > 0)
+			{
+				state->lastCleanBwBytesPerSec = (std::max)(
+					state->estimatedBwBytesPerSec,
+					(state->lastCleanBwBytesPerSec * 70ULL) / 100ULL);
+			}
 			state->phase = RDSCongestionPhase::Drain;
 			state->drainEndSequence = control->snd_nxt;
 		}
@@ -675,15 +959,50 @@ void ReduceWindowOnTimeout(ikcpcb *control, IUINT32 priorCwnd)
 	const IUINT32 base = state != nullptr ? state->targetCwnd : priorCwnd;
 	if (state != nullptr)
 	{
+		const IINT32 timeoutCooldownMs = (std::max)(IINT32{100}, control->rx_rto);
+		const IINT32 sinceLastTimeoutMs = state->hasLastTimeoutMs
+			? static_cast<IINT32>(control->current - state->lastTimeoutMs) : timeoutCooldownMs;
+		if (state->hasLastTimeoutMs && sinceLastTimeoutMs < timeoutCooldownMs)
+		{
+			// Consecutive 1-2 ms ticks expiring segments from the SAME paced flight during one
+			// WAN latency spike must count as a single timeout event, never decaying estimatedBw
+			// and ssthresh 20+ times inside one RTT.
+			control->cwnd = 1;
+			control->incr = control->mss;
+			state->targetCwnd = 1;
+			state->pacingWindowClamped = false;
+			return;
+		}
+		if (state->hasLastTimeoutMs && sinceLastTimeoutMs <= timeoutCooldownMs * 6)
+			++state->recentTimeoutCount;
+		else
+			state->recentTimeoutCount = 1U;
+		state->hasLastTimeoutMs = true;
+		state->lastTimeoutMs = control->current;
+		const bool wasStartup = state->phase == RDSCongestionPhase::Startup;
 		state->inRecovery = true;
+		state->roundHadLoss = true;
+		state->cleanRecoveryRounds = 0;
+		state->probeUpGrowthStreak = 0;
+		state->consecutiveDrainRounds = 0;
+		state->sustainedHighQueueRounds = 0;
+		state->probeRttPending = false;
 		state->recoveryEndSequence = control->snd_nxt;
 		state->phase = RDSCongestionPhase::Drain;
 		state->drainEndSequence = control->snd_nxt;
-		streak = ++state->consecutiveTimeouts;
+		streak = (std::max)(++state->consecutiveTimeouts, state->recentTimeoutCount);
 		// Do not permanently collapse cached link bandwidth when the peer advertised
 		// a zero receive window (receiver backpressure, not network congestion).
 		if (streak >= 2U && control->rmt_wnd > 0 && state->estimatedBwBytesPerSec > 0)
 		{
+			if (state->lastCleanBwBytesPerSec == 0)
+				state->lastCleanBwBytesPerSec = state->estimatedBwBytesPerSec;
+			else if (wasStartup && state->lastCleanBwBytesPerSec > state->estimatedBwBytesPerSec)
+			{
+				state->lastCleanBwBytesPerSec = (std::max)(
+					state->estimatedBwBytesPerSec,
+					(state->lastCleanBwBytesPerSec * 70ULL) / 100ULL);
+			}
 			// On repeated RTOs, decay stale cached bandwidth gently so pacing backs off cleanly
 			// without crashing weak-network throughput to the floor.
 			const std::uint64_t decayed = (std::max)(
@@ -691,6 +1010,7 @@ void ReduceWindowOnTimeout(ikcpcb *control, IUINT32 priorCwnd)
 				(state->estimatedBwBytesPerSec * 80ULL) / 100ULL);
 			for (std::uint64_t &entry : state->bwWindowBytesPerSec)
 				entry = (std::min)(entry, decayed);
+			state->bwCursorHasUncommittedPeak = false;
 			RecomputeEstimatedBandwidth(state);
 		}
 	}
@@ -719,22 +1039,55 @@ void AllowForAckScheduling(ikcpcb *control, IINT32 rtt)
 	auto *state = static_cast<RDSDesktopCongestionState *>(control->congest);
 	if (state != nullptr && rtt > 0)
 	{
+		if (state->phase == RDSCongestionPhase::ProbeRtt)
+		{
+			if (state->probeRttMinMs <= 0 || rtt < state->probeRttMinMs)
+				state->probeRttMinMs = rtt;
+			++state->probeRttSamples;
+		}
 		if (state->minRttMs <= 0 || rtt <= state->minRttMs)
 		{
 			state->minRttMs = rtt;
 			state->minRttStampMs = control->current;
 			state->recentMinRttMs = rtt;
+			state->probeRttPending = false;
 		}
 		else
 		{
 			if (state->recentMinRttMs <= 0 || rtt < state->recentMinRttMs)
 				state->recentMinRttMs = rtt;
-			if (static_cast<IINT32>(control->current - state->minRttStampMs)
-				>= static_cast<IINT32>(KCP_MIN_RTT_WINDOW_MS))
+			if (state->phase != RDSCongestionPhase::ProbeRtt
+				&& static_cast<IINT32>(control->current - state->minRttStampMs)
+					>= static_cast<IINT32>(KCP_MIN_RTT_WINDOW_MS))
 			{
-				state->minRttMs = state->recentMinRttMs;
-				state->minRttStampMs = control->current;
-				state->recentMinRttMs = rtt;
+				const IINT32 driftMarginMs = (std::max)(IINT32{8}, state->minRttMs / 8);
+				const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(control, state));
+				const bool activeBacklog = state->phase == RDSCongestionPhase::ProbeBandwidth
+					&& state->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS
+					&& state->estimatedBwBytesPerSec > 0
+					&& bdpSegs >= 12U
+					&& control->nsnd_buf > bdpSegs / 2U;
+				if (state->recentMinRttMs <= state->minRttMs + driftMarginMs)
+				{
+					// Already revisited near propagation min-RTT naturally; skip ProbeRTT with zero dip.
+					state->minRttMs = state->recentMinRttMs;
+					state->minRttStampMs = control->current;
+					state->recentMinRttMs = rtt;
+					state->probeRttPending = false;
+				}
+				else if (activeBacklog)
+				{
+					// Never blindly overwrite minRtt with a queued RTT during continuous video;
+					// schedule a brief 0.5x BDP ProbeRTT drain to measure true propagation RTT.
+					state->probeRttPending = true;
+				}
+				else
+				{
+					state->minRttMs = state->recentMinRttMs;
+					state->minRttStampMs = control->current;
+					state->recentMinRttMs = rtt;
+					state->probeRttPending = false;
+				}
 			}
 		}
 		if (state->roundMinRttMs <= 0 || rtt < state->roundMinRttMs)
@@ -743,10 +1096,13 @@ void AllowForAckScheduling(ikcpcb *control, IINT32 rtt)
 	}
 
 	// A burst of ACKs with equal timestamps drives KCP's RTT variance almost to
-	// zero. Allow for both endpoints' scheduling jitter while avoiding sluggish RTOs.
-	// Fast retransmit can still repair a gap as soon as later packets are ACKed.
+	// zero. On WAN links (srtt >= 8 ms), leave enough jitter headroom so sudden +60-100 ms
+	// spikes never trigger mass spurious RTOs (fastResend=1 still repairs real drops in 1 RTT).
 	const auto flushMargin = (std::max)(IINT32{20}, static_cast<IINT32>(control->interval) * 2);
-	const auto margin = (std::min)(KCP_MAXIMUM_ACK_ALLOWANCE_MS, (std::max)(flushMargin, control->rx_srtt));
+	const auto rawMargin = control->rx_srtt >= KCP_PACING_MIN_RTT_THRESHOLD_MS
+		? (std::max)(KCP_WAN_MIN_ACK_ALLOWANCE_MS, control->rx_srtt + KCP_WAN_ACK_JITTER_PADDING_MS)
+		: (std::max)(flushMargin, control->rx_srtt);
+	const auto margin = (std::min)(KCP_MAXIMUM_ACK_ALLOWANCE_MS, rawMargin);
 	const auto floor = (std::min)(std::int64_t{KCP_MAXIMUM_RETRANSMISSION_TIMEOUT_MS},
 		std::int64_t{control->rx_srtt} + margin);
 	control->rx_rto = (std::max)(control->rx_rto, static_cast<IINT32>(floor));
@@ -808,12 +1164,12 @@ namespace remote
 
 RDSKcpConfiguration::RDSKcpConfiguration()
 	: maximumWriteSize(64U * 1024U)
-	, maximumOutputDatagrams(1024)
-	, maximumOutputBytes(4U * 1024U * 1024U)
-	, maximumPendingSegments(512)
+	, maximumOutputDatagrams(2048)
+	, maximumOutputBytes(8U * 1024U * 1024U)
+	, maximumPendingSegments(2048)
 	, mtu(static_cast<int>(KCP_MAXIMUM_DATAGRAM_SIZE))
-	, sendWindow(256)
-	, receiveWindow(192)
+	, sendWindow(1024)
+	, receiveWindow(1024)
 	, updateIntervalMilliseconds(5)
 	, fastResend(1)
 	, noDelay(true)
@@ -883,6 +1239,7 @@ public:
 	std::size_t m_outputBytes;
 	bool m_outputOverflow;
 	std::uint64_t m_acknowledgedSegments;
+	std::uint64_t m_selectiveAcknowledgedSegments = 0;
 	std::vector<std::uint8_t> m_readBuffer;
 	std::size_t m_readOffset;
 	bool m_hasFirstPendingAck;
@@ -1054,15 +1411,70 @@ RDSKcpAdapterResult RDSKcpAdapter::RDSKcpAdapterData::inputDatagram(
 		m_controlBlock->current = *arrivalMilliseconds;
 	const std::uint32_t oldUnacknowledgedSequence = m_controlBlock->snd_una;
 	const IUINT32 oldAckCount = m_controlBlock->ackcount;
+	const IUINT32 oldNsndBuf = m_controlBlock->nsnd_buf;
+	auto *const ccState = static_cast<RDSDesktopCongestionState *>(m_controlBlock->congest);
+	const bool sampleSackBytes = oldNsndBuf > 0 && ccState != nullptr
+		&& ccState->estimatedBwBytesPerSec > 0
+		&& ccState->minRttMs >= KCP_PACING_MIN_RTT_THRESHOLD_MS;
+	const std::uint64_t oldSndBufBytes = sampleSackBytes
+		? SumQueueSegmentBytes(&m_controlBlock->snd_buf, 1024U) : 0ULL;
 	const int result = ikcp_input(
 		m_controlBlock.get(),
 		reinterpret_cast<const char *>(data),
 		static_cast<long>(length));
+	if (result == 0 && sampleSackBytes && oldNsndBuf > m_controlBlock->nsnd_buf)
+	{
+		// Track per-RTT exact selective-ACK delivery rate so random 1-5% wireless losses stalling
+		// cumulative snd_una cannot depress BBR's bandwidth estimate by 2x-4x, without letting
+		// tiny interactive mouse packets inflate bandwidth estimates.
+		const std::uint64_t newSndBufBytes = SumQueueSegmentBytes(&m_controlBlock->snd_buf, 1024U);
+		const std::uint64_t deliveredNow = oldSndBufBytes > newSndBufBytes
+			? (oldSndBufBytes - newSndBufBytes) : 0ULL;
+		const IUINT32 nowMs = m_controlBlock->current;
+		const IUINT32 ackedCount = oldNsndBuf - m_controlBlock->nsnd_buf;
+		if (!ccState->sackWindowInit || static_cast<IINT32>(nowMs - ccState->sackWindowStartMs) < 0
+			|| static_cast<IINT32>(nowMs - ccState->sackWindowStartMs) > ccState->minRttMs * 4)
+		{
+			ccState->sackWindowInit = true;
+			ccState->sackWindowStartMs = nowMs;
+			ccState->sackDeliveredBytes = 0;
+		}
+		ccState->sackDeliveredBytes += deliveredNow;
+		const IINT32 elapsed = static_cast<IINT32>(nowMs - ccState->sackWindowStartMs);
+		const IINT32 windowMs = (std::max)(IINT32{50}, ccState->minRttMs);
+		if (elapsed >= windowMs)
+		{
+			if (!ccState->inRecovery && ccState->sackDeliveredBytes >= 6ULL * m_controlBlock->mss)
+			{
+				const std::uint64_t sackBw =
+					(ccState->sackDeliveredBytes * 1000ULL) / static_cast<std::uint64_t>(elapsed);
+				UpdateInstantBandwidth(ccState, sackBw);
+			}
+			ccState->sackWindowStartMs = nowMs;
+			ccState->sackDeliveredBytes = 0;
+		}
+		if (m_controlBlock->snd_una == oldUnacknowledgedSequence && !ccState->inRecovery
+			&& ccState->phase == RDSCongestionPhase::Startup && deliveredNow > 0)
+		{
+			const IUINT32 flightLimit = (std::min)(m_controlBlock->snd_wnd, m_controlBlock->rmt_wnd);
+			const IUINT32 bdpSegs = static_cast<IUINT32>(ComputeBdpSegments(m_controlBlock.get(), ccState));
+			const IUINT32 bdpCap = (std::max)(IUINT32{20}, (bdpSegs * 9U) / 4U + 4U);
+			const IUINT32 cap = (std::min)(flightLimit, bdpCap);
+			if (ccState->targetCwnd < cap)
+			{
+				ccState->targetCwnd = (std::min)(cap, ccState->targetCwnd + ackedCount);
+				m_controlBlock->cwnd = ccState->targetCwnd;
+				m_controlBlock->incr = ccState->targetCwnd * m_controlBlock->mss;
+			}
+		}
+	}
 	if (oldAckCount == 0 && m_controlBlock->ackcount > 0)
 	{
 		m_hasFirstPendingAck = true;
 		m_firstPendingAckMs = arrivalMilliseconds ? *arrivalMilliseconds : m_controlBlock->current;
 	}
+	if (result == 0 && oldNsndBuf > m_controlBlock->nsnd_buf)
+		m_selectiveAcknowledgedSegments += static_cast<std::uint32_t>(oldNsndBuf - m_controlBlock->nsnd_buf);
 	m_acknowledgedSegments += static_cast<std::uint32_t>(m_controlBlock->snd_una - oldUnacknowledgedSequence);
 	if (result == 0 && effectiveAdvertisedUnused() <= m_controlBlock->rcv_wnd / 4U)
 		m_lowAdvertisedWindow = true;
@@ -1261,7 +1673,10 @@ std::uint32_t RDSKcpAdapter::RDSKcpAdapterData::nextUpdateTime(
 			effectiveWindow = (std::min)(limit, (std::max)(effectiveWindow, KCP_INTERACTIVE_SMALL_SEGMENT_CWND));
 		}
 		const IUINT32 inFlightSpan = static_cast<IUINT32>(m_controlBlock->snd_nxt - m_controlBlock->snd_una);
-		if (inFlightSpan < effectiveWindow)
+		const IUINT32 sackedSpan = (state != nullptr && state->consecutiveTimeouts == 0
+			&& inFlightSpan > m_controlBlock->nsnd_buf)
+			? (inFlightSpan - m_controlBlock->nsnd_buf) : 0U;
+		if (inFlightSpan < (std::min)(limit, effectiveWindow + sackedSpan))
 		{
 			if (!state->inRecovery && state->consecutiveTimeouts == 0
 				&& inFlightPayloadBytes + queuedPayloadBytes <= 4ULL * m_controlBlock->mss)
@@ -1356,7 +1771,10 @@ bool RDSKcpAdapter::RDSKcpAdapterData::shouldFlushNow(
 			effectiveWindow = (std::min)(limit, (std::max)(effectiveWindow, KCP_INTERACTIVE_SMALL_SEGMENT_CWND));
 		}
 		const IUINT32 inFlightSpan = static_cast<IUINT32>(m_controlBlock->snd_nxt - m_controlBlock->snd_una);
-		if (inFlightSpan < effectiveWindow)
+		const IUINT32 sackedSpan = (state != nullptr && state->consecutiveTimeouts == 0
+			&& inFlightSpan > m_controlBlock->nsnd_buf)
+			? (inFlightSpan - m_controlBlock->nsnd_buf) : 0U;
+		if (inFlightSpan < (std::min)(limit, effectiveWindow + sackedSpan))
 		{
 			if (state == nullptr)
 				return true;
@@ -1424,6 +1842,7 @@ RDSKcpMetrics RDSKcpAdapter::RDSKcpAdapterData::metrics() const
 	if (!isOwnerThread() || !isReady())
 		return snapshot;
 	snapshot.acknowledgedSegments = m_acknowledgedSegments;
+	snapshot.selectiveAcknowledgedSegments = m_selectiveAcknowledgedSegments;
 	snapshot.timeoutRetransmissions = m_controlBlock->xmit;
 	const auto *state = static_cast<const RDSDesktopCongestionState *>(m_controlBlock->congest);
 	snapshot.congestionWindow = state != nullptr ? state->targetCwnd : m_controlBlock->cwnd;

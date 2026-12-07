@@ -724,6 +724,7 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = true;
+		m_controlDeniedAfterRequest = false;
 		m_flashBanner = {};
 		m_flashBannerExpiresAt = {};
 		syncViewerControlCursorState();
@@ -739,13 +740,21 @@ HRESULT RDSClientSessionController::onControlMessage(
 	}
 	if (messageType == RDSRelayMessageType::ControlDeniedRelayMessageType)
 	{
+		const bool wasExplicitRequest = m_controlPending;
 		m_controlPending = false;
 		m_controlGranted = false;
+		m_controlDeniedAfterRequest = wasExplicitRequest;
 		resetControlBoundDisplayState();
 		closeWhiteboard();
+		const int reason = controlViewOnlyReasonCode();
+		const wchar_t *bannerText =
+			reason == 1 ? L"当前为仅观看模式（被控端需本机同意），点击工具栏「请求控制」可申请键鼠权限。"
+			: (reason == 2 ? L"当前为仅观看模式（已有其他控制端正在控制），稍后可点击「请求控制」。"
+			: (reason == 3 ? L"被控端已拒绝本次键鼠控制请求，当前保持仅观看模式。"
+			: L"当前为仅观看模式（被控端需本机同意或已有其他控制端），点击工具栏「请求控制」可申请键鼠权限。"));
 		setFlashBanner(
-			RDSBannerTone::BlueBannerTone,
-			L"当前为仅观看模式（被控端需本机同意或已有其他控制者），点击顶部「申请控制」可请求键鼠权限。",
+			reason == 3 ? RDSBannerTone::AmberBannerTone : RDSBannerTone::BlueBannerTone,
+			bannerText,
 			std::chrono::seconds(8));
 		notifyViewerOptionsState();
 		*status = L"Control request denied; another controller may be active.";
@@ -756,13 +765,14 @@ HRESULT RDSClientSessionController::onControlMessage(
 	{
 		m_controlPending = false;
 		m_controlGranted = false;
+		m_controlDeniedAfterRequest = false;
 		if (m_rdpBatchAwaitingApproval)
 			(void)cancelCommandRequest(status);
 		resetControlBoundDisplayState();
 		closeWhiteboard();
 		setFlashBanner(
 			RDSBannerTone::AmberBannerTone,
-			L"被控端已收回键鼠控制权，当前为仅观看模式（如需继续操作可点击「申请控制」）。",
+			L"被控端已收回键鼠控制权，当前为仅观看模式（如需继续操作可点击「请求控制」）。",
 			std::chrono::seconds(6));
 		notifyViewerOptionsState();
 		*status = L"Server revoked control; this Client remains view-only.";
@@ -1239,6 +1249,7 @@ HRESULT RDSClientSessionController::toggleControl(
 	{
 		m_controlGranted = false;
 		m_controlPending = false;
+		m_controlDeniedAfterRequest = false;
 		if (m_rdpBatchAwaitingApproval)
 			(void)cancelCommandRequest(status);
 		resetControlBoundDisplayState();
@@ -2000,12 +2011,8 @@ RDSViewerBanner RDSClientSessionController::viewerBanner() const
 			tone = RDSBannerTone::RedBannerTone;
 		return {tone, m_fileTasks.bannerSummary(m_remoteReceiveFolder)};
 	}
-	// 3. Active visible session recording indicator.
-	if (m_recordingPending)
-	{
-		return {RDSBannerTone::RedBannerTone,
-			L"● 正在录制当前远程桌面（含光标压缩 AVI）— 再次点击顶部「停止录屏」即可保存。"};
-	}
+	// 3. Active recording indicator stays in the top toolbar / fullscreen pill so no bottom
+	//    red banner squeezes the viewport or forces 16bpp GDI StretchBlt in fullscreen.
 	// 4. Terminal closing notice.
 	if (m_terminalState == RDSTerminalState::ClosingTerminalState)
 	{
@@ -2154,6 +2161,10 @@ void RDSClientSessionController::resetDisplayOptionState()
 	m_hostColorDepth = 32;
 	m_hostAnimationsSuppressed = false;
 	m_hostMirrorCursorSupported = false;
+	m_hasHostControlPolicy = false;
+	m_hostRequiresControlApproval = false;
+	m_hostControlOccupied = false;
+	m_controlDeniedAfterRequest = false;
 	m_remoteReceiveFolder.clear();
 	m_nextLatencyProbeSeq = 1;
 	m_pendingProbeSeq = 0;
@@ -2224,8 +2235,11 @@ void RDSClientSessionController::receiveAudio(long sender, const RDSAudioChannel
 				message.payload.size(),
 				&m_audioDecodeBuffer))
 		{
+			const bool newlyConfirmed = !m_remoteAudioConfirmed;
 			m_remoteAudioConfirmed = true;
 			m_remoteAudioHandshakeDeadline = {};
+			if (newlyConfirmed)
+				notifyViewerOptionsState();
 			m_audioPlayer.pushPcmStereo24k(
 				m_audioDecodeBuffer.data(),
 				m_audioDecodeBuffer.size() / 2U);
@@ -2242,10 +2256,6 @@ void RDSClientSessionController::receiveAudio(long sender, const RDSAudioChannel
 		{
 			m_remoteAudioConfirmed = true;
 			m_remoteAudioHandshakeDeadline = {};
-			setFlashBanner(
-				RDSBannerTone::GreenBannerTone,
-				L"♪ 远程声音已开启（24 kHz 立体声，静音时自动停止发送）",
-				std::chrono::seconds(3));
 			notifyViewerOptionsState();
 		}
 		break;
@@ -2335,7 +2345,45 @@ void RDSClientSessionController::receiveDisplayTelemetry(long sender, RDSDisplay
 	{
 		m_remoteReceiveFolder = std::move(message.text);
 		notifyViewerOptionsState();
+		return;
 	}
+	if (message.operation == RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry)
+	{
+		const bool changed = !m_hasHostControlPolicy
+			|| m_hostRequiresControlApproval != message.requireControlApproval
+			|| m_hostControlOccupied != message.controlOccupied;
+		m_hasHostControlPolicy = true;
+		m_hostRequiresControlApproval = message.requireControlApproval;
+		m_hostControlOccupied = message.controlOccupied;
+		if (changed)
+		{
+			if (!m_controlGranted && !m_controlPending && !m_controlDeniedAfterRequest
+				&& m_flashBanner.tone == RDSBannerTone::BlueBannerTone
+				&& m_flashBanner.text.find(L"当前为仅观看模式") == 0
+				&& m_flashBannerExpiresAt > std::chrono::steady_clock::now())
+			{
+				const int reason = controlViewOnlyReasonCode();
+				if (reason == 1)
+					m_flashBanner.text = L"当前为仅观看模式（被控端需本机同意），点击工具栏「请求控制」可申请键鼠权限。";
+				else if (reason == 2)
+					m_flashBanner.text = L"当前为仅观看模式（已有其他控制端正在控制），稍后可点击「请求控制」。";
+			}
+			notifyViewerOptionsState();
+		}
+	}
+}
+
+int RDSClientSessionController::controlViewOnlyReasonCode() const
+{
+	if (m_controlGranted)
+		return 0;
+	if (m_hasHostControlPolicy && m_hostControlOccupied)
+		return 2;
+	if (m_controlDeniedAfterRequest)
+		return 3;
+	if (m_hasHostControlPolicy && m_hostRequiresControlApproval)
+		return 1;
+	return 0;
 }
 
 void RDSClientSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
@@ -2716,7 +2764,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		m_remoteAudioEnabled = true;
 		m_remoteAudioConfirmed = false;
 		m_remoteAudioHandshakeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-		*status = L"已请求开启远程声音（24 kHz 立体声 · 等待被控端确认…）。";
+		*status = L"正在开启远程声音（24 kHz 立体声）…";
 		notifyViewerOptionsState();
 		return S_OK;
 	}

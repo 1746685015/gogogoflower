@@ -2997,6 +2997,20 @@ void RDSRelayAppWindow::updateViewerOptionControls()
 	updateCommandControls();
 	syncViewerToolbarLayout();
 	refreshNoticeBanner();
+	if (m_role == RDSRelayRole::ClientRelayRole)
+	{
+		if (m_lastRawStatus == L"Control request denied; another controller may be active.")
+		{
+			setStatus(m_lastRawStatus);
+		}
+		else if (m_lastRawStatus == L"正在开启远程声音（24 kHz 立体声）…")
+		{
+			if (m_controller->isRemoteAudioEnabled() && m_controller->isRemoteAudioConfirmed())
+				setStatus(L"远程声音已开启（24 kHz 立体声，静音时自动停止发送）。");
+			else if (!m_controller->isRemoteAudioEnabled())
+				setStatus(L"远程声音已关闭。");
+		}
+	}
 	if (m_fullscreen)
 		updateFullscreenBasketWindow();
 	syncRecordingCaptureExclusions();
@@ -3191,10 +3205,14 @@ void RDSRelayAppWindow::setControlButtonLabel(const wchar_t *label)
 		{
 			SetWindowTextW(m_controlButton, SessionUiText(m_instance, entry.resource, label).c_str());
 			syncViewerToolbarLayout();
+			if (m_fullscreen)
+				updateFullscreenBasketWindow();
 			return;
 		}
 	}
 	SetWindowTextW(m_controlButton, label);
+	if (m_fullscreen)
+		updateFullscreenBasketWindow();
 }
 
 bool RDSRelayAppWindow::isManagedSessionUi() const
@@ -3814,12 +3832,22 @@ void RDSRelayAppWindow::updateFullscreenBasketWindow()
 	const int monW = mon.right - mon.left;
 
 	const bool recording = m_controller != nullptr && m_controller->hasPendingRecording();
+	const bool controlToggleAvailable = m_controller != nullptr && m_controller->supportsControlToggle();
+	const bool controlGranted = m_controller != nullptr && m_controller->isControlGranted();
+	const bool controlPending = m_controller != nullptr && m_controller->isControlPending();
+	const bool viewOnly = controlToggleAvailable && !controlGranted;
 	m_fsBasketItems.clear();
 	if (!m_fsBasketExpanded)
 	{
 		RDSFullscreenBasketItem pill{};
 		pill.commandId = FULLSCREEN_BASKET_TOGGLE_CMD;
-		pill.label = recording ? L"录屏中 · 全屏工具栏 ▾" : L"全屏工具栏 ▾";
+		if (recording)
+			pill.label = viewOnly ? L"录屏中 · 仅观看 ▾" : L"录屏中 · 全屏工具栏 ▾";
+		else if (viewOnly)
+			pill.label = controlPending ? L"等待同意 · 全屏工具栏 ▾" : L"仅观看 · 请求控制 ▾";
+		else
+			pill.label = L"全屏工具栏 ▾";
+		pill.active = viewOnly;
 		pill.danger = recording;
 		m_fsBasketItems.push_back(std::move(pill));
 	}
@@ -3848,6 +3876,14 @@ void RDSRelayAppWindow::updateFullscreenBasketWindow()
 			: (scaleMode == RDSViewerScaleMode::NativePixelScaleMode ? L"1:1极速" : L"铺满");
 
 		m_fsBasketItems.push_back({FULLSCREEN_BASKET_PIN_CMD, m_fsBasketPinned ? L"已固定" : L"固定", {}, m_fsBasketPinned, false, false});
+		if (controlToggleAvailable)
+		{
+			const wchar_t *controlLabel = controlGranted
+				? L"释放控制"
+				: (controlPending ? L"等待同意…" : L"请求控制");
+			m_fsBasketItems.push_back({CONTROL_PERMISSION_ID, controlLabel, {},
+				viewOnly, false, viewOnly && !controlPending});
+		}
 		m_fsBasketItems.push_back({QUALITY_CONTROL_ID, qualityLabel, {}, false, false, false});
 		m_fsBasketItems.push_back({SCALE_MODE_CONTROL_ID, scaleLabel, {},
 			scaleMode == RDSViewerScaleMode::StretchFillScaleMode
@@ -4034,11 +4070,12 @@ void RDSRelayAppWindow::paintFullscreenBasket(HDC dc) const
 				SetDCPenColor(drawDc, fill);
 				Rectangle(drawDc, 1, 0, w - 1, h - 1);
 			}
-			// Live emerald or recording red indicator dot on left of handle pill
+			// Live emerald, view-only amber, or recording red indicator dot on left of handle pill
 			const int dotSize = scaled(7);
 			const int dotX = scaled(12);
 			const int dotY = (h - dotSize) / 2;
-			const COLORREF dotColor = item.danger ? RGB(239, 68, 68) : RGB(34, 197, 94);
+			const COLORREF dotColor = item.danger ? RGB(239, 68, 68)
+				: (item.active ? RGB(245, 158, 11) : RGB(34, 197, 94));
 			SetDCBrushColor(drawDc, dotColor);
 			SetDCPenColor(drawDc, dotColor);
 			Ellipse(drawDc, dotX, dotY, dotX + dotSize, dotY + dotSize);
@@ -4434,6 +4471,7 @@ void RDSRelayAppWindow::toggleConnection()
 void RDSRelayAppWindow::connectToRelay()
 {
 	m_connectionIssue.clear();
+	m_fatalConnectionError = false;
 	RDSRdpBackendPolicy backendPolicy = m_backendPolicy;
 	if (m_fileOnly)
 	{
@@ -4496,6 +4534,12 @@ void RDSRelayAppWindow::connectToRelay()
 	{
 		if (retrying)
 		{
+			if (managedAccess && server && m_registrationRecoveryEnabled
+				&& (m_deviceAccessPersistent || isTemporaryAccessAvailable()))
+			{
+				scheduleRegistrationRetry();
+				return;
+			}
 			disconnectFromRelay();
 			setStatus(L"Could not restart Relay registration. Check local settings and register again.");
 			return;
@@ -4745,19 +4789,30 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	if (event.type == RDSRelayEventType::ErrorRelayEventType && m_connectionIssue.empty())
 	{
 		if (event.message.find(L"DEVICE_OWNERSHIP_MISMATCH") != std::wstring::npos)
+		{
 			m_connectionIssue = L"此识别码与已登记的设备身份不符，请检查两端的设备信息。";
+			m_fatalConnectionError = true;
+		}
 		else if (event.errorCode == WSAEPROTONOSUPPORT)
+		{
 			m_connectionIssue = L"协议版本不兼容，请核对两端和中继的版本。";
+			m_fatalConnectionError = true;
+		}
 		else if (event.stage == RDSRelayConnectionStage::TcpConnectingRelayConnectionStage)
 			m_connectionIssue = L"无法连接中继，请检查网络、中继地址和 TCP 端口。";
 		else if (event.stage == RDSRelayConnectionStage::TlsAuthenticatingRelayConnectionStage)
+		{
 			m_connectionIssue = L"中继 TLS 握手失败，请检查服务器证书、客户端信任配置和系统时间。";
+			if (event.errorCode == ERROR_ACCESS_DENIED)
+				m_fatalConnectionError = true;
+		}
 		else if (m_role == RDSRelayRole::ServerRelayRole && !m_deviceAccessToken.empty()
 			&& event.stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
 			&& event.errorCode == ERROR_GEN_FAILURE)
 		{
 			m_connectionIssue = SessionUiText(m_instance, IDS_SESSION_DEVICE_IDENTITY_FAILED,
 				L"Windows device identity could not sign in. Check the host console for the Windows error.");
+			m_fatalConnectionError = true;
 		}
 		else if (event.stage == RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage)
 			m_connectionIssue = L"设备配对失败，请核对识别码，并确认对方已上线。";
@@ -4769,6 +4824,8 @@ void RDSRelayAppWindow::handleRelayEvent(const RDSRelayEvent &event)
 	if (event.type == RDSRelayEventType::RegisteredRelayEventType)
 	{
 		m_registered = true;
+		m_connectionIssue.clear();
+		m_fatalConnectionError = false;
 		if (m_deviceAccessPersistent
 			&& SetTimer(m_window, DEVICE_ACCESS_RENEWAL_TIMER_ID, DEVICE_ACCESS_RENEWAL_MILLISECONDS, nullptr) == 0)
 			appendLog(L"Automatic device registration renewal could not be scheduled.");
@@ -5428,7 +5485,7 @@ void RDSRelayAppWindow::toggleRecording()
 		OPENFILENAMEW dialog = {};
 		dialog.lStructSize = sizeof(dialog);
 		dialog.hwndOwner = m_window;
-		dialog.lpstrTitle = L"选择录屏保存位置（MP4: 15fps H.264 无音频 / 仅录远端视图）";
+		dialog.lpstrTitle = L"选择录屏保存位置（MP4: 15fps H.264 + 远程声音 / 仅录远端视图）";
 		dialog.lpstrFile = buffer.data();
 		dialog.nMaxFile = static_cast<DWORD>(buffer.size());
 		dialog.lpstrFilter = L"MP4 高清视频 (*.mp4)\0*.mp4\0AVI 兼容文件 (*.avi)\0*.avi\0\0";
@@ -5928,9 +5985,40 @@ void RDSRelayAppWindow::setConnectionControlsEnabled(bool enabled)
 
 void RDSRelayAppWindow::setStatus(const std::wstring &status)
 {
-	SetWindowTextW(m_statusLabel, status.c_str());
+	m_lastRawStatus = status;
+	std::wstring display = status;
+	if (m_role == RDSRelayRole::ClientRelayRole)
+	{
+		if (status == L"Control request denied; another controller may be active.")
+		{
+			const int reason = m_controller != nullptr ? m_controller->controlViewOnlyReasonCode() : 0;
+			if (reason == 1)
+				display = L"当前为仅观看模式（被控端需本机同意），点击「请求控制」可申请键鼠权限。";
+			else if (reason == 2)
+				display = L"当前为仅观看模式（已有其他控制端正在控制），稍后可点击「请求控制」。";
+			else if (reason == 3)
+				display = L"被控端已拒绝本次键鼠控制请求，当前保持仅观看模式。";
+			else
+				display = L"当前为仅观看模式（被控端需本机同意或已有其他控制端），点击「请求控制」可申请键鼠权限。";
+		}
+		else if (status == L"Keyboard and mouse control granted.")
+			display = L"已获得键鼠控制权。";
+		else if (status == L"Control request approved; this Client is interactive.")
+			display = L"控制请求已批准，当前可操作键鼠。";
+		else if (status == L"Server revoked control; this Client remains view-only.")
+			display = L"被控端已收回键鼠控制权，当前为仅观看模式。";
+		else if (status == L"Control released; this Client remains view-only.")
+			display = L"已释放键鼠控制权，当前为仅观看模式。";
+		else if (status == L"Waiting for keyboard and mouse access.")
+			display = L"正在等待被控端同意键鼠控制…";
+		else if (status == L"Waiting for the authenticated desktop connection.")
+			display = L"正在等待远程桌面连接就绪…";
+		else if (status == L"Remote desktop shutdown or in progress.")
+			display = L"远程桌面正在断开或尚未就绪。";
+	}
+	SetWindowTextW(m_statusLabel, display.c_str());
 	if (m_fileOnly && m_remoteFiles)
-		m_remoteFiles->setStatus(status);
+		m_remoteFiles->setStatus(display);
 }
 
 int RDSRelayAppWindow::scaled(int value) const

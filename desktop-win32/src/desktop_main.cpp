@@ -473,6 +473,8 @@ private:
 	RDSSystemImageLaunch m_systemImage;
 	bool m_relayPinApplied;
 	bool m_hostStartFailed;
+	ULONGLONG m_nextHostAutoRestartAt = 0;
+	unsigned int m_hostAutoRestartAttempt = 0;
 	HBRUSH m_canvasBrush;
 	HBRUSH m_sidebarBrush;
 	HBRUSH m_readonlyEditBrush;
@@ -1214,6 +1216,8 @@ void RDSDesktopWindow::handleCommand(WORD control, WORD notification)
 			break;
 		}
 		m_receiveEnabled = receive;
+		m_nextHostAutoRestartAt = 0;
+		m_hostAutoRestartAttempt = 0;
 		stopHost();
 		startHost();
 		break;
@@ -1244,15 +1248,58 @@ void RDSDesktopWindow::updateControls()
 {
 	updateDeviceActivity();
 	const bool expired = temporaryExpired();
-	if (!m_localConsentPending && !m_persistent && hostOpen() && m_host->window.isConnectionActive()
+	if (hostOpen() && m_host->window.isConnectionActive() && m_host->window.isRegistered())
+	{
+		m_nextHostAutoRestartAt = 0;
+		m_hostAutoRestartAttempt = 0;
+	}
+	if (!m_localConsentPending && hostOpen()
 		&& !m_host->controller.hasActiveSessions() && !m_host->window.isDispatching())
 	{
-		if (m_host->window.isTemporaryAccessConsumed() || expired)
+		const bool active = m_host->window.isConnectionActive();
+		if (!m_persistent && (m_host->window.isTemporaryAccessConsumed() || expired))
 		{
-			if (m_receiveEnabled)
+			if (!m_receiveEnabled)
+			{
+				if (active)
+					stopHost();
+			}
+			else if (active)
+			{
+				m_nextHostAutoRestartAt = 0;
+				m_hostAutoRestartAttempt = 0;
 				autoRefreshConsumedPassword();
-			else
+			}
+			else if (!m_host->window.hasFatalConnectionError())
+			{
+				const ULONGLONG now = GetTickCount64();
+				if (m_nextHostAutoRestartAt == 0 || now >= m_nextHostAutoRestartAt)
+				{
+					const unsigned int shift = (std::min)(m_hostAutoRestartAttempt, 3U);
+					m_nextHostAutoRestartAt = now + (2000ULL << shift);
+					if (m_hostAutoRestartAttempt < 6U)
+						++m_hostAutoRestartAttempt;
+					autoRefreshConsumedPassword();
+				}
+			}
+		}
+		else if (m_receiveEnabled && !active && !m_host->window.hasFatalConnectionError())
+		{
+			const ULONGLONG now = GetTickCount64();
+			if (m_nextHostAutoRestartAt == 0)
+			{
+				m_nextHostAutoRestartAt = now + 2000ULL;
+				m_hostAutoRestartAttempt = 1U;
+			}
+			else if (now >= m_nextHostAutoRestartAt)
+			{
+				const unsigned int shift = (std::min)(m_hostAutoRestartAttempt, 3U);
+				m_nextHostAutoRestartAt = now + (2000ULL << shift);
+				if (m_hostAutoRestartAttempt < 6U)
+					++m_hostAutoRestartAttempt;
 				stopHost();
+				startHost();
+			}
 		}
 	}
 	const bool hostIsOpen = hostOpen();

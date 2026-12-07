@@ -57,6 +57,7 @@ public:
 	std::size_t activeParticipantCount() const;
 	std::wstring status() const;
 	const std::wstring &connectionIssue() const { return m_connectionIssue; }
+	bool hasFatalConnectionError() const { return m_fatalConnectionError; }
 	int configureDeviceAccess(
 		const std::wstring &address, std::uint16_t port, const std::wstring &relayToken,
 		const std::wstring &bindingKey, const std::wstring &expectedId, bool persistent,
@@ -269,6 +270,7 @@ private:
 	bool m_stoppingSession;
 	bool m_connectionActive;
 	std::wstring m_connectionIssue;
+	bool m_fatalConnectionError = false;
 	bool m_authenticatedSession = false;
 	bool m_didAuthenticateSession = false;
 	bool m_registered;
@@ -311,6 +313,7 @@ private:
 	int m_fsBasketHoveredIndex = -1;
 	int m_fsBasketPressedIndex = -1;
 	bool m_fsBasketTrackingLeave = false;
+	std::wstring m_lastRawStatus;
 	RECT m_fsBasketLastRect{};
 	bool m_fsBasketLastExpanded = false;
 	bool m_fsBasketLastVisible = false;

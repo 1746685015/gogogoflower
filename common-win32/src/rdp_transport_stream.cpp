@@ -36,7 +36,7 @@ constexpr std::size_t MAXIMUM_QUEUED_BYTES = 2 * 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_REQUESTS = 32;
 constexpr std::size_t KCP_WRITE_CHUNK_BYTES = 32 * 1024;
 constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(1);
-constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(20);
+constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(32);
 constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(2);
 constexpr long MAXIMUM_DIRECT_TPKT_PREFIX_SCAN = 64;
 
@@ -625,6 +625,8 @@ HRESULT RDSRdpTransportStream::resolvePayloadStart(
 
 void RDSRdpTransportStream::runWorker()
 {
+	// Match loopback_bridge and kcp_udp_session priority so host video decoders cannot starve RDP<->KCP I/O.
+	(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	RDSWriteRequest deferredWrite;
 	auto nextWriteAttempt = std::chrono::steady_clock::time_point::min();
 	auto writeDeadline = std::chrono::steady_clock::time_point::min();

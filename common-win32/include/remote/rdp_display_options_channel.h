@@ -63,7 +63,8 @@ enum class RDSDisplayTelemetryOperation
 	HostStatusDisplayTelemetry = 0,
 	LatencyProbeDisplayTelemetry,
 	LatencyReplyDisplayTelemetry,
-	ReceiveFolderDisplayTelemetry
+	ReceiveFolderDisplayTelemetry,
+	ControlPolicyDisplayTelemetry
 };
 
 struct RDSDisplayTelemetryMessage
@@ -78,6 +79,8 @@ struct RDSDisplayTelemetryMessage
 	bool pacingSupported = false;
 	bool animationsSuppressed = false;
 	bool mirrorCursorSupported = false;
+	bool requireControlApproval = false;
+	bool controlOccupied = false;
 	std::wstring text;
 };
 

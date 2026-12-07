@@ -25,7 +25,7 @@ const (
 	defaultPairTimeout                    = 15 * time.Minute
 	defaultIdleTimeout                    = 45 * time.Second
 	defaultWriteTimeout                   = 10 * time.Second
-	defaultUDPSocketBufferBytes           = 4 * 1024 * 1024
+	defaultUDPSocketBufferBytes           = 8 * 1024 * 1024
 	defaultDataRouteTTL                   = 2 * time.Minute
 	defaultMaximumConnections             = 1024
 	defaultMaximumConnectionsPerIP        = 32
@@ -40,10 +40,10 @@ const (
 	defaultMinimumPairingTokenLifetime    = 30 * time.Second
 	defaultMaximumPairingTokenLifetime    = 15 * time.Minute
 	defaultMaximumPairingTokenUses        = 8
-	defaultDataMaximumPacketsPerSecond    = 5000
-	defaultDataMaximumBytesPerSecond      = 10 * 1024 * 1024
-	defaultDataPacketBurst                = 1000
-	defaultDataByteBurst                  = 2 * 1024 * 1024
+	defaultDataMaximumPacketsPerSecond    = 20_000
+	defaultDataMaximumBytesPerSecond      = 20 * 1024 * 1024
+	defaultDataPacketBurst                = 4000
+	defaultDataByteBurst                  = 4 * 1024 * 1024
 )
 
 func main() {

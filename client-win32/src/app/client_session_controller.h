@@ -71,6 +71,9 @@ public:
 	virtual void stop() override;
 	virtual void resize(int width, int height) override;
 	virtual bool supportsControlToggle() const override;
+	virtual bool isControlGranted() const override { return m_controlGranted; }
+	virtual bool isControlPending() const override { return m_controlPending; }
+	virtual int controlViewOnlyReasonCode() const override;
 	virtual HRESULT toggleControl(
 		std::wstring *status,
 		std::wstring *nextButtonLabel) override;
@@ -98,6 +101,7 @@ public:
 	virtual long viewerColorDepth() const override;
 	virtual bool isRemoteWallpaperHidden() const override;
 	virtual bool isRemoteAudioEnabled() const override { return m_remoteAudioEnabled; }
+	virtual bool isRemoteAudioConfirmed() const override { return m_remoteAudioConfirmed; }
 	virtual RDSViewerCursorMode cursorMode() const override;
 	virtual bool isDotCursorEnabled() const override;
 	virtual RDSViewerScaleMode scaleMode() const override;
@@ -194,6 +198,10 @@ private:
 	long m_hostColorDepth = 32;
 	bool m_hostAnimationsSuppressed = false;
 	bool m_hostMirrorCursorSupported = false;
+	bool m_hasHostControlPolicy = false;
+	bool m_hostRequiresControlApproval = false;
+	bool m_hostControlOccupied = false;
+	bool m_controlDeniedAfterRequest = false;
 	std::wstring m_remoteReceiveFolder;
 	std::uint64_t m_nextLatencyProbeSeq = 1;
 	std::uint64_t m_pendingProbeSeq = 0;

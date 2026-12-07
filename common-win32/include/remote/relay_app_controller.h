@@ -126,6 +126,9 @@ public:
 	virtual void stop() = 0;
 	virtual void resize(int width, int height) = 0;
 	virtual bool supportsControlToggle() const = 0;
+	virtual bool isControlGranted() const { return false; }
+	virtual bool isControlPending() const { return false; }
+	virtual int controlViewOnlyReasonCode() const { return 0; } // 0=unknown, 1=approval required, 2=busy, 3=rejected
 	virtual bool canRevokeControl() const;
 	virtual HRESULT toggleControl(
 		std::wstring *status,
@@ -154,6 +157,7 @@ public:
 	virtual long viewerColorDepth() const;
 	virtual bool isRemoteWallpaperHidden() const;
 	virtual bool isRemoteAudioEnabled() const { return false; }
+	virtual bool isRemoteAudioConfirmed() const { return false; }
 	virtual void drainPendingAudio() {}
 	virtual RDSViewerCursorMode cursorMode() const;
 	virtual bool isDotCursorEnabled() const;

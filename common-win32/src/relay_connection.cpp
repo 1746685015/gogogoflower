@@ -46,6 +46,7 @@ constexpr long SELECT_INTERVAL_MICROSECONDS = 200000;
 constexpr long HEARTBEAT_INTERVAL_SECONDS = 30;
 constexpr long MANAGED_HEARTBEAT_INTERVAL_SECONDS = 5;
 constexpr auto MANAGED_RELAY_RESPONSE_TIMEOUT = std::chrono::seconds(15);
+constexpr auto MANAGED_HEARTBEAT_RESPONSE_TIMEOUT = std::chrono::seconds(25);
 constexpr unsigned long DEFAULT_PAIRING_TOKEN_LIFETIME_SECONDS = 300;
 constexpr unsigned long MINIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 30;
 constexpr unsigned long MAXIMUM_PAIRING_TOKEN_LIFETIME_SECONDS = 900;
@@ -1598,7 +1599,7 @@ int RDSRelayConnection::RDSRelayConnectionData::eventLoop()
 		{
 			return WSAETIMEDOUT;
 		}
-		if (pendingHeartbeat != 0 && sinceHeartbeat >= MANAGED_RELAY_RESPONSE_TIMEOUT)
+		if (pendingHeartbeat != 0 && sinceHeartbeat >= MANAGED_HEARTBEAT_RESPONSE_TIMEOUT)
 			return WSAETIMEDOUT;
 		const bool readyForHeartbeat = m_helloNonce.empty()
 			&& (m_stage == RDSRelayConnectionStage::WaitingForPeerRelayConnectionStage
@@ -2010,10 +2011,12 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 			const bool idleTimeout = frame.requestId == 0
 				&& (response.rfind(L"{\"Code\":\"IDLE_TIMEOUT\",", 0) == 0
 					|| response.rfind(L"{\"Code\":\"PAIR_TIMEOUT\",", 0) == 0);
-			// The old registration can remain at the relay until its read deadline expires.
-			const bool registrationBusy = m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
-				&& (response.rfind(L"{\"Code\":\"DUPLICATE_TOKEN\",", 0) == 0
-					|| response.rfind(L"{\"Code\":\"RATE_LIMITED\",", 0) == 0);
+			// The old registration can remain at the relay until its read deadline expires,
+			// and transient rate/capacity limits can clear on backoff.
+			const bool registrationBusy = (m_stage == RDSRelayConnectionStage::RegisteringRelayConnectionStage
+					&& response.rfind(L"{\"Code\":\"DUPLICATE_TOKEN\",", 0) == 0)
+				|| response.rfind(L"{\"Code\":\"RATE_LIMITED\",", 0) == 0
+				|| response.rfind(L"{\"Code\":\"CAPACITY_LIMIT\",", 0) == 0;
 			const bool ownershipConflict = response.rfind(L"{\"Code\":\"DEVICE_OWNERSHIP_MISMATCH\",", 0) == 0;
 			m_retryableConnectionLoss = m_role == RDSRelayRole::ServerRelayRole
 				&& !ownershipConflict
@@ -2042,6 +2045,8 @@ int RDSRelayConnection::RDSRelayConnectionData::handleFrame(
 		}
 		else
 		{
+			if (m_role == RDSRelayRole::ServerRelayRole && m_monitorLiveness)
+				m_retryableConnectionLoss = true;
 			notify(RDSRelayEventType::StatusRelayEventType, L"Relay closed the current session.");
 			*shouldClose = true;
 		}
@@ -2379,6 +2384,10 @@ bool IsRetryableRelayNetworkError(int errorCode)
 	case WSANO_DATA:
 	case WSANO_RECOVERY:
 	case WSAEADDRNOTAVAIL:
+	case WSAEWOULDBLOCK:
+	case WSAENOBUFS:
+	case WSAENOTCONN:
+	case WSAESHUTDOWN:
 		return true;
 	default:
 		return false;

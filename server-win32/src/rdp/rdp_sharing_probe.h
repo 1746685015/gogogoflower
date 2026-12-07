@@ -55,6 +55,7 @@ public:
 		CTRL_LEVEL controlLevel,
 		int *changedAttendees);
 	HRESULT setAttendeeInputLevel(const std::wstring &attendeeName, CTRL_LEVEL controlLevel);
+	void disconnectAttendee(const std::wstring &attendeeName);
 	HRESULT selectNextSharedDisplay(std::wstring *description);
 	HRESULT refreshSharedDisplay(std::wstring *description);
 	HRESULT setSharedDesktopRect(const RECT &bounds);
@@ -137,6 +138,10 @@ private:
 	bool m_savedDragFullWindowsValid = false;
 	BOOL m_savedMenuAnimation = FALSE;
 	bool m_savedMenuAnimationValid = false;
+	BOOL m_savedMenuFade = FALSE;
+	bool m_savedMenuFadeValid = false;
+	BOOL m_savedSelectionFade = FALSE;
+	bool m_savedSelectionFadeValid = false;
 	BOOL m_savedDropShadow = FALSE;
 	bool m_savedDropShadowValid = false;
 	BOOL m_savedSmoothScrolling = FALSE;
@@ -145,6 +150,8 @@ private:
 	bool m_savedComboAnimationValid = false;
 	BOOL m_savedTooltipAnimation = FALSE;
 	bool m_savedTooltipAnimationValid = false;
+	BOOL m_savedTooltipFade = FALSE;
+	bool m_savedTooltipFadeValid = false;
 	std::wstring m_savedWallpaper;
 	bool m_savedWallpaperWasSolid = false;
 	bool m_wallpaperUsedCom = false;
