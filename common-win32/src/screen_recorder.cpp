@@ -46,6 +46,15 @@ constexpr ULONG MF_WIN7_VERSION = (0x0001UL << 16) | 0x0070UL;
 constexpr ULONG MF_WIN8_VERSION = (0x0002UL << 16) | 0x0070UL;
 constexpr std::uint64_t HNS_PER_SECOND = 10000000ULL;
 constexpr std::uint64_t MIN_FRAME_STEP_HNS = 100000ULL; // 10 ms minimum monotonic step
+constexpr std::uint64_t MAX_FRAME_DURATION_HNS = 2ULL * HNS_PER_SECOND;
+constexpr UINT32 MP4_AUDIO_OUT_SAMPLE_RATE = 48000U;
+constexpr UINT32 MP4_AUDIO_CHANNELS = 2U;
+constexpr UINT32 MP4_AUDIO_BITS_PER_SAMPLE = 16U;
+constexpr UINT32 MP4_AUDIO_AVG_BYTES_PER_SEC = 12000U; // 96 kbps AAC-LC (Win7-Win11 MF compliant)
+constexpr std::size_t MP4_AUDIO_AAC_FRAME_OUT_SAMPLES = 1024U; // 21.333 ms @ 48 kHz
+constexpr std::size_t MP4_AUDIO_AAC_FRAME_IN_SAMPLES = 512U;   // 21.333 ms @ 24 kHz (exact 2x)
+constexpr std::size_t MP4_AUDIO_RING_CAPACITY_FRAMES = 48000U; // 2.0 s @ 24 kHz
+constexpr std::uint64_t MP4_AUDIO_JITTER_CUSHION_HNS = 1000000ULL; // 100 ms lag cushion before silence pad
 
 std::wstring ParentDirectory(const std::wstring &path)
 {
@@ -391,6 +400,7 @@ struct RDSScreenRecorder::RDSRecorderData
 	RDSRecorderData()
 		: stopRequested(false)
 		, recording(false)
+		, audioActive(false)
 		, startReady(false)
 		, startResult(E_PENDING)
 		, finalResult(S_OK)
@@ -398,15 +408,21 @@ struct RDSScreenRecorder::RDSRecorderData
 		, bounds()
 		, framesPerSecond(0)
 		, compress(false)
+		, enableAudio(false)
 		, trackWindow(nullptr)
 		, worker()
 		, startMutex()
 		, startCondition()
+		, audioMutex()
+		, audioRing()
+		, audioReadIndex(0)
+		, audioBufferedFrames(0)
 	{
 	}
 
 	std::atomic<bool> stopRequested;
 	std::atomic<bool> recording;
+	std::atomic<bool> audioActive;
 	bool startReady;
 	HRESULT startResult;
 	std::atomic<HRESULT> finalResult;
@@ -414,10 +430,15 @@ struct RDSScreenRecorder::RDSRecorderData
 	RECT bounds;
 	unsigned int framesPerSecond;
 	bool compress;
+	bool enableAudio;
 	HWND trackWindow;
 	std::thread worker;
 	std::mutex startMutex;
 	std::condition_variable startCondition;
+	std::mutex audioMutex;
+	std::vector<std::int16_t> audioRing;
+	std::size_t audioReadIndex;
+	std::size_t audioBufferedFrames;
 };
 
 namespace
@@ -439,12 +460,17 @@ HRESULT InitializeSinkWriter(
 	LONG height,
 	unsigned int fps,
 	bool enableHardware,
+	bool enableAudio,
 	Microsoft::WRL::ComPtr<IMFSinkWriter> *outWriter,
-	DWORD *outStreamIndex,
+	DWORD *outVideoStreamIndex,
+	DWORD *outAudioStreamIndex,
+	bool *outHasAudio,
 	bool *outUseNv12)
 {
 	outWriter->Reset();
-	*outStreamIndex = 0;
+	*outVideoStreamIndex = 0;
+	*outAudioStreamIndex = 0;
+	*outHasAudio = false;
 	*outUseNv12 = true;
 
 	Microsoft::WRL::ComPtr<IMFAttributes> attributes;
@@ -521,15 +547,106 @@ HRESULT InitializeSinkWriter(
 		useNv12 = false;
 		hr = configureInput(MFVideoFormat_RGB32, static_cast<UINT32>(width * 4));
 	}
-	if (SUCCEEDED(hr))
-		hr = writer->BeginWriting();
+	if (FAILED(hr))
+		return hr;
+
+	DWORD audioStreamIndex = 0;
+	bool hasAudio = false;
+	if (enableAudio)
+	{
+		Microsoft::WRL::ComPtr<IMFMediaType> audioOut;
+		hr = mf.createMediaType(audioOut.GetAddressOf());
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, MP4_AUDIO_BITS_PER_SAMPLE);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, MP4_AUDIO_OUT_SAMPLE_RATE);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, MP4_AUDIO_CHANNELS);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MP4_AUDIO_AVG_BYTES_PER_SEC);
+		if (SUCCEEDED(hr))
+			hr = audioOut->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0U);
+		if (SUCCEEDED(hr))
+			(void)audioOut->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29U);
+		if (SUCCEEDED(hr))
+			hr = writer->AddStream(audioOut.Get(), &audioStreamIndex);
+
+		Microsoft::WRL::ComPtr<IMFMediaType> audioIn;
+		if (SUCCEEDED(hr))
+			hr = mf.createMediaType(audioIn.GetAddressOf());
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, MP4_AUDIO_BITS_PER_SAMPLE);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, MP4_AUDIO_OUT_SAMPLE_RATE);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, MP4_AUDIO_CHANNELS);
+		const UINT32 blockAlign = MP4_AUDIO_CHANNELS * (MP4_AUDIO_BITS_PER_SAMPLE / 8U);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, blockAlign);
+		if (SUCCEEDED(hr))
+			hr = audioIn->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MP4_AUDIO_OUT_SAMPLE_RATE * blockAlign);
+		if (SUCCEEDED(hr))
+			hr = writer->SetInputMediaType(audioStreamIndex, audioIn.Get(), nullptr);
+		if (FAILED(hr))
+			return hr;
+		hasAudio = true;
+	}
+
+	hr = writer->BeginWriting();
 	if (FAILED(hr))
 		return hr;
 
 	*outWriter = std::move(writer);
-	*outStreamIndex = streamIndex;
+	*outVideoStreamIndex = streamIndex;
+	*outAudioStreamIndex = audioStreamIndex;
+	*outHasAudio = hasAudio;
 	*outUseNv12 = useNv12;
 	return S_OK;
+}
+
+void PopAudioFrames24kPadded(
+	RDSScreenRecorder::RDSRecorderData *data,
+	std::int16_t *outInterleaved,
+	std::size_t requestedFrames)
+{
+	std::size_t copied = 0U;
+	{
+		std::lock_guard<std::mutex> lock(data->audioMutex);
+		if (!data->audioRing.empty() && data->audioBufferedFrames > 0U)
+		{
+			copied = (std::min)(requestedFrames, data->audioBufferedFrames);
+			const std::size_t firstPart = (std::min)(copied, MP4_AUDIO_RING_CAPACITY_FRAMES - data->audioReadIndex);
+			std::memcpy(
+				outInterleaved,
+				data->audioRing.data() + data->audioReadIndex * MP4_AUDIO_CHANNELS,
+				firstPart * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+			const std::size_t secondPart = copied - firstPart;
+			if (secondPart > 0U)
+			{
+				std::memcpy(
+					outInterleaved + firstPart * MP4_AUDIO_CHANNELS,
+					data->audioRing.data(),
+					secondPart * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+			}
+			data->audioReadIndex = (data->audioReadIndex + copied) % MP4_AUDIO_RING_CAPACITY_FRAMES;
+			data->audioBufferedFrames -= copied;
+		}
+	}
+	if (copied < requestedFrames)
+	{
+		std::memset(
+			outInterleaved + copied * MP4_AUDIO_CHANNELS,
+			0,
+			(requestedFrames - copied) * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+	}
 }
 
 void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
@@ -551,19 +668,37 @@ void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
 
 	Microsoft::WRL::ComPtr<IMFSinkWriter> writer;
 	DWORD streamIndex = 0;
+	DWORD audioStreamIndex = 0;
+	bool hasAudio = false;
 	bool useNv12 = true;
 	if (SUCCEEDED(result))
 	{
-		// Prefer hardware H.264 encoder when available, with automatic software MFT fallback (e.g. Win7 VMware).
-		result = InitializeSinkWriter(mf, data->path, width, height, data->framesPerSecond, true,
-			&writer, &streamIndex, &useNv12);
-		if (FAILED(result))
+		// Prefer hardware H.264 encoder when available, with automatic software MFT fallback (e.g. Win7 VMware),
+		// and clean video-only fallback if the OS lacks Media Foundation's AAC encoder.
+		auto tryInit = [&](bool hw, bool withAudio) -> HRESULT
 		{
 			DeleteFileW(data->path.c_str());
-			result = InitializeSinkWriter(mf, data->path, width, height, data->framesPerSecond, false,
-				&writer, &streamIndex, &useNv12);
+			return InitializeSinkWriter(mf, data->path, width, height, data->framesPerSecond,
+				hw, withAudio, &writer, &streamIndex, &audioStreamIndex, &hasAudio, &useNv12);
+		};
+		result = tryInit(true, data->enableAudio);
+		if (FAILED(result))
+			result = tryInit(false, data->enableAudio);
+		if (FAILED(result) && data->enableAudio)
+		{
+			result = tryInit(true, false);
+			if (FAILED(result))
+				result = tryInit(false, false);
 		}
 	}
+	if (SUCCEEDED(result) && hasAudio)
+	{
+		std::lock_guard<std::mutex> lock(data->audioMutex);
+		data->audioRing.assign(MP4_AUDIO_RING_CAPACITY_FRAMES * MP4_AUDIO_CHANNELS, 0);
+		data->audioReadIndex = 0;
+		data->audioBufferedFrames = 0;
+	}
+	data->audioActive.store(SUCCEEDED(result) && hasAudio, std::memory_order_release);
 
 	HDC screen = nullptr;
 	HDC memory = nullptr;
@@ -598,20 +733,24 @@ void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
 			}
 			else
 			{
-				SetStretchBltMode(memory, HALFTONE);
-				(void)SetBrushOrgEx(memory, 0, 0, nullptr);
+				// COLORONCOLOR is dramatically faster than HALFTONE on live 4K->1080p DWM readbacks,
+				// keeping mstscax video playback responsive during recording.
+				SetStretchBltMode(memory, COLORONCOLOR);
 			}
 		}
 	}
 
 	if (FAILED(result))
 	{
+		data->audioActive.store(false, std::memory_order_release);
 		writer.Reset();
 		DeleteFileW(data->path.c_str());
 		SignalStart(data, result);
 	}
 
 	const DWORD sampleBufferBytes = static_cast<DWORD>(useNv12 ? nv12Bytes : bgraBytes);
+	const DWORD audioChunkOutBytes = static_cast<DWORD>(
+		MP4_AUDIO_AAC_FRAME_OUT_SAMPLES * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
 	const LONGLONG nominalDurationHns = static_cast<LONGLONG>(HNS_PER_SECOND / data->framesPerSecond);
 	const auto frameInterval = std::chrono::microseconds(1000000ULL / data->framesPerSecond);
 	const unsigned int maxConsecutiveCaptureFailures = data->framesPerSecond * 15U;
@@ -622,6 +761,69 @@ void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
 	auto startClock = std::chrono::steady_clock::now();
 	auto nextFrame = startClock;
 	std::uint64_t lastSampleTimeHns = 0;
+	Microsoft::WRL::ComPtr<IMFSample> pendingVideoSample;
+	std::uint64_t pendingVideoTimeHns = 0;
+
+	std::uint64_t totalAudioFramesOut = 0;
+	std::int16_t prevAudioLeft = 0;
+	std::int16_t prevAudioRight = 0;
+	std::array<std::int16_t, MP4_AUDIO_AAC_FRAME_IN_SAMPLES * MP4_AUDIO_CHANNELS> audioIn24k{};
+	auto flushAudioUpTo = [&](std::uint64_t targetHns)
+	{
+		if (!hasAudio || !writer)
+			return;
+		while (SUCCEEDED(result))
+		{
+			const std::uint64_t sampleTime = (totalAudioFramesOut * HNS_PER_SECOND) / MP4_AUDIO_OUT_SAMPLE_RATE;
+			if (sampleTime >= targetHns)
+				break;
+			const std::uint64_t nextTime =
+				((totalAudioFramesOut + MP4_AUDIO_AAC_FRAME_OUT_SAMPLES) * HNS_PER_SECOND) / MP4_AUDIO_OUT_SAMPLE_RATE;
+			PopAudioFrames24kPadded(data, audioIn24k.data(), MP4_AUDIO_AAC_FRAME_IN_SAMPLES);
+			Microsoft::WRL::ComPtr<IMFMediaBuffer> audioBuf;
+			Microsoft::WRL::ComPtr<IMFSample> audioSample;
+			HRESULT ahr = mf.createMemoryBuffer(audioChunkOutBytes, audioBuf.GetAddressOf());
+			if (SUCCEEDED(ahr))
+			{
+				BYTE *raw = nullptr;
+				ahr = audioBuf->Lock(&raw, nullptr, nullptr);
+				if (SUCCEEDED(ahr))
+				{
+					auto *out48k = reinterpret_cast<std::int16_t *>(raw);
+					for (std::size_t i = 0; i < MP4_AUDIO_AAC_FRAME_IN_SAMPLES; ++i)
+					{
+						const std::int16_t l = audioIn24k[i * 2U + 0U];
+						const std::int16_t r = audioIn24k[i * 2U + 1U];
+						out48k[i * 4U + 0U] = static_cast<std::int16_t>((static_cast<int>(prevAudioLeft) + static_cast<int>(l)) >> 1);
+						out48k[i * 4U + 1U] = static_cast<std::int16_t>((static_cast<int>(prevAudioRight) + static_cast<int>(r)) >> 1);
+						out48k[i * 4U + 2U] = l;
+						out48k[i * 4U + 3U] = r;
+						prevAudioLeft = l;
+						prevAudioRight = r;
+					}
+					(void)audioBuf->Unlock();
+					ahr = audioBuf->SetCurrentLength(audioChunkOutBytes);
+				}
+			}
+			if (SUCCEEDED(ahr))
+				ahr = mf.createSample(audioSample.GetAddressOf());
+			if (SUCCEEDED(ahr))
+				ahr = audioSample->AddBuffer(audioBuf.Get());
+			if (SUCCEEDED(ahr))
+				ahr = audioSample->SetSampleTime(static_cast<LONGLONG>(sampleTime));
+			if (SUCCEEDED(ahr))
+				ahr = audioSample->SetSampleDuration(static_cast<LONGLONG>(nextTime - sampleTime));
+			if (SUCCEEDED(ahr))
+				ahr = writer->WriteSample(audioStreamIndex, audioSample.Get());
+			if (FAILED(ahr))
+			{
+				hasAudio = false;
+				data->audioActive.store(false, std::memory_order_release);
+				break;
+			}
+			totalAudioFramesOut += MP4_AUDIO_AAC_FRAME_OUT_SAMPLES;
+		}
+	};
 
 	while (SUCCEEDED(result) && !data->stopRequested.load())
 	{
@@ -705,12 +907,26 @@ void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
 				}
 				lastSampleTimeHns = sampleTimeHns;
 				result = sample->SetSampleTime(static_cast<LONGLONG>(sampleTimeHns));
+				if (SUCCEEDED(result) && pendingVideoSample)
+				{
+					const std::uint64_t delta = sampleTimeHns > pendingVideoTimeHns
+						? (sampleTimeHns - pendingVideoTimeHns) : MIN_FRAME_STEP_HNS;
+					const LONGLONG actualDuration = static_cast<LONGLONG>(
+						(std::clamp<std::uint64_t>)(delta, MIN_FRAME_STEP_HNS, MAX_FRAME_DURATION_HNS));
+					result = pendingVideoSample->SetSampleDuration(actualDuration);
+					if (SUCCEEDED(result))
+						result = writer->WriteSample(streamIndex, pendingVideoSample.Get());
+					if (SUCCEEDED(result))
+						wroteAnyFrame = true;
+					pendingVideoSample.Reset();
+				}
 				if (SUCCEEDED(result))
-					result = sample->SetSampleDuration(nominalDurationHns);
-				if (SUCCEEDED(result))
-					result = writer->WriteSample(streamIndex, sample.Get());
-				if (SUCCEEDED(result))
-					wroteAnyFrame = true;
+				{
+					pendingVideoSample = std::move(sample);
+					pendingVideoTimeHns = sampleTimeHns;
+					if (hasAudio && sampleTimeHns > MP4_AUDIO_JITTER_CUSHION_HNS)
+						flushAudioUpTo(sampleTimeHns - MP4_AUDIO_JITTER_CUSHION_HNS);
+				}
 			}
 		}
 
@@ -728,6 +944,32 @@ void RunMp4Recording(RDSScreenRecorder::RDSRecorderData *data)
 			nextFrame = now;
 		std::unique_lock<std::mutex> lock(data->startMutex);
 		data->startCondition.wait_until(lock, nextFrame, [data]() { return data->stopRequested.load(); });
+	}
+
+	if (writer && pendingVideoSample && SUCCEEDED(result))
+	{
+		const auto endNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - startClock).count();
+		const std::uint64_t endHns = endNs > 0 ? static_cast<std::uint64_t>(endNs / 100LL) : 0ULL;
+		const std::uint64_t tailDelta = endHns > pendingVideoTimeHns
+			? (endHns - pendingVideoTimeHns) : static_cast<std::uint64_t>(nominalDurationHns);
+		const LONGLONG tailDuration = static_cast<LONGLONG>((std::clamp<std::uint64_t>)(
+			tailDelta, static_cast<std::uint64_t>(nominalDurationHns), MAX_FRAME_DURATION_HNS));
+		if (SUCCEEDED(pendingVideoSample->SetSampleDuration(tailDuration))
+			&& SUCCEEDED(writer->WriteSample(streamIndex, pendingVideoSample.Get())))
+		{
+			wroteAnyFrame = true;
+			if (hasAudio)
+				flushAudioUpTo(pendingVideoTimeHns + static_cast<std::uint64_t>(tailDuration));
+		}
+		pendingVideoSample.Reset();
+	}
+	data->audioActive.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(data->audioMutex);
+		data->audioRing.clear();
+		data->audioReadIndex = 0;
+		data->audioBufferedFrames = 0;
 	}
 
 	if (writer && wroteAnyFrame)
@@ -1001,7 +1243,8 @@ HRESULT RDSScreenRecorder::start(
 	const RECT &captureBounds,
 	unsigned int framesPerSecond,
 	bool compress,
-	HWND trackWindow)
+	HWND trackWindow,
+	bool enableAudio)
 {
 	if (path.empty() || captureBounds.right <= captureBounds.left
 		|| captureBounds.bottom <= captureBounds.top
@@ -1023,7 +1266,9 @@ HRESULT RDSScreenRecorder::start(
 	m_data->bounds = captureBounds;
 	m_data->framesPerSecond = framesPerSecond;
 	m_data->compress = compress;
+	m_data->enableAudio = enableAudio && HasMp4Extension(path);
 	m_data->trackWindow = trackWindow;
+	m_data->audioActive.store(false, std::memory_order_release);
 	m_data->stopRequested.store(false);
 	m_data->recording.store(false);
 	m_data->finalResult.store(S_OK);
@@ -1069,8 +1314,60 @@ HRESULT RDSScreenRecorder::stop()
 	return m_data->finalResult.load();
 }
 
+void RDSScreenRecorder::pushAudioPcm(const std::int16_t *interleavedStereo24k, std::size_t frameCount)
+{
+	if (interleavedStereo24k == nullptr || frameCount == 0U
+		|| !m_data->recording.load(std::memory_order_acquire)
+		|| !m_data->audioActive.load(std::memory_order_acquire))
+	{
+		return;
+	}
+	std::lock_guard<std::mutex> lock(m_data->audioMutex);
+	if (m_data->audioRing.empty())
+		return;
+	if (frameCount >= MP4_AUDIO_RING_CAPACITY_FRAMES)
+	{
+		const std::size_t skip = frameCount - MP4_AUDIO_RING_CAPACITY_FRAMES;
+		std::memcpy(
+			m_data->audioRing.data(),
+			interleavedStereo24k + skip * MP4_AUDIO_CHANNELS,
+			MP4_AUDIO_RING_CAPACITY_FRAMES * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+		m_data->audioReadIndex = 0;
+		m_data->audioBufferedFrames = MP4_AUDIO_RING_CAPACITY_FRAMES;
+		return;
+	}
+	const std::size_t totalAfter = m_data->audioBufferedFrames + frameCount;
+	if (totalAfter > MP4_AUDIO_RING_CAPACITY_FRAMES)
+	{
+		const std::size_t drop = totalAfter - MP4_AUDIO_RING_CAPACITY_FRAMES;
+		m_data->audioReadIndex = (m_data->audioReadIndex + drop) % MP4_AUDIO_RING_CAPACITY_FRAMES;
+		m_data->audioBufferedFrames -= drop;
+	}
+	const std::size_t writeIndex =
+		(m_data->audioReadIndex + m_data->audioBufferedFrames) % MP4_AUDIO_RING_CAPACITY_FRAMES;
+	const std::size_t firstPart = (std::min)(frameCount, MP4_AUDIO_RING_CAPACITY_FRAMES - writeIndex);
+	std::memcpy(
+		m_data->audioRing.data() + writeIndex * MP4_AUDIO_CHANNELS,
+		interleavedStereo24k,
+		firstPart * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+	const std::size_t secondPart = frameCount - firstPart;
+	if (secondPart > 0U)
+	{
+		std::memcpy(
+			m_data->audioRing.data(),
+			interleavedStereo24k + firstPart * MP4_AUDIO_CHANNELS,
+			secondPart * MP4_AUDIO_CHANNELS * sizeof(std::int16_t));
+	}
+	m_data->audioBufferedFrames += frameCount;
+}
+
 bool RDSScreenRecorder::isRecording() const
 {
 	return m_data->recording.load();
+}
+
+bool RDSScreenRecorder::isAudioEnabled() const
+{
+	return m_data->audioActive.load(std::memory_order_acquire);
 }
 }

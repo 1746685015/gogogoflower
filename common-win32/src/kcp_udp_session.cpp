@@ -53,11 +53,11 @@ constexpr std::size_t KCP_WORKER_READ_CHUNK_SIZE = 32U * 1024U;
 constexpr std::size_t KCP_WORKER_WRITE_CHUNK_SIZE = 16U * 1024U;
 constexpr std::size_t KCP_MINIMUM_UNSENT_BUDGET_BYTES = 16U * 1024U;
 constexpr std::size_t KCP_INITIAL_UNSENT_BUDGET_BYTES = 32U * 1024U;
-constexpr std::size_t KCP_MAXIMUM_UNSENT_BUDGET_BYTES = 192U * 1024U;
+constexpr std::size_t KCP_MAXIMUM_UNSENT_BUDGET_BYTES = 128U * 1024U;
 constexpr std::uint64_t KCP_TARGET_UNSENT_QUEUE_MS = 40ULL;
 constexpr std::size_t KCP_SEGMENT_PAYLOAD_MSS = remote::KCP_MAXIMUM_DATAGRAM_SIZE - 24U;
-constexpr std::size_t KCP_RECEIVE_STAGING_BYTES = 32U * 1024U;
-constexpr std::size_t KCP_RECEIVE_PRESSURE_DIVISOR = 8U;
+constexpr std::size_t KCP_RECEIVE_STAGING_BYTES = 128U * 1024U;
+constexpr std::size_t KCP_RECEIVE_PRESSURE_DIVISOR = 4U;
 constexpr std::size_t KCP_MAXIMUM_RECEIVE_BATCH = 256;
 constexpr int KCP_UDP_SOCKET_BUFFER_BYTES = 2 * 1024 * 1024;
 constexpr auto KCP_FAST_REBIND_PROBE_IDLE = std::chrono::milliseconds(2000);
@@ -1123,7 +1123,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 				{
 					const int kcpRecvQueued = channel->metrics().receiveQueueSegments;
 					if (kcpRecvQueued == 0
-						&& (activeNow - lastReceiveWindowRampAt) >= std::chrono::milliseconds(40))
+						&& (activeNow - lastReceiveWindowRampAt) >= std::chrono::milliseconds(20))
 					{
 						if (receiveWindowRampSegments >= 128U)
 							receiveWindowRampSegments = 0U;
@@ -1147,7 +1147,7 @@ int RDSKcpUdpSession::RDSKcpUdpSessionData::runChannel(RDSSocket *socketHolder)
 					? 0U
 					: static_cast<std::uint32_t>((std::max<std::size_t>)(
 						1U, (freeBytes + KCP_SEGMENT_PAYLOAD_MSS - 1U) / KCP_SEGMENT_PAYLOAD_MSS));
-				receiveWindowRampSegments = (std::max)(std::uint32_t{8U}, freeSegments);
+				receiveWindowRampSegments = (std::max)(std::uint32_t{16U}, freeSegments);
 				lastReceiveWindowRampAt = activeNow;
 				channel->setAdvertisedReceiveWindowLimit(freeSegments);
 			}

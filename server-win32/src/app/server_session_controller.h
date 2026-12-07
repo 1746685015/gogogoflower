@@ -281,9 +281,15 @@ private:
 	bool m_didAuthenticateDeviceSession = false;
 	RDSSharingProbe m_sharing;
 	RDSWhiteboardOverlay m_whiteboard;
+	struct RDSAudioAttendeeState
+	{
+		std::chrono::steady_clock::time_point failingSince{};
+		unsigned int fatalFailures = 0U;
+	};
 	RDSAudioLoopbackCapturer m_audioCapturer;
-	std::map<long, unsigned int> m_audioAttendees;
+	std::map<long, RDSAudioAttendeeState> m_audioAttendees;
 	std::vector<std::uint8_t> m_pendingAudioPacket;
+	std::chrono::steady_clock::time_point m_pendingAudioPacketAt{};
 	std::atomic<bool> m_audioWakePosted{false};
 	RECT m_whiteboardBounds{};
 	RDSRelaySessionId m_whiteboardSessionId{};

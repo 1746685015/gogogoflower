@@ -1314,7 +1314,7 @@ HRESULT RDSClientSessionController::updateControlLease(
 	}
 	syncViewerControlCursorState();
 	pollLatencyProbe(now);
-	bool coalesceWheel = false;
+	bool congested = false;
 	if (!m_fileOnlySession && m_transportReadiness.isStreaming() && m_kcpSession)
 	{
 		const RDSConnectionCounters wheelCounters = m_kcpSession->connectionCounters();
@@ -1326,12 +1326,15 @@ HRESULT RDSClientSessionController::updateControlLease(
 			pendingProbeMs = static_cast<int>((std::min<long long>)(ms, 60000LL));
 		}
 		const std::uint64_t bridgeBlockedMs = m_bridge ? m_bridge->currentSendBlockedMilliseconds() : 0ULL;
-		coalesceWheel = pendingProbeMs >= 250
+		congested = pendingProbeMs >= 250
 			|| m_channelProbeTimedOut
-			|| wheelCounters.pendingReceiveBytes >= 12U * 1024U
+			|| m_measuredChannelRttMs >= 250
+			|| wheelCounters.pendingReceiveBytes >= 32U * 1024U
 			|| bridgeBlockedMs >= 100ULL;
 	}
-	const UINT wheelWindowMs = (m_hasHostDisplayStatus && !m_hostModernCapture) ? 95U : 45U;
+	const bool legacyHost = m_hasHostDisplayStatus && !m_hostModernCapture;
+	const bool coalesceWheel = legacyHost || congested;
+	const UINT wheelWindowMs = legacyHost ? (congested ? 230U : 150U) : 45U;
 	m_viewer.setWheelCoalescing(coalesceWheel, wheelWindowMs);
 	if (m_terminalState == RDSTerminalState::RequestingTerminalState
 		&& m_activeTerminalTaskId != 0
@@ -2226,6 +2229,12 @@ void RDSClientSessionController::receiveAudio(long sender, const RDSAudioChannel
 			m_audioPlayer.pushPcmStereo24k(
 				m_audioDecodeBuffer.data(),
 				m_audioDecodeBuffer.size() / 2U);
+			if (m_recordingPending)
+			{
+				m_screenRecorder.pushAudioPcm(
+					m_audioDecodeBuffer.data(),
+					m_audioDecodeBuffer.size() / 2U);
+			}
 		}
 		break;
 	case RDSAudioChannelMessageKind::StateStarted:
@@ -2557,7 +2566,7 @@ HRESULT RDSClientSessionController::performApplicationAction(
 			&& (_wcsicmp(argument.c_str() + dot, L".mp4") == 0
 				|| _wcsicmp(argument.c_str() + dot, L".m4v") == 0);
 		const unsigned int targetFps = isMp4 ? 15U : 8U;
-		const HRESULT started = m_screenRecorder.start(argument, bounds, targetFps, !isMp4, captureTarget);
+		const HRESULT started = m_screenRecorder.start(argument, bounds, targetFps, !isMp4, captureTarget, isMp4);
 		if (FAILED(started))
 		{
 			*status = isMp4
@@ -2568,9 +2577,23 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		m_recordingPath = argument;
 		m_recordingPending = true;
 		notifyViewerOptionsState();
-		*status = isMp4
-			? L"已开始录屏（15 fps H.264 MP4，无音频，跟随远端视图窗口；Win10 2004+/Win11 自动排除本机工具栏与连接详情），再次点击「停止录屏」保存。"
-			: L"已开始录屏（8 fps 压缩 AVI，无音频，跟随远端视图窗口），再次点击「停止录屏」保存。";
+		if (isMp4)
+		{
+			if (m_screenRecorder.isAudioEnabled())
+			{
+				*status = m_remoteAudioEnabled
+					? L"已开始录屏（15 fps H.264 + AAC 远程声音 MP4，自动排除本机工具栏与连接详情），再次点击「停止录屏」保存。"
+					: L"已开始录屏（15 fps H.264 + AAC MP4；当前声音已关，点「声音:关」开启后即可同步录入远端声音），再次点击「停止录屏」保存。";
+			}
+			else
+			{
+				*status = L"已开始录屏（15 fps H.264 MP4，当前系统缺少 AAC 编码器已回退为无音频），再次点击「停止录屏」保存。";
+			}
+		}
+		else
+		{
+			*status = L"已开始录屏（8 fps 压缩 AVI，无音频，跟随远端视图窗口），再次点击「停止录屏」保存。";
+		}
 		AppendTaskAuditRecord(L"client", L"recording-started", m_sessionId, 0, L"active");
 		return S_OK;
 	}

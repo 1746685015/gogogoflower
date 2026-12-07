@@ -30,9 +30,9 @@ constexpr std::size_t REMOTE_AUDIO_PACKET_HEADER_BYTES = 10U;
 constexpr std::size_t REMOTE_AUDIO_PACKET_BYTES =
 	REMOTE_AUDIO_PACKET_HEADER_BYTES + (REMOTE_AUDIO_PACKET_FRAMES - 1U);
 constexpr std::size_t REMOTE_AUDIO_HOST_MAX_QUEUED_PACKETS = 48U;     // 720 ms cap (survives RDP video bursts)
-constexpr std::size_t REMOTE_AUDIO_CLIENT_MAX_BUFFER_FRAMES = 28800U; // 1200 ms ring cap
+constexpr std::size_t REMOTE_AUDIO_CLIENT_MAX_BUFFER_FRAMES = 43200U; // 1800 ms ring cap
 constexpr std::size_t REMOTE_AUDIO_CLIENT_PREBUFFER_FRAMES = 1800U;   // 75 ms baseline pre-buffer
-constexpr std::size_t REMOTE_AUDIO_CLIENT_MAX_PREBUFFER_FRAMES = 10800U; // 450 ms adaptive jitter ceiling
+constexpr std::size_t REMOTE_AUDIO_CLIENT_MAX_PREBUFFER_FRAMES = 15600U; // 650 ms adaptive jitter ceiling
 
 struct RDSImaAdpcmState
 {

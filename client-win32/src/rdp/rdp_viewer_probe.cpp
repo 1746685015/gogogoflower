@@ -40,6 +40,10 @@ struct RDSViewerCursorSharedState
 	std::atomic<HCURSOR> hiddenCursor{nullptr};
 	std::atomic<int> hostCursorKind{static_cast<int>(RDSHostCursorKind::UnknownHostCursorKind)};
 	std::atomic<bool> hostCursorHidden{false};
+	// Timestamp of the latest false->true control transition so StandardCursorMode can wait briefly
+	// (capped at 600 ms) for the host's proactive blank-cursor frame before showing the local arrow,
+	// eliminating the one-time double-cursor ghost on initial control grant without ever hiding forever.
+	std::atomic<ULONGLONG> controlGrantedTick{0};
 	// 0 = unknown, 1 = opaque arrow, 2 = non-arrow (I-beam/hand/resize/etc.), 3 = null/hidden
 	std::atomic<int> observedRemoteKind{0};
 	std::atomic<ULONGLONG> lastFocusRestoreTick{0};
@@ -54,6 +58,7 @@ struct RDSViewerCursorSharedState
 	LPARAM pendingWheelPos = 0;
 	bool wheelTimerArmed = false;
 	bool wheelFlushing = false;
+	ULONGLONG lastWheelSentTick = 0;
 
 	HCURSOR stdArrow = LoadCursorW(nullptr, IDC_ARROW);
 	HCURSOR stdAppStarting = LoadCursorW(nullptr, IDC_APPSTARTING);
@@ -338,6 +343,15 @@ HCURSOR ResolveDesiredCursor(const remote::RDSViewerCursorSharedState *state, bo
 	//   strictly the remote video-stream pointer is displayed.
 	if (mode == remote::RDSViewerCursorMode::StandardCursorMode)
 	{
+		if (!hostHidden && hidden != nullptr)
+		{
+			const ULONGLONG grantedAt = state->controlGrantedTick.load(std::memory_order_acquire);
+			if (grantedAt != 0ULL && (GetTickCount64() - grantedAt) < 600ULL)
+			{
+				*letNativeHandle = false;
+				return hidden;
+			}
+		}
 		switch (hostKind)
 		{
 		case remote::RDSHostCursorKind::UnknownHostCursorKind:
@@ -553,6 +567,7 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 		const WORD keys = state->pendingWheelKeys;
 		const LPARAM pos = state->pendingWheelPos;
 		state->pendingWheelDelta = 0;
+		state->lastWheelSentTick = GetTickCount64();
 		state->wheelFlushing = true;
 		(void)DefSubclassProc(
 			target,
@@ -579,9 +594,20 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 		if (!wantCoalesce || delta == 0 || (keys & (MK_CONTROL | MK_SHIFT)) != 0)
 		{
 			flushPendingWheel(window);
+			state->lastWheelSentTick = GetTickCount64();
 		}
 		else
 		{
+			const UINT windowMs = state->wheelCoalesceMs.load(std::memory_order_acquire);
+			const ULONGLONG nowTick = GetTickCount64();
+			// Send the first notch (or slow single-notch scrolling) at 0 ms latency; only coalesce
+			// rapid consecutive notches within windowMs so fast scrolling skips intermediate frames.
+			if (state->pendingWheelDelta == 0 && !state->wheelTimerArmed
+				&& (state->lastWheelSentTick == 0ULL || (nowTick - state->lastWheelSentTick) >= windowMs))
+			{
+				state->lastWheelSentTick = nowTick;
+				return DefSubclassProc(window, message, wordParameter, longParameter);
+			}
 			const bool directionFlipped = state->pendingWheelDelta != 0
 				&& ((state->pendingWheelDelta > 0) != (delta > 0));
 			if (directionFlipped || (state->pendingWheelDelta != 0 && state->pendingWheelKeys != keys))
@@ -597,7 +623,6 @@ LRESULT CALLBACK RemoteChildSubclassProc(
 			}
 			else if (!state->wheelTimerArmed)
 			{
-				const UINT windowMs = state->wheelCoalesceMs.load(std::memory_order_acquire);
 				if (SetTimer(window, VIEWER_WHEEL_COALESCE_TIMER_ID, windowMs, nullptr) != 0)
 					state->wheelTimerArmed = true;
 				else
@@ -1790,7 +1815,12 @@ void RDSViewerProbe::setControlGranted(bool granted)
 		return;
 	m_controlGranted = granted;
 	if (m_cursorState != nullptr)
+	{
+		m_cursorState->controlGrantedTick.store(
+			(granted && !m_hostCursorHidden) ? GetTickCount64() : 0ULL,
+			std::memory_order_release);
 		m_cursorState->controlGranted.store(granted, std::memory_order_release);
+	}
 	attachCursorSubclassToChildren();
 	notifyChildCursorRefresh();
 }
@@ -1818,8 +1848,14 @@ RDSHostCursorKind RDSViewerProbe::hostCursorKind() const
 
 void RDSViewerProbe::setHostCursorHidden(bool hidden)
 {
+	if (m_cursorState != nullptr && (hidden || m_controlGranted))
+		m_cursorState->controlGrantedTick.store(0ULL, std::memory_order_release);
 	if (m_hostCursorHidden == hidden)
+	{
+		if (m_controlGranted)
+			notifyChildCursorRefresh();
 		return;
+	}
 	m_hostCursorHidden = hidden;
 	if (m_cursorState != nullptr)
 		m_cursorState->hostCursorHidden.store(hidden, std::memory_order_release);
@@ -2000,6 +2036,15 @@ bool RDSViewerProbe::queryWhiteboardGeometry(RECT *clipBounds, RECT *desktopBoun
 void RDSViewerProbe::refreshCursorHooks()
 {
 	attachCursorSubclassToChildren();
+	if (m_cursorState != nullptr)
+	{
+		const ULONGLONG grantedAt = m_cursorState->controlGrantedTick.load(std::memory_order_acquire);
+		if (grantedAt != 0ULL && (GetTickCount64() - grantedAt) >= 600ULL)
+		{
+			m_cursorState->controlGrantedTick.store(0ULL, std::memory_order_release);
+			notifyChildCursorRefresh();
+		}
+	}
 	if (m_hostWindow != nullptr && m_events
 		&& m_events->state() == RDSViewerConnectionState::AuthenticatedViewerConnectionState
 		&& m_appliedZoomLevel == 100UL && !m_zoomLevelUnsupported)

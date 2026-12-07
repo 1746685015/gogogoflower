@@ -558,7 +558,7 @@ void RDSServerSessionController::receiveAudio(long sender, const RDSAudioChannel
 		return;
 	if (message.kind == RDSAudioChannelMessageKind::EnableAudio)
 	{
-		m_audioAttendees[sender] = 0U;
+		m_audioAttendees[sender] = RDSAudioAttendeeState{};
 		if (!m_audioCapturer.isRunning())
 		{
 			m_audioWakePosted.store(false, std::memory_order_release);
@@ -586,6 +586,7 @@ void RDSServerSessionController::receiveAudio(long sender, const RDSAudioChannel
 			(void)AppendTaskAuditRecord(
 				L"server", L"audio-enable-ok", RDSRelaySessionId{}, 0, L"24k-stereo-ima");
 		}
+		applyLegacyQueueTargets();
 		(void)m_sharing.sendAudioControl(sender, RDSAudioChannelMessageKind::StateStarted);
 		return;
 	}
@@ -600,19 +601,28 @@ void RDSServerSessionController::receiveAudio(long sender, const RDSAudioChannel
 
 void RDSServerSessionController::stopRemoteAudioCapture()
 {
+	const bool hadAttendees = !m_audioAttendees.empty();
 	m_audioAttendees.clear();
 	m_pendingAudioPacket.clear();
+	m_pendingAudioPacketAt = {};
 	m_audioCapturer.stop();
 	m_audioWakePosted.store(false, std::memory_order_release);
+	if (hadAttendees)
+		applyLegacyQueueTargets();
 }
 
 void RDSServerSessionController::drainPendingAudio()
 {
-	constexpr unsigned int MAX_CONSECUTIVE_AUDIO_SEND_FAILURES = 40U;
+	constexpr std::size_t MAX_AUDIO_PACKETS_PER_DRAIN = 8U;
+	constexpr unsigned int MAX_FATAL_AUDIO_FAILURES = 6U;
+	constexpr auto MAX_TRANSIENT_AUDIO_FAILURE_DURATION = std::chrono::seconds(15);
+	constexpr auto MAX_PENDING_AUDIO_PACKET_AGE = std::chrono::milliseconds(450);
+
 	m_audioWakePosted.store(false, std::memory_order_release);
 	if (m_audioAttendees.empty())
 	{
 		m_pendingAudioPacket.clear();
+		m_pendingAudioPacketAt = {};
 		if (m_audioCapturer.isRunning())
 			m_audioCapturer.stop();
 		return;
@@ -622,9 +632,32 @@ void RDSServerSessionController::drainPendingAudio()
 		stopRemoteAudioCapture();
 		return;
 	}
+	const auto now = std::chrono::steady_clock::now();
+	if (!m_pendingAudioPacket.empty() && m_pendingAudioPacketAt != std::chrono::steady_clock::time_point{}
+		&& (now - m_pendingAudioPacketAt) > MAX_PENDING_AUDIO_PACKET_AGE)
+	{
+		// Drop stale head-of-line packet after severe video congestion so audio resumes live.
+		m_pendingAudioPacket.clear();
+		m_pendingAudioPacketAt = {};
+	}
+	auto isPermanentAudioError = [](HRESULT hr) -> bool
+	{
+		return hr == CO_E_NOTINITIALIZED
+			|| hr == E_INVALIDARG
+			|| hr == E_ACCESSDENIED
+			|| hr == OLE_E_BLANK
+			|| hr == RPC_E_DISCONNECTED;
+	};
 	std::vector<std::uint8_t> packet;
+	std::size_t sentPackets = 0U;
+	bool hitBatchLimit = false;
 	while (true)
 	{
+		if (sentPackets >= MAX_AUDIO_PACKETS_PER_DRAIN)
+		{
+			hitBatchLimit = true;
+			break;
+		}
 		if (!m_pendingAudioPacket.empty())
 		{
 			packet = std::move(m_pendingAudioPacket);
@@ -632,7 +665,12 @@ void RDSServerSessionController::drainPendingAudio()
 		}
 		else if (!m_audioCapturer.popPacket(&packet))
 		{
+			m_pendingAudioPacketAt = {};
 			break;
+		}
+		else
+		{
+			m_pendingAudioPacketAt = now;
 		}
 		bool congested = false;
 		for (auto it = m_audioAttendees.begin(); it != m_audioAttendees.end();)
@@ -640,7 +678,8 @@ void RDSServerSessionController::drainPendingAudio()
 			const HRESULT hr = m_sharing.sendAudioData(it->first, packet.data(), packet.size());
 			if (SUCCEEDED(hr))
 			{
-				it->second = 0U;
+				it->second.failingSince = {};
+				it->second.fatalFailures = 0U;
 				++it;
 			}
 			else if (hr == E_PENDING)
@@ -648,14 +687,17 @@ void RDSServerSessionController::drainPendingAudio()
 				congested = true;
 				++it;
 			}
-			else
+			else if (!isPermanentAudioError(hr))
 			{
-				++it->second;
-				if (it->second >= MAX_CONSECUTIVE_AUDIO_SEND_FAILURES)
+				// On Win7 RdpEncom.dll, full virtual-channel queues during video bursts may return
+				// transient E_FAIL/buffer errors. Back off immediately for this tick instead of
+				// burning retries in a tight loop and killing the audio stream.
+				if (it->second.failingSince == std::chrono::steady_clock::time_point{})
+					it->second.failingSince = now;
+				if ((now - it->second.failingSince) >= MAX_TRANSIENT_AUDIO_FAILURE_DURATION)
 				{
 					wchar_t detail[64] = {};
-					swprintf_s(detail, L"hr=0x%08lX-count=%u",
-						static_cast<unsigned long>(hr), it->second);
+					swprintf_s(detail, L"hr=0x%08lX-timeout=15s", static_cast<unsigned long>(hr));
 					(void)AppendTaskAuditRecord(
 						L"server", L"audio-send-drop", RDSRelaySessionId{}, 0, detail);
 					(void)m_sharing.sendAudioControl(
@@ -664,6 +706,27 @@ void RDSServerSessionController::drainPendingAudio()
 				}
 				else
 				{
+					congested = true;
+					++it;
+				}
+			}
+			else
+			{
+				++it->second.fatalFailures;
+				if (it->second.fatalFailures >= MAX_FATAL_AUDIO_FAILURES)
+				{
+					wchar_t detail[64] = {};
+					swprintf_s(detail, L"hr=0x%08lX-fatal=%u",
+						static_cast<unsigned long>(hr), it->second.fatalFailures);
+					(void)AppendTaskAuditRecord(
+						L"server", L"audio-send-drop", RDSRelaySessionId{}, 0, detail);
+					(void)m_sharing.sendAudioControl(
+						it->first, RDSAudioChannelMessageKind::StateError, L"sendfail");
+					it = m_audioAttendees.erase(it);
+				}
+				else
+				{
+					congested = true;
 					++it;
 				}
 			}
@@ -678,6 +741,13 @@ void RDSServerSessionController::drainPendingAudio()
 			m_pendingAudioPacket = std::move(packet);
 			break;
 		}
+		m_pendingAudioPacketAt = {};
+		++sentPackets;
+	}
+	if (hitBatchLimit && m_audioWakeWindow != nullptr
+		&& !m_audioWakePosted.exchange(true, std::memory_order_acq_rel))
+	{
+		(void)PostMessageW(m_audioWakeWindow, REMOTE_AUDIO_DRAIN_MESSAGE, 0, 0);
 	}
 	if (!m_audioCapturer.isRunning())
 	{
@@ -701,8 +771,10 @@ void RDSServerSessionController::applyLegacyQueueTargets()
 	if (hostStatus.modernCapture)
 		return;
 	const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
-	const std::uint64_t controllerQueueMs = active == RDSDisplayQualityMode::Fast
-		? 28ULL : (active == RDSDisplayQualityMode::Balanced ? 48ULL : 75ULL);
+	std::uint64_t controllerQueueMs = active == RDSDisplayQualityMode::Fast
+		? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
+	if (!m_audioAttendees.empty())
+		controllerQueueMs = (std::min<std::uint64_t>)(controllerQueueMs, 24ULL);
 	const bool hasController = m_controllerSessionId != RDSRelaySessionId{};
 	for (auto &entry : m_participants)
 	{
@@ -1014,8 +1086,10 @@ HRESULT RDSServerSessionController::openParticipant(
 		if (!hostStatus.modernCapture)
 		{
 			const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
-			const std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
-				? 28ULL : (active == RDSDisplayQualityMode::Balanced ? 48ULL : 75ULL);
+			std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
+				? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
+			if (!m_audioAttendees.empty())
+				baseQueueMs = (std::min<std::uint64_t>)(baseQueueMs, 24ULL);
 			const std::uint64_t targetQueueMs = (m_controllerSessionId != RDSRelaySessionId{}
 				&& sessionId != m_controllerSessionId)
 				? (std::max<std::uint64_t>)(baseQueueMs, 50ULL) : baseQueueMs;
@@ -3111,6 +3185,8 @@ HRESULT RDSServerSessionController::grantControl(
 	int changedAttendees = 0;
 	const HRESULT result = m_sharing.setAttendeeControlLevel(
 		participant->second.name, CTRL_LEVEL_INTERACTIVE, &changedAttendees);
+	if (SUCCEEDED(result) && !m_remoteInputPaused)
+		(void)m_sharing.setHostCursorHidden(true);
 	const int sendResult = SUCCEEDED(result)
 		? m_connection->sendControlMessage(RDSRelayMessageType::ControlGrantedRelayMessageType, sessionId)
 		: ERROR_SUCCESS;
@@ -3134,6 +3210,11 @@ HRESULT RDSServerSessionController::grantControl(
 	++m_controlGeneration;
 	applyLegacyQueueTargets();
 	(void)m_sharing.sendBatchGrant(m_controlGeneration);
+	if (m_sharing.isHostCursorHidden())
+	{
+		(void)m_sharing.sendDisplayOption(RDSDisplayOptionOperation::HideHostCursorDisplayOption);
+		m_sharing.syncHostCursorShape();
+	}
 	sendHostDisplayStatus();
 	*status = participant->second.name + L" is the only interactive controller.";
 	*nextButtonLabel = L"Revoke control";
@@ -3275,6 +3356,8 @@ HRESULT RDSServerSessionController::updateControlLease(
 	}
 	m_sharing.updateCapturePacing(queuedMilliseconds);
 	m_sharing.syncHostCursorShape();
+	if (!m_audioAttendees.empty() && !m_pendingAudioPacket.empty())
+		drainPendingAudio();
 	const auto now = std::chrono::steady_clock::now();
 	if (m_sharingIdleCloseDeadline != std::chrono::steady_clock::time_point()
 		&& now >= m_sharingIdleCloseDeadline)

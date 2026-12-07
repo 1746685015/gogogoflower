@@ -11,6 +11,8 @@
 
 #include <windows.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -29,9 +31,12 @@ public:
 		const RECT &captureBounds,
 		unsigned int framesPerSecond = 5,
 		bool compress = false,
-		HWND trackWindow = nullptr);
+		HWND trackWindow = nullptr,
+		bool enableAudio = false);
+	void pushAudioPcm(const std::int16_t *interleavedStereo24k, std::size_t frameCount);
 	HRESULT stop();
 	bool isRecording() const;
+	bool isAudioEnabled() const;
 
 private:
 	RDSScreenRecorder(const RDSScreenRecorder &) = delete;

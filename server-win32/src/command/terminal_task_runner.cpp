@@ -298,7 +298,10 @@ HRESULT RDSTerminalTaskRunner::run(
 	if (job.get() == nullptr)
 		return HRESULT_FROM_WIN32(GetLastError());
 	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	// Allow sandboxed Chromium/Electron children (e.g. QQNT on Win7 without nested jobs)
+	// to break away explicitly via CREATE_BREAKAWAY_FROM_JOB while keeping normal cmd trees bound.
+	limits.BasicLimitInformation.LimitFlags =
+		JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 	if (!SetInformationJobObject(
 		job.get(),
 		JobObjectExtendedLimitInformation,

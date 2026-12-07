@@ -529,7 +529,7 @@ void GrowWindowOnDelivery(ikcpcb *control, IUINT32, IUINT32 deliveredBytes, IUIN
 					const bool highQueueing = state->roundRttSamples >= 4U
 						&& state->roundMinRttMs > 0
 						&& (state->roundMinRttMs - state->minRttMs
-							> (std::max)(IINT32{25}, state->minRttMs / 2));
+							> (std::max)(IINT32{45}, (state->minRttMs * 3) / 4));
 					if (highQueueing)
 					{
 						state->probeCycleIndex = 1U; // 0.75x drain round.
