@@ -25,7 +25,7 @@
 
 | 能力 | 状态 | 已有证据 |
 | --- | --- | --- |
-| 仓库、CI、文档骨架 | Verified | 本仓库文件及需求追踪矩阵 |
+| 仓库结构、构建与文档骨架 | Verified | 本仓库源码、CMake 预设及需求追踪矩阵 |
 | Go 控制协议与消息分帧 | Verified | 单元测试、畸形帧与长度限制测试 |
 | HELLO/能力协商 | Verified core | TLS 后首帧协商 app protocol v2、角色、能力位、nonce 与最大帧；不兼容端点结构化拒绝 |
 | 连接阶段与 KCP 指标 | Verified core | TCP/TLS/HELLO/配对分阶段耗时和错误码；KCP 包、字节、拒绝及队列快照 |
@@ -55,26 +55,36 @@
 | 双向文件任务 | Verified on this machine | 48 KiB 分块、ACK 偏移、断点续传、取消、SHA-256 校验 |
 | 交互终端与纯 TLS 应急通道 | 本机核心与协议测试通过 | 桌面会话内 `cmd.exe`、纯 TLS「纯终端/AI」模式（无需 RDP/UDP）、RDP 缺失自动降级、跨盘 `cd /d` 与 `cls` |
 | 同意式 AI 诊断与提示词导出 | 本机单测通过 | Server 逐次确认、采集 OS/CPU/内存/磁盘/网卡/服务/Top-10 进程/显示/RDP DLL 脱敏快照、一键复制 Markdown AI 提示词；绝不自动执行 |
-| 多显示器共享区域切换 | Implemented | 显示器枚举、单屏/完整虚拟桌面切换、`WM_DISPLAYCHANGE` 刷新 |
-| 可见会话录屏 | Verified core | 双端 8 FPS VFW `MSVC` 压缩 AVI（含光标、1.9 GB 上限、UAC 帧保持）、磁盘余量检测 |
-| 文件映射等价能力 | 已验证 | 本地窗口浏览对方授权根目录及子目录，支持免授权全盘直传与需授权安全模式 |
+| 多显示器共享区域切换 | Verified | 显示器枚举、单屏/完整虚拟桌面切换、工具栏可用性联动与 `WM_DISPLAYCHANGE` 刷新，双屏实机验证 |
+| 可见会话录屏 | Verified (x64/x86) | 优先 Media Foundation MP4（H.264 视频 + AAC 音频，x64/x86 实测解码校验通过），Win7 无硬编自动回退 VFW `MSVC` AVI；含光标、磁盘余量检测与 UAC 帧保持 |
+| 文件映射等价能力 | Verified | 本地窗口浏览对方授权根目录及子目录，支持免授权全盘直传与需授权安全模式 |
 | 用户选择备份上传 | Verified core | 流式 `.rdsbackup`、范围/容量确认、现有 SHA-256 续传通道 |
-| Relay 端点与常驻 | 已实现 | 启动自动上线、每用户登录启动、6 位临时/长期验证码（Windows 凭据管理器） |
+| Relay 端点与常驻 | Verified | 启动自动上线、每用户登录启动、6 位临时/长期验证码（Windows 凭据管理器） |
 | VS 远程调试 | Implemented / external verification required | 可构建目标、只读前置检查和断点/单步/变量工作流 |
-| 公网双机 | 早期版本已实测 | 用户确认能看画面并使用键鼠。本次版本待复测大画面刷新、换网回连和续传 |
+| 公网双机与弱网实测 | Verified (ECS + 8 套仿真) | 公网 ECS `kturn`（TLS + UDP/KCP）下完成 Win7 ↔ Win11 实机互控：RTT `57–60 ms`、高动态 1080p 下行 `24–42 Mbps`、`95%+` 时段丢包 `0.0%–0.5%`、可见刷新 `10–18.9 fps`、回显 `58–278 ms`（4 分钟高负载峰值 `466 ms`）；8 套 KCP 仿真覆盖令牌桶限速、动态升降速、4 秒断流 `310 ms` 恢复与 C5 15% 随机丢包弱网 |
 
 状态定义见 [需求追踪矩阵](docs/requirements-traceability.md)。只有实际运行过验收步骤的项目才标记为 Verified。
 
 ## 目录
 
-- `relay-go/`：TCP Relay、协议、会话管理与自动化测试。
-- `common-win32/`：COM/BSTR、Relay 协议/连接和原生 UI 公共代码。
-- `server-win32/`：RDP Sharing 主机探针和 Server 图形程序。
-- `client-win32/`：RDP Viewer 探针和 Client 图形程序。
-- `tests/acceptance/`：不输出 invitation 的本机回环探针。
-- `docs/`：架构、协议、安全、部署、兼容性和测试证据。
+- `desktop-win32/`：统一桌面端主程序 `remote_desktop.exe`（集主控/被控/工具栏/文件/终端/诊断于一体）。
+- `common-win32/`：COM/BSTR、Relay 协议与 TLS 连接、KCP 拥塞控制适配（`kcp_adapter.cpp`）、AEAD 加密、回环桥接、录屏与原生 Win32 UI 公共模块。
+- `server-win32/`：被控端 `IRDPSRAPISharingSession` 会话共享、16 位位图兼容回退、闭环采集节拍控制与独立 Server 入口。
+- `client-win32/`：主控端 `IRDPSRAPIViewer` 嵌入、能力检测、连接详情遥测与独立 Client 入口。
+- `relay-go/`：独立部署的 Go 中转服务端（`cmd/kturn` TLS 控制面 + UDP/KCP 数据面，`cmd/relay` 基础 TCP 中继）、协议、资源治理与单元测试。
+- `third_party/kcp/`：固定版本的官方 `skywind3000/kcp`（C 源码，零侵入修改）。
+- `deploy/`：Linux `systemd` 服务单元与 `kturn.env.example` 部署配置模板。
+- `tools/`：发布打包（`package-release.ps1`）与端到端自动化联调脚本。
+- `tests/`：核心/协议单元测试（`tests/protocol/`，共 35 项 CTest）、集成探针（`tests/integration/`）与本机回环验收探针（`tests/acceptance/`）。
+- `docs/`：架构、协议、安全威胁模型、部署说明、兼容性记录、需求追踪矩阵与测试证据。
 
-## 构建 Relay
+## 依赖清单（C2 / C3 工程约束）
+
+- **Windows 桌面端**：100% 原生 Win32 API + 系统 COM（`IRDPSRAPI*`、Schannel、CNG、WinHTTP、`comctl32`），**零 Qt / MFC / DuiLib 等第三方 UI 库**；Release 采用静态 `/MT` CRT，目标子系统 `6.01`（Win7+ x86/x64），Win8+/Media Foundation/WASAPI 均通过运行期动态加载按需启用并自动降级，免装 VC++ 运行库。
+- **第三方源码依赖**：仅 `third_party/kcp/`（纯 C 轻量级 ARQ 协议栈，零修改）。
+- **Go 中转服务端（`relay-go/`）**：100% Go 标准库，**零外部 Go 第三方模块**。
+
+## 构建 Relay / kturn
 
 要求 Go 1.27.3 或兼容版本：
 
@@ -82,20 +92,24 @@
 cd relay-go
 go test ./...
 go vet ./...
+go build ./cmd/kturn
 go build ./cmd/relay
 go run ./cmd/testcert -output-directory ../out/dev-tls
-./relay.exe -address 127.0.0.1:39090 `
+./kturn.exe `
+  -control-address 127.0.0.1:50031 `
+  -data-address 127.0.0.1:50033 `
+  -data-public-address 127.0.0.1:50033 `
+  -health-address 127.0.0.1:50034 `
   -tls-cert ../out/dev-tls/relay-test-cert.pem `
   -tls-key ../out/dev-tls/relay-test-key.pem
 ```
 
 Relay/kturn 控制 listener 默认要求 TLS 证书和私钥，缺失时拒绝启动。Win32 端默认使用 Schannel
 系统信任、主机名、有效期、服务器用途和撤销检查；上面的自签名证书只能用于本机测试，自动化脚本会通过
-`RDS_RELAY_CERT_SHA256` 固定其精确 SHA-256 指纹。生产环境禁止使用测试证书或测试指纹模式。
+`RDS_RELAY_CERT_SHA256` 固定其精确 SHA-256 指纹。生产环境应使用受信任 CA 证书并配合 `deploy/linux/kturn.service` 常驻部署（详见 [部署说明](docs/deployment.md)）。
 
 控制面使用 TLS，配对使用 256-bit 短期限次令牌；KCP payload 使用临时 ECDH 密钥，并由不可导出的长期
-设备密钥签名。当前版本已有单进程连接、会话与 UDP Route 配额。公网双机、证书运维、独立密码协议审计、
-跨实例共享限流和生产容量数据仍待验证。
+设备密钥签名。当前版本已有单进程连接、会话与 UDP Route 令牌桶配额，并在公网 ECS 上完成 Win7 ↔ Win11 实机互控与 8 套 KCP 弱网/限速仿真验证；独立第三方密码协议审计与跨实例分布式共享限流属于后续生产规模扩展项。
 
 Win32 可设置 `RDS_TRANSPORT_MODE=auto|kcp|tcp`，默认自动选择；强制 KCP 时不允许 TCP 降级。
 降级会重建 RDP 会话，并重新申请控制授权。绑定失败或持续无 ACK 默认 15 秒超时。UDP 映射变化使用
@@ -110,41 +124,40 @@ Loopback 使用临时回环端口、进程归属校验和受限 XML DOM。两种
 旧接收 epoch 最多保留 3 秒，15 秒确认失败进入传输恢复。可用 `-Kcp -RotateKeys -RebindDataPort
 -LeaseHoldSeconds 20` 同时验证续租、换密钥和 NAT 映射变化。
 
-## 构建 Windows 原型
+## 构建 Windows 桌面端
 
 要求 Visual Studio 2022 C++ 桌面工具、Windows SDK 与 CMake 3.23+：
 
 ```powershell
 cmake --preset windows-x64
-cmake --build --preset windows-x64-debug
 cmake --build --preset windows-x64-release
 
 cmake --preset windows-x86
-cmake --build --preset windows-x86-debug
 cmake --build --preset windows-x86-release
 ```
 
-运行不泄露凭证的探针：
+运行统一桌面端主程序（集主控/被控于一体，支持 Win7+ x64/x86）：
 
 ```powershell
-./out/build/windows-x64/server-win32/Debug/rdp_host_probe.exe
-./out/build/windows-x64/client-win32/Debug/rdp_viewer_probe.exe
-./out/build/windows-x64/Debug/rdp_loopback_probe.exe
+./out/build/windows-x64/desktop-win32/Release/remote_desktop.exe
+./out/build/windows-x86/desktop-win32/Release/remote_desktop.exe
+```
+
+如需独立运行分离式探针或早期 M2 分离图形程序：
+
+```powershell
+./out/build/windows-x64/Release/rdp_loopback_probe.exe
+./out/build/windows-x64/server-win32/Release/remote_server.exe
+./out/build/windows-x64/client-win32/Release/remote_client.exe
 ```
 
 `rdp_viewer_probe --connect-stdin` 可从标准输入接收 invitation；不要把 invitation 放到命令行、日志、截图或仓库中。
 
-运行 M2 图形程序：
+运行自动化验收（Release 单元测试 34/34，另有录屏媒体校验 `screen_recorder_tests`）：
 
 ```powershell
-./out/build/windows-x64/server-win32/Debug/remote_server.exe
-./out/build/windows-x64/client-win32/Debug/remote_client.exe
-```
-
-运行自动化验收：
-
-```powershell
-ctest --test-dir out/build/windows-x64 -C Debug --output-on-failure
+ctest --test-dir out/build/windows-x64 -C Release -E screen_recorder_tests --output-on-failure
+ctest --test-dir out/build/windows-x86 -C Release -E screen_recorder_tests --output-on-failure
 ./tools/test-relay-integration.ps1
 ./tools/test-kturn-control-integration.ps1
 ./tools/test-ui-smoke.ps1
@@ -188,20 +201,18 @@ Relay 联调脚本会生成短期测试证书并启动本机 Go Relay，以独�
 
 ## 已验证环境
 
-- 运行时报告：Microsoft Windows 10.0.26200，x64。
-- Visual Studio Community 2022 17.14.42，MSVC 19.44.35229。
-- Windows SDK 10.0.22621.0。
-- CMake 3.28.1。
-- Go 1.27.3 windows/amd64。
+- Windows 11 (Microsoft Windows 10.0.26200, x64) 与 Windows 7 SP1 (x86/x64) 实机互控，公网阿里云 ECS Linux `kturn` 中继。
+- Visual Studio Community 2022 17.14，MSVC 19.44（静态 `/MT`，PE 子系统 `6.01`，Release 0 警告）。
+- Windows SDK 10.0.22621.0，CMake 3.28.1，Go 1.27.3。
 
-这不代表已经支持全部 Windows 7+ 或全部 x86/x64 环境。准确边界见 [兼容性记录](docs/compatibility.md) 与 [已知限制](docs/known-limitations.md)。
+更详细的系统兼容边界与限制见 [兼容性记录](docs/compatibility.md) 与 [已知限制](docs/known-limitations.md)。
 
 ## 文档入口
 
 - [架构](docs/architecture.md)
 - [控制协议](docs/protocol.md)
 - [安全威胁模型](docs/security-threat-model.md)
-- [老师架构差距与公网优化清单](docs/teacher-architecture-gap-and-optimization-checklist.md)
+- [架构对照与公网优化清单](docs/teacher-architecture-gap-and-optimization-checklist.md)
 - [需求追踪矩阵](docs/requirements-traceability.md)
 - [测试计划](docs/test-plan.md) / [测试报告](docs/test-report.md)
 - [部署说明](docs/deployment.md)
