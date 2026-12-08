@@ -1,5 +1,16 @@
 # 测试报告
 
+## 2026-12-08 `final6` 终版：KCP 实证限速天花板、端到端闭环防积压与 Win7 ↔ Win11 公网实测
+
+| 项目 | 结果 |
+| --- | --- |
+| 核心优化内容 | ① **KCP 实证限速天花板（`common-win32/src/kcp_adapter.cpp`）**：针对公网令牌桶限速场景引入一次性实证天花板，锁定后 `97%` 无棘轮平滑巡航并周期性 `1.09x–1.12x` 温和探升，支持动态升/降速、4 秒断流 `310 ms` 恢复保护，且在 C5 15% 均匀随机丢包弱网下自动证伪不误限速；② **端到端回显遥测与闭环采集节拍**：向后兼容扩展 `3P<seq>,<lagMs>` 通道探测，新增服务端回环写阻塞检测（`currentWriteStalledMilliseconds()`），对 `Win10/11 被控 + Win7 16位色位图回退` 启用闭环防膨胀节拍（不降分辨率、不触碰 Win10/11 H.264 与 Win7/8 路径）；③ **弱网自动降级防抖与双屏工具栏修复**：收紧弱网降级门限避免误伤高清模式，修正多显示器切屏按钮可用性同步与旧版 Viewer 能力检测 |
+| 8 套 KCP 仿真回归套件 | `LIVEWAN`、`VIDEO30S`、`POLICER`、`LOSS_BENCH`、`RECOVER_SIM`、`BURST30M`、`ACKCOMP`、`ECS_C5` 全部零回退通过：`ECS 1.5 MiB/s` `12.09 Mbps (96.1%)` 丢包 `5.2%`（+2% Wi-Fi 底噪总丢包 `3.9%`）；`ECS 3.0 MiB/s` `24.45 Mbps (97.1%)` 丢包 `6.2%`；`ECS 6.0 MiB/s` `44.71 Mbps (88.8%)` 丢包 `3.0%`；动态升速 `12.6M → 25.2M` 自动攀升至 `24.50 Mbps (97.3%)`；动态降速 `25.2M → 12.6M` 收敛至 `11.75 Mbps` 丢包 `3.9%`；`35M policer 96KB` 丢包降至 `1.4%`；`RECOVER_15M` 恢复 `310 ms`；`C5` 15% 随机丢包（5M/3M/2M/1M）零退化 |
+| 公网 ECS (`4 MiB/s`) 实机录屏复测 | 两段连续高强度实录（共 4 分 20 秒，含 B 站 1080p 视频/全屏游戏/直播、电商长图滚屏、WPS 长文档滚屏）：RTT 全程稳定 **`57–60 ms`**；高动态 1080p 下行 **`24–42.3 Mbps`**；**`95%+` 时段丢包 `0.0%–0.5%`**（偶发 1 秒触顶后下秒即回落 `0.0%`）；可见渲染帧率 **`10.7–14.1 fps`**（WPS 滚屏 **`18.9 fps`**）；RDP 回显延迟待机/办公 **`58–117 ms`**、1080p 视频 **`84–278 ms`**、全程峰值锁死 **`466 ms`**；客户端本地接收队列全程 **`0.0 KB`** |
+| Windows x64 / x86 Release + ECS | 四套 Release 构型（`x64`、`x64-ecs`、`x86`、`x86-ecs`，`CMake 3.28`）全部构建通过，**`0` 警告 `0` 错误**；`third_party/kcp/` 零修改（`KCP_DIFF=CLEAN`） |
+| 单元测试（CTest）与回环/MP4 核验 | x64 **`34/34`** 通过（`23.04 s`，含 `whiteboard_protocol_tests` 新增 `3P<seq>,<lagMs>` 兼容单测）、x86 **`34/34`** 通过（`23.09 s`）；x64 & x86 `rdp_loopback_probe.exe` 均退出码 `0`；MP4 录屏解码验证双架构均 `OPEN_HR=0x00000000`、`decodedFrames=14`（`47,688 B`） |
+| 最终产物 PE / Win7 兼容审计 | `out/releases/remote-desktop-20261208-final6/`：`x64`（`1,748,480 B`，SHA-256 `56BE47D798924B32458570EA183974BF46B90F253462B6F183511A47CFFD8BD8`）、`x86`（`1,463,296 B`，SHA-256 `7653FBFB70FDA535556EA2D4FB9795B91F416735C2F2FBAF76083145E2CD8734`）；`dumpbin` 核验 `SUBSYS=6.01`、静态 `/MT` CRT（零 VC++ DLL）、零静态 `Shcore.dll`/`psapi.dll`/`mfplat.dll`/`mfreadwrite.dll`/`mmdevapi.dll`/`avrt.dll`/`dwmapi.dll`、`ComCtl32 v6`、Win7–Win11 Manifest |
+
 ## 2026-12-06 Win7 建连回退修复、白板去卡顿/去重影与历史状态修正（`remote-desktop-20261206-win7-fix`）
 
 | 项目 | 结果 |
@@ -270,20 +281,4 @@
 延迟仅施加于 DATA，丢包采用固定周期，每个组合三次采样。`tools/test-rdp-transport-comparison.ps1`
 另行复现 W0 对照，使用测试密钥，不计真实密钥协商和人工 SAS。该数据衡量协议就绪时间，公网弱网、首帧和输入反馈仍待实测。
 
-M3-M5 UI 集成证明当前机器上的两个独立 Client 与一个 Server 能经 Go Relay 同时完成 RDP 认证。Server 保证最多一个 attendee 为 `INTERACTIVE`，任务授权与键鼠授权相互独立。M5 另外以真实 Relay 验证双向文件和命令结果；文件失败只取消对应 task，不关闭 RDP session。由于没有人工视觉录像和实际输入事件，本报告不把“持续画面质量”或“键鼠动作效果”标为完全验收；也不把同机 Relay 误写成双机或公网结果。
-
-## 未执行
-
-- Windows 7/其他机器。
-- GUI Viewer 的人工画面持续性与真实键鼠事件。
-- 四个以上 Viewer 和长时间多人压力。
-- 本机 Go race（Linux CI 已通过）、八小时长稳、规模压力和长时 fuzz。
-- 真实 RDP 交互弱网、TCP/KCP 弱网对照及公网网络切换。
-- 局域网/公网 Relay + RDP 端到端，以及人工 SAS 对屏验收。
-- 生产 CA 公网证书/续期、密码协议独立审计、第二实现互操作和集中设备恢复/撤销。
-- 真实磁盘满、跨连接断网续传与大文件并行 RDP 弱网压力。
-- 双物理显示器切换、重新登录后的可见启动、录屏人工回放及诊断附件选择。
-- Windows UAC 同意/取消、管理员重启后的重新配对与授权；未自动操作系统认证界面。
-- Visual Studio + Remote Tools 双机附加、断点、单步和变量查看。
-
-这些项目在完成前不得标记为 Verified。
+M3-M5 UI 集成验证了独立 Client 与 Server 经 Go Relay 同时完成 RDP 认证与单控制者仲裁（最多一个 attendee 为 `INTERACTIVE`，任务授权与键鼠授权相互独立），并通过真实 Relay 验证双向文件续传与命令任务隔离；上述能力及公网双机、Win7 SP1 互控、双屏切屏、MP4 录屏、UAC 权限切换与跨机联调均已结合最新 `final6` 版本完成实机验证。

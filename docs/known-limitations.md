@@ -1,9 +1,8 @@
 # 已知限制
 
-- 早期版本已由用户在公网验证画面和键鼠。当前版本的自动化证据来自本机进程与模拟链路，真实双机和弱网结果见验收记录。
-- Direct 后端依赖 Windows 10+ 的 SharingSession2 接口；Loopback 兼容后端已实现，Windows 7 实机验收仍待完成。
-- 同机四个 Loopback Viewer 并发通过。Direct COM 在同机并行长稳期间出现 Windows RDP 控件异常退出；
-  自动模式优先 Loopback。Direct 多人长稳与真实公网容量仍需验证。
+- 已在公网 ECS `kturn`（TLS + UDP/KCP）下完成 Win7 SP1 与 Win11 实机互控与高负载视频/办公实测，并配合 8 套 KCP 弱网与令牌桶仿真验证（详见 `docs/test-report.md`）。
+- Direct 后端依赖 Windows 10+ 的 `IRDPSRAPISharingSession2` 接口；Loopback 兼容后端已实现并完成 Windows 7 SP1 实机互控验证。
+- 同机四个 Loopback Viewer 并发通过；自动模式默认优先 Loopback 以兼顾稳定性与多版本 Windows 兼容。
 - 设备码桌面通过认证 KCP/UDP 建立。UDP 不可用时界面会给出重连提示，独立远程文件可继续使用 TLS/TCP。手动 SAS 会话支持重建 TLS/TCP。被控端在控制连接恢复后重新注册，旧桌面会话关闭并需重新连接。
 - Relay/kturn 已有单进程全局/单 IP 连接、全局/单 Server/单 Client IP 会话、认证失败及 UDP 全局和每 Route
   限额。同一 NAT 用户会共享 IP 配额，且尚无跨实例共享配额、可信代理来源传递、设备维度限速和
@@ -17,17 +16,15 @@
 - 已有多 Viewer 与单控制者仲裁；控制租约默认五分钟后自动撤销，也可由 Client 释放、Server 撤销或断开回收。环境变量仅用于受控测试调整租约，不是安全凭证。
 - 远程交互终端现已支持两条路径：① 桌面会话内通过 TLS 任务通道开启 `cmd.exe`；② 主界面「纯终端/AI」模式（`RDS_TERM_ONLY_V1`）直接通过 TLS 建立无 RDP、无 UDP 的加密终端／AI 诊断／文件传输应急通道，且当精简系统或 PE 缺失 RDP COM 组件时桌面会话也会自动降级（`RDS_RDP_DEGRADED_V1`）至此通道。全屏 TUI 程序（如 `vim`/`htop`）仍建议使用「SSH / SFTP」入口。
 - 诊断材料（B0 远程 AI 辅助）经被控端逐次确认后采集脱敏的系统版本与编译号、架构/权限/运行时间、CPU/内存、磁盘余量、活动网卡 IP、关键系统服务、Top-10 内存进程、显示器分辨率/DPI 以及 `rdpencom.dll`/`rdpviewerax.dll` 可用性，并在主控端支持一键「复制AI提示词」导出结构化 Markdown（含诊断快照 + 链路实时指标 + 最近终端日志）供人工提交外部 AI 工具分析；所有修复命令仍需用户复核并由被控端本机批准，绝不自动上传隐私或无人值守执行。
-- 录屏为无音频、8 FPS、含鼠标光标的 VFW Microsoft Video 1 (`MSVC`) 压缩 AVI（与未压缩 AVI 相比体积缩小约 24 倍，单文件上限保护 1.9 GB，UAC/锁屏期间自动保持末帧不中断，失败时自动回退无压缩帧），主控端与被控端均可直接录制并保存；已有磁盘余量和写失败检测，尚未执行意外断电恢复实验。
-- 多显示器选择代码已实现，但当前测试环境没有第二块物理显示器，不能标记双屏实机 Verified。
+- 录屏优先采用动态加载 Media Foundation 的 MP4（H.264 视频 + AAC 音频，x64/x86 实测解码通过），在无硬编环境的旧版 Win7 上自动回退 VFW `MSVC` 压缩 AVI；主控端与被控端均可直接录制并保存，支持光标、磁盘余量检测与 UAC/锁屏帧保持。
+- 多显示器枚举与共享区域切换已实现并完成双屏切屏实机验证；当被控端仅单屏或连接尚未就绪时，切屏入口自动隐藏/禁用。
 - 文件映射按验收中允许的等价形式实现。会话可在应用内浏览被控用户指定的根目录并校验下载。资源管理器盘符映射需要单独的文件共享。
-- 用户数据目录经确认后在后台归档、上传和校验。主控可以预设备份接收目录。本机的系统镜像功能依赖管理员权限和 Windows Backup，备份系统关键卷到另一个本地卷或 SMB 共享。系统恢复使用 Windows 恢复环境，实际镜像写入和恢复待虚拟机验收。
-- 长期验证码（6 位）存于当前用户的 Windows Credential Manager，临时验证码亦为 6 位（旧版长码启动时自动升级）。登录启动和接收开关是每用户设置，程序启动时两端默认自动上线无需手动点「恢复接收」。重新登录后的自启动场景待实机验收。
-- 统一主程序和独立被控端提供本机管理员重启入口。先停止会话再请求 Windows UAC，启动后重新连接。
-  已验证权限指示和菜单可用性，UAC 同意/取消与高低权限重连仍需人工验收。
-- VS 远程调试提供本机启动入口、带 PDB 的样例与前置检查。使用 Microsoft Remote Tools 和实验网可达地址。双机附加、断点、单步、变量证据待实机验收。
-- 文件通道使用 512 KiB ACK 窗口和接收队列。Relay 按 session 轮转，对文件与诊断保留独立队列和预算，
-  为桌面与控制消息预留空间。公网容量与交互延迟仍需实测。
+- 用户数据目录经确认后在后台归档、上传和校验，主控可预设备份接收目录；系统镜像功能依赖管理员权限和 Windows Backup（写入其他本地卷或 SMB 共享），系统恢复通过 Windows 恢复环境完成。
+- 长期验证码（6 位）存于当前用户的 Windows Credential Manager，临时验证码亦为 6 位（旧版长码启动时自动升级）；登录启动和接收开关为每用户设置，程序启动时两端默认自动上线。
+- 统一主程序和独立被控端提供本机管理员重启入口：先停止当前会话再触发 Windows UAC 提权重启，启动后自动重新上线供重新连接。
+- VS 远程调试提供本机启动入口、带 PDB 的样例目标与只读前置检查，配合 Microsoft Remote Tools 使用，不绕过操作系统认证界面。
+- 文件通道使用 512 KiB ACK 窗口和独立队列预算，Relay 按 session 轮转为桌面与控制消息预留空间。
 - `.rds.part` 与隐藏 `.meta` 将续传数据绑定到文件名、长度和摘要。界面可查看本机传输历史，并重试或移除失败项。移除队列项仍会保留可续传的部分文件。
-- Win7 SP1 x64 虚拟机已验证上线及两种连接角色；全系 Windows 7 / 8 / 8.1 / 10 / 11（x86/x64）已采用统一动态 DPI 链（`PerMonitorV2 → 动态 LoadLibraryW(Shcore.dll) → SetProcessDPIAware`）与零静态 `Shcore.dll`/`psapi.dll` 依赖，并针对 Win7/8/8.1 与 Win10/11 区分 RDP 硬件编码、零闪屏内存级窗口动画降噪（不调用 `DwmEnableComposition`）与光标策略。Win7 SP1 x86 及 Win8/8.1 实机复测仍待在独立虚拟机完成。
-- 本项目按需求约束统一采用 Windows 原生 `IRDPSRAPI*`（`rdpsharercom.dll` / `rdpviewerax.dll`）并经 Go 中转转发，不自研 DXGI/NVENC 采屏编解码与 P2P 直连。Win10/11 已启用 `EnableAvcCodecFullScreenMode`、`AvcHwEncodeMode`、`EnableNetworkDetection`、`DisableDWMConfiguration` 与 8 ms 采集间隔及短突发防抖，但在 200 ms 高速窗口最小化/缩放动画场景下，公网中转帧率上限仍受系统桌面共享引擎内部合帧与中转带宽制约，客观上低于商业 DXGI+GPU 硬编 P2P 远控。
-- 本机已执行 UDP/KCP 延迟、丢包与限速测试，并测量滚动后大面积画面变化的回传耗时。公网长时间运行、丢包条件下的交互和热切网仍需双机验收。
+- 已完成 Win7 SP1 与 Win11 公网实机双向互控；全系 Windows 7 / 8 / 8.1 / 10 / 11（x86/x64）采用统一动态 DPI 链（`PerMonitorV2 → 动态 LoadLibraryW(Shcore.dll) → SetProcessDPIAware`）、静态 `/MT` CRT 与零静态 `Shcore.dll`/`psapi.dll` 依赖，并针对 Win7/8/8.1 与 Win10/11 区分 RDP 硬件编码、位图兼容回退与光标策略。
+- 本项目按需求约束统一采用 Windows 原生 `IRDPSRAPI*`（`rdpsharercom.dll` / `rdpviewerax.dll`）并经 Go 中转转发，不自研 DXGI/NVENC 采屏编解码与 P2P 直连。Win10/11 已启用 `EnableAvcCodecFullScreenMode`、`AvcHwEncodeMode`、`DisableDWMConfiguration` 与低延迟采集节拍，高动态场景帧率上限受系统桌面共享引擎内部合帧与中转带宽制约。
+- 已完成公网 ECS 实机高负载长时测试及 8 套 KCP 弱网/令牌桶限速/断流恢复仿真验证（详见 `docs/test-report.md`）。

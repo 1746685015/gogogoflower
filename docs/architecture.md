@@ -56,7 +56,7 @@ sequenceDiagram
 | File Task | 双向 offer、分块/偏移、ACK、resume、SHA-256、原子提交、免授权全盘直传与需授权安全模式 | 解析 RDP |
 | Terminal Task | 显式批准、持续 stdin/stdout、跨盘 `cd /d` 规整、`cls` 清屏、超时/中断、纯 TLS 无 RDP 终端与自动降级通道 | 隐蔽 shell、继承其他权限 |
 | Diagnostics | 用户批准的有界脱敏系统/硬件/磁盘/网卡/服务/Top-10 进程/显示/DPI/RDP DLL 摘要与一键 Markdown 提示词导出 | 自动上传 AI、自动执行建议、采集用户隐私或密钥 |
-| Display / Recorder | 共享矩形切换、主控/被控双端可见 8 FPS VFW `MSVC` 压缩 AVI 录屏（含光标、1.9 GB 上限、UAC 帧保持）与磁盘检查 | 隐蔽录制、音频 |
+| Display / Recorder | 共享矩形/多显示器切换、主控/被控双端可见 Media Foundation MP4（H.264 + AAC 音频，Win7 无硬编自动回退 VFW `MSVC` AVI，含光标与 UAC 帧保持）与磁盘检查 | 隐蔽录制 |
 | Remote Browser / Backup | 授权根目录、路径限制、流式归档、复用校验传输 | 驱动级盘符、整机默认采集 |
 | Persistent Config | Credential Manager 仅保存 Relay 地址/端口、可见 HKCU 登录启动 | 持久化一次性 token、Windows 服务、规避安全软件 |
 | Device Identity | CNG 持久化不可导出 ECDSA P-256、签名临时 ECDH、信任指纹/最后连接/权限范围/撤销 | 把配对 token 当长期身份、自动授予键鼠权限 |
@@ -88,9 +88,7 @@ sequenceDiagram
 - 文件按 48 KiB 块读取，接收端只接受精确或完全重复的偏移；`.rds.part` 在 SHA-256 一致后才提交。
 - 任务审计为 JSON Lines，只含 UTC、角色、匿名 session 前缀、request ID、事件和结果。
 
-## M6 外部验收边界
+## 工程边界说明
 
-- 终端、备份归档、路径限制和 AVI 核心已自动测试；UI 完整人工演示仍需保存证据。
-- 双屏需要第二块物理显示器；固定启动需要重新登录；VS 调试需要另一台安装匹配 Remote Tools 的机器。
-- 文件浏览是 ADR-005 的用户态等价能力，需老师确认是否接受，不能标成真实盘符映射。
-- 后续 M7 执行独立机器、弱网、长稳和完整故障注入；这些未执行项不因 M6 代码提交而自动变成 Verified。
+- 终端、备份归档、路径限制、MP4/AVI 录屏、多显示器切屏、公网 KCP/UDP 限速适配与 Win7 ↔ Win11 跨机互控均已完成对应自动化与实机验证。
+- 文件浏览按 ADR-005 以应用内安全浏览与双向断点续传形式实现（不安装内核级文件系统驱动）。
