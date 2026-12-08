@@ -35,9 +35,9 @@ namespace
 constexpr long SERVER_BRIDGE_BUFFER_BYTES = 32 * 1024;
 constexpr long CLIENT_BRIDGE_BUFFER_BYTES = 32 * 1024;
 constexpr std::size_t SERVER_WRITE_PIPELINE_DEPTH = 2;
-constexpr std::size_t CLIENT_BRIDGE_PIPELINE_DEPTH = 2;
+constexpr std::size_t CLIENT_BRIDGE_PIPELINE_DEPTH = 4;
 constexpr int SERVER_BRIDGE_SOCKET_BUFFER_BYTES = 32 * 1024;
-constexpr int CLIENT_BRIDGE_SOCKET_BUFFER_BYTES = 32 * 1024;
+constexpr int CLIENT_BRIDGE_SOCKET_BUFFER_BYTES = 128 * 1024;
 constexpr DWORD BRIDGE_WAIT_FALLBACK_MS = 4;
 
 class RDSWsaEventGuard final
@@ -203,6 +203,18 @@ public:
 		{
 		}
 	}
+	void recordWriteStalled()
+	{
+		const std::uint64_t rawNow = GetTickCount64();
+		const std::uint64_t nowMs = rawNow == 0ULL ? 1ULL : rawNow;
+		if (m_writeStalledSinceMs.load(std::memory_order_relaxed) == 0ULL)
+			m_writeStalledSinceMs.store(nowMs, std::memory_order_release);
+	}
+	void clearWriteStalled()
+	{
+		if (m_writeStalledSinceMs.load(std::memory_order_relaxed) != 0ULL)
+			m_writeStalledSinceMs.store(0ULL, std::memory_order_release);
+	}
 
 	Microsoft::WRL::ComPtr<IRDPSRAPITransportStream> m_stream;
 	std::shared_ptr<RDSBridgeSignals> m_signals;
@@ -211,6 +223,7 @@ public:
 	std::atomic<bool> m_stopping;
 	std::atomic<std::uint64_t> m_sendBlockedSinceMs{0};
 	std::atomic<std::uint64_t> m_peakSendBlockMs{0};
+	std::atomic<std::uint64_t> m_writeStalledSinceMs{0};
 	SOCKET m_listener;
 	SOCKET m_peer;
 	std::uint16_t m_port;
@@ -245,6 +258,7 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::start(
 		return E_INVALIDARG;
 	m_sendBlockedSinceMs.store(0ULL, std::memory_order_release);
 	m_peakSendBlockMs.store(0ULL, std::memory_order_release);
+	m_writeStalledSinceMs.store(0ULL, std::memory_order_release);
 	m_signals = std::make_shared<RDSBridgeSignals>();
 	WSADATA data = {};
 	const int startup = WSAStartup(MAKEWORD(2, 2), &data);
@@ -322,6 +336,7 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::stop()
 	if (m_worker.joinable())
 		m_worker.join();
 	m_sendBlockedSinceMs.store(0ULL, std::memory_order_release);
+	m_writeStalledSinceMs.store(0ULL, std::memory_order_release);
 	if (m_stream)
 		m_stream->Close();
 	m_stream.Reset();
@@ -527,6 +542,8 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump(bool listener)
 		}
 		if (writeBuffer != nullptr)
 		{
+			if (!listener)
+				clearWriteStalled();
 			BYTE *writeStorage = nullptr;
 			writeBuffer->get_Storage(&writeStorage);
 			if (writeStorage == nullptr)
@@ -554,6 +571,10 @@ HRESULT RDSLoopbackBridge::RDSLoopbackBridgeData::pump(bool listener)
 			{
 				return HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
 			}
+		}
+		else if (!listener)
+		{
+			recordWriteStalled();
 		}
 
 		if (!madeProgress)
@@ -639,6 +660,7 @@ void RDSLoopbackBridge::RDSLoopbackBridgeData::run(bool listener, SOCKADDR_IN ad
 				nullptr);
 			result = pump(listener);
 			clearSendBlocked();
+			clearWriteStalled();
 		}
 	}
 	if (!m_stopping.load())
@@ -734,5 +756,14 @@ std::uint64_t RDSLoopbackBridge::peakSendBlockedMilliseconds() const
 	const std::uint64_t current = currentSendBlockedMilliseconds();
 	const std::uint64_t peak = m_data->m_peakSendBlockMs.load(std::memory_order_relaxed);
 	return current > peak ? current : peak;
+}
+
+std::uint64_t RDSLoopbackBridge::currentWriteStalledMilliseconds() const
+{
+	const std::uint64_t since = m_data->m_writeStalledSinceMs.load(std::memory_order_acquire);
+	if (since == 0ULL)
+		return 0ULL;
+	const std::uint64_t nowMs = GetTickCount64();
+	return nowMs > since ? (nowMs - since) : 0ULL;
 }
 }

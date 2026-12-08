@@ -41,7 +41,10 @@ enum class RDSDisplayOptionOperation
 	HideHostCursorDisplayOption,
 	HostCursorWaitDisplayOption,
 	HostCursorSizeAllDisplayOption,
-	HostCursorCrossDisplayOption
+	HostCursorCrossDisplayOption,
+	ViewerLegacyDisplayOption,
+	ViewerModernDisplayOption,
+	CycleSharedDisplayOption
 };
 
 enum class RDSRdpBatchOperation
@@ -64,7 +67,8 @@ enum class RDSDisplayTelemetryOperation
 	LatencyProbeDisplayTelemetry,
 	LatencyReplyDisplayTelemetry,
 	ReceiveFolderDisplayTelemetry,
-	ControlPolicyDisplayTelemetry
+	ControlPolicyDisplayTelemetry,
+	SharedDisplayStatusDisplayTelemetry
 };
 
 struct RDSDisplayTelemetryMessage
@@ -73,6 +77,7 @@ struct RDSDisplayTelemetryMessage
 	std::uint64_t sequence = 0;
 	std::uint64_t hostQueueMs = 0;
 	std::uint64_t hostPendingKb = 0;
+	std::uint64_t clientLagMs = 0;
 	long colorDepth = 32;
 	long qualityMode = 2;
 	bool modernCapture = false;

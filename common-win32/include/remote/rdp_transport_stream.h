@@ -60,6 +60,7 @@ public:
 	virtual void onRelayData(const std::vector<std::uint8_t> &data) override;
 	std::uint64_t bytesSent() const;
 	std::uint64_t bytesReceived() const;
+	std::size_t pendingWriteBytes() const;
 	void abort(HRESULT result);
 	void shutdown();
 	void detachConnection();

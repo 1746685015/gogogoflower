@@ -41,7 +41,9 @@ namespace
 #endif
 
 constexpr long DEFAULT_CAPTURE_INTERVAL_MS = 8;
+constexpr long WIN8_CAPTURE_INTERVAL_MS = 16;
 constexpr long LEGACY_CAPTURE_INTERVAL_MS = 33;
+constexpr long LEGACY_VIEWER_BASE_INTERVAL_MS = 20;
 constexpr long DEFAULT_HOST_COLOR_DEPTH = 32;
 constexpr long LEGACY_HOST_COLOR_DEPTH = 16;
 constexpr long LEGACY_OPT_IN_24BPP_COLOR_DEPTH = 24;
@@ -157,13 +159,62 @@ void EnsureHostCursorRestoreHooks()
 	}
 }
 
-HCURSOR CreateHostTransparentCursor()
+HCURSOR CreateHostTransparentCursor(bool modernCapture)
 {
 	int size = GetSystemMetrics(SM_CXCURSOR);
 	if (size < 32 || size > 128)
 		size = 32;
+	if (modernCapture)
+	{
+		// On Win10/11 WDDM/DXGI (RDP8), a 1-bpp monochrome cursor with hbmColor == nullptr
+		// and an all-0xFF AND mask can serialize as a solid 32x32 black box on some GPU drivers.
+		// A 32-bpp ARGB premultiplied DIB with alpha = 0 across all pixels captures as a true
+		// transparent color cursor (DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) with zero black box.
+		BITMAPINFO bi{};
+		bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+		bi.bmiHeader.biWidth = size;
+		bi.bmiHeader.biHeight = -size;
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		void *colorBits = nullptr;
+		const HDC screen = GetDC(nullptr);
+		const HBITMAP colorBitmap = screen != nullptr
+			? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &colorBits, nullptr, 0)
+			: nullptr;
+		if (screen != nullptr)
+			ReleaseDC(nullptr, screen);
+		const int maskStride = ((size + 15) / 16) * 2;
+		std::vector<std::uint8_t> andMask(static_cast<std::size_t>(maskStride * size), 0xFFU);
+		const HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, andMask.data());
+		if (colorBitmap != nullptr && colorBits != nullptr && maskBitmap != nullptr)
+		{
+			std::fill_n(
+				static_cast<std::uint32_t *>(colorBits),
+				static_cast<std::size_t>(size) * static_cast<std::size_t>(size),
+				0x00000000U);
+			ICONINFO iconInfo{};
+			iconInfo.fIcon = FALSE;
+			iconInfo.xHotspot = 0;
+			iconInfo.yHotspot = 0;
+			iconInfo.hbmMask = maskBitmap;
+			iconInfo.hbmColor = colorBitmap;
+			const HCURSOR cursor = reinterpret_cast<HCURSOR>(CreateIconIndirect(&iconInfo));
+			DeleteObject(maskBitmap);
+			DeleteObject(colorBitmap);
+			if (cursor != nullptr)
+				return cursor;
+		}
+		else
+		{
+			if (maskBitmap != nullptr)
+				DeleteObject(maskBitmap);
+			if (colorBitmap != nullptr)
+				DeleteObject(colorBitmap);
+		}
+	}
 	// Pure 1-bpp monochrome transparent cursor (AND = 0xFF, XOR = 0x00, no hbmColor):
-	// universally invisible under both Win7 RDPENCDD mirror driver and Win10/11 WDDM without shadow ghosts.
+	// universally invisible under the Win7 RDPENCDD mirror driver without shadow ghosts.
 	const int maskStride = ((size + 15) / 16) * 2;
 	std::vector<std::uint8_t> combinedMask(static_cast<std::size_t>(maskStride * size * 2), 0x00U);
 	std::fill_n(combinedMask.begin(), static_cast<std::size_t>(maskStride * size), std::uint8_t{0xFFU});
@@ -478,7 +529,7 @@ void ApplySessionIntProperty(
 	(void)properties->put_Property(propertyName.value(), value);
 }
 
-void ConfigureHighRefreshSessionProperties(IRDPSRAPISharingSession *session)
+void ConfigureHighRefreshSessionProperties(IRDPSRAPISharingSession *session, bool loopbackOnly)
 {
 	if (session == nullptr)
 		return;
@@ -487,14 +538,20 @@ void ConfigureHighRefreshSessionProperties(IRDPSRAPISharingSession *session)
 		return;
 	// Enable Windows 10/11 RDP8 full-screen AVC/H.264 hardware-accelerated graphics pipeline
 	// and preserve native DWM composition for smooth minimize/maximize window animations.
-	// Older Windows versions (e.g. Win7) safely ignore unsupported properties.
-	ApplySessionBoolProperty(properties.Get(), L"EnableHardwareMode", true);
+	// Explicitly keep EnableNetworkDetection=false (Microsoft's default): enabling it blasts
+	// ~2.5 MB of dummy MS-RDPBCGR BW_PAYLOAD probe bursts right at connect, stalling weak/capped
+	// relay links and burning cloud traffic.
+	if (loopbackOnly)
+	{
+		constexpr long RDP_PORT_PROTOCOL_IPV4 = 2; // AF_INET
+		ApplySessionIntProperty(properties.Get(), L"PortProtocol", RDP_PORT_PROTOCOL_IPV4);
+	}
 	ApplySessionBoolProperty(properties.Get(), L"EnableAvcCodecFullScreenMode", true);
 	ApplySessionIntProperty(properties.Get(), L"AvcHwEncodeMode", 1);
 	ApplySessionBoolProperty(properties.Get(), L"ForceScaleOptimization", true);
 	ApplySessionBoolProperty(properties.Get(), L"EnableOcclusionRemoval", true);
 	ApplySessionBoolProperty(properties.Get(), L"DisableDWMConfiguration", true);
-	ApplySessionBoolProperty(properties.Get(), L"EnableNetworkDetection", true);
+	ApplySessionBoolProperty(properties.Get(), L"EnableNetworkDetection", false);
 	ApplySessionIntProperty(properties.Get(), L"MaxCompressionLevel", 3);
 }
 
@@ -517,6 +574,7 @@ void ConfigureLegacySessionProperties(IRDPSRAPISharingSession *session)
 	ApplySessionBoolProperty(properties.Get(), L"DrvConAttach", false);
 	ApplySessionBoolProperty(properties.Get(), L"ForceScaleOptimization", true);
 	ApplySessionBoolProperty(properties.Get(), L"EnableOcclusionRemoval", true);
+	ApplySessionBoolProperty(properties.Get(), L"EnableNetworkDetection", false);
 	if (IsWindows8OrGreater() != FALSE)
 		ApplySessionBoolProperty(properties.Get(), L"EnableHardwareMode", true);
 	ApplySessionIntProperty(properties.Get(), L"MaxCompressionLevel", 3);
@@ -585,17 +643,34 @@ std::vector<RDSDisplayInformation> EnumerateDisplays()
 		nullptr,
 		&AddDisplay,
 		reinterpret_cast<LPARAM>(&displays));
+	// Deterministic cycle order: primary monitor first, then left-to-right, top-to-bottom.
+	std::sort(
+		displays.begin(),
+		displays.end(),
+		[](const RDSDisplayInformation &lhs, const RDSDisplayInformation &rhs)
+		{
+			if (lhs.primary != rhs.primary)
+				return lhs.primary;
+			if (lhs.bounds.left != rhs.bounds.left)
+				return lhs.bounds.left < rhs.bounds.left;
+			if (lhs.bounds.top != rhs.bounds.top)
+				return lhs.bounds.top < rhs.bounds.top;
+			return lhs.device < rhs.device;
+		});
 	return displays;
 }
 
-std::wstring DisplayDescription(const RDSDisplayInformation &display)
+std::wstring DisplayDescription(const RDSDisplayInformation &display, std::size_t index, std::size_t total)
 {
 	std::wostringstream description;
-	description << display.device << L" "
-		<< display.bounds.right - display.bounds.left << L"x"
-		<< display.bounds.bottom - display.bounds.top;
+	description << L"显示器 " << (index + 1U);
 	if (display.primary)
-		description << L" (primary)";
+		description << L"（主屏）";
+	description << L" "
+		<< (display.bounds.right - display.bounds.left) << L"x"
+		<< (display.bounds.bottom - display.bounds.top);
+	if (total <= 1U)
+		description << L"（仅检测到 1 台显示器）";
 	return description.str();
 }
 }
@@ -901,7 +976,7 @@ HRESULT RDSSharingProbe::init()
 		IID_PPV_ARGS(m_session.ReleaseAndGetAddressOf()));
 }
 
-HRESULT RDSSharingProbe::open()
+HRESULT RDSSharingProbe::open(bool preferLegacyColorDepth)
 {
 	if (!m_session)
 		return CO_E_NOTINITIALIZED;
@@ -910,13 +985,19 @@ HRESULT RDSSharingProbe::open()
 
 	const RDSScopedDisplayDpi displayDpi;
 	// Windows 10/11 supports 32-bit RDP8 GFX / AVC hardware encoding and FrameCaptureIntervalInMs.
-	// Windows 7/8 RdpEncom.dll has no H.264/AVC codec and sends 64x64 RLE+MPPC bitmap tiles:
-	// 24-bit gradients break RLE compression (3x-5x wire bloat -> 1-3 fps video & row-by-row tiling),
-	// whereas 16-bit RGB565 compresses dramatically smaller and draws at ~4 ms via 1:1 BitBlt when
-	// paired with viewer GPU/DWM scaling. Cascade 16 -> 24 -> OS default -> plain OS default.
+	// However, when a legacy loopback viewer (e.g. Win7 mstscax without RDPGFX/AVC) connects to a
+	// Win10/11 host, calling put_ColorDepth(16) AFTER Open() returns S_FALSE and leaves legacy
+	// bitmap updates at 32bpp (~800 KB-1.25 MB/frame -> 1-2 fps). Opening pre-Open at 16bpp while
+	// keeping EnableAvcCodecFullScreenMode=true lets Win7 negotiate true 16bpp RGB565 bitmaps while
+	// Win8/10/11 GFX/AVC viewers still negotiate full 32bpp GPU acceleration automatically.
+	// Windows 8/8.1 uses DXGI Desktop Duplication with up to 60 Hz (16 ms) capture; Windows 7 uses
+	// the legacy mirror driver where 16-bit RGB565 pre-Open avoids RLE gradient bloat & black flashes.
 	const bool modernCapture = IsWindows10OrGreater() != FALSE;
+	const bool win8OrGreater = IsWindows8OrGreater() != FALSE;
 	m_modernCapture = modernCapture;
-	m_minimumCaptureIntervalMs = modernCapture ? DEFAULT_CAPTURE_INTERVAL_MS : LEGACY_CAPTURE_INTERVAL_MS;
+	m_minimumCaptureIntervalMs = modernCapture
+		? DEFAULT_CAPTURE_INTERVAL_MS
+		: (win8OrGreater ? WIN8_CAPTURE_INTERVAL_MS : LEGACY_CAPTURE_INTERVAL_MS);
 	m_captureIntervalMs = m_minimumCaptureIntervalMs;
 	m_capturePacingSupported = true;
 	m_capturePacingLastHr = S_OK;
@@ -925,16 +1006,20 @@ HRESULT RDSSharingProbe::open()
 	HRESULT result = E_FAIL;
 	if (modernCapture)
 	{
-		(void)m_session->put_ColorDepth(DEFAULT_HOST_COLOR_DEPTH);
-		ConfigureHighRefreshSessionProperties(m_session.Get());
+		const long preOpenDepth = preferLegacyColorDepth
+			? LEGACY_HOST_COLOR_DEPTH
+			: DEFAULT_HOST_COLOR_DEPTH;
+		(void)m_session->put_ColorDepth(preOpenDepth);
+		ConfigureHighRefreshSessionProperties(m_session.Get(), preferLegacyColorDepth);
 		(void)ApplyFrameCaptureInterval(m_session.Get(), DEFAULT_CAPTURE_INTERVAL_MS);
 		result = m_session->Open();
 	}
 	else
 	{
-		// Disable alpha-fade menu/balloon/selection transitions BEFORE Open() attaches the Win7
-		// mirror driver so the "Windows 7 Basic" tray balloon and Start menu never fade through black.
-		suppressWindowAnimations();
+		// On Win7, disable alpha-fade menu/balloon/selection transitions BEFORE Open() attaches
+		// the mirror driver so "Windows 7 Basic" tray balloons and Start menu never fade through black.
+		if (!win8OrGreater)
+			suppressWindowAnimations();
 		std::vector<long> candidates;
 		if (IsEnvFlagEnabled(L"RDS_LEGACY_24BPP"))
 			candidates = {LEGACY_OPT_IN_24BPP_COLOR_DEPTH, LEGACY_HOST_COLOR_DEPTH, 0, -1};
@@ -1016,17 +1101,21 @@ HRESULT RDSSharingProbe::open()
 			else
 				m_actualColorDepth = appliedLegacyDepth > 0 ? appliedLegacyDepth : LEGACY_HOST_COLOR_DEPTH;
 			// Probe FrameCaptureIntervalInMs once honestly so host telemetry reports OS support truthfully.
-			(void)applyCaptureInterval(LEGACY_CAPTURE_INTERVAL_MS);
-			m_qualityMode = RDSDisplayQualityMode::Fast;
-			// Notify Explorer's taskbar tooltip cache and asynchronously repaint the Start Orb
-			// once Win7 finishes transitioning into Windows 7 Basic behind the mirror driver.
-			RefreshLegacyTaskbarLayeredElements(true, true);
+			(void)applyCaptureInterval(m_minimumCaptureIntervalMs);
+			m_qualityMode = win8OrGreater ? RDSDisplayQualityMode::Balanced : RDSDisplayQualityMode::Fast;
+			// On Win7 only, notify Explorer's taskbar tooltip cache and asynchronously repaint the
+			// Start Orb once Win7 finishes transitioning into Windows 7 Basic behind the mirror driver.
+			if (!win8OrGreater)
+				RefreshLegacyTaskbarLayeredElements(true, true);
 		}
 		else
 		{
 			long currentDepth = 0;
+			const long expectedDepth = preferLegacyColorDepth
+				? LEGACY_HOST_COLOR_DEPTH
+				: DEFAULT_HOST_COLOR_DEPTH;
 			m_actualColorDepth = (SUCCEEDED(m_session->get_ColorDepth(&currentDepth)) && currentDepth > 0)
-				? currentDepth : DEFAULT_HOST_COLOR_DEPTH;
+				? currentDepth : expectedDepth;
 			m_qualityMode = RDSDisplayQualityMode::Crisp;
 			(void)applyCaptureInterval(DEFAULT_CAPTURE_INTERVAL_MS);
 		}
@@ -1310,6 +1399,11 @@ HRESULT RDSSharingProbe::selectNextSharedDisplay(std::wstring *description)
 	const std::vector<RDSDisplayInformation> displays = EnumerateDisplays();
 	if (displays.empty())
 		return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+	if (displays.size() == 1U)
+	{
+		*description = DisplayDescription(displays.front(), 0U, 1U);
+		return setSharedDesktopRect(displays.front().bounds);
+	}
 
 	auto current = std::find_if(
 		displays.begin(),
@@ -1346,7 +1440,8 @@ HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
 			});
 		if (selected != displays.end())
 		{
-			*description = DisplayDescription(*selected);
+			const std::size_t index = static_cast<std::size_t>(std::distance(displays.begin(), selected));
+			*description = DisplayDescription(*selected, index, displays.size());
 			return setSharedDesktopRect(selected->bounds);
 		}
 		m_sharedDisplayDevice.clear();
@@ -1354,9 +1449,11 @@ HRESULT RDSSharingProbe::refreshSharedDisplay(std::wstring *description)
 	RECT bounds{};
 	for (const auto &display : displays)
 		UnionRect(&bounds, &bounds, &display.bounds);
-	*description = L"All displays "
-		+ std::to_wstring(bounds.right - bounds.left) + L"x"
-		+ std::to_wstring(bounds.bottom - bounds.top);
+	*description = displays.size() > 1U
+		? (L"全部显示器（共 " + std::to_wstring(displays.size()) + L" 台）"
+			+ std::to_wstring(bounds.right - bounds.left) + L"x"
+			+ std::to_wstring(bounds.bottom - bounds.top))
+		: DisplayDescription(displays.front(), 0U, 1U);
 	return setSharedDesktopRect(bounds);
 }
 
@@ -1495,16 +1592,20 @@ void RDSSharingProbe::onControlEnded()
 	(void)setHostCursorHidden(false);
 }
 
-void RDSSharingProbe::resetDisplayOptionsAttendee()
+void RDSSharingProbe::resetDisplayOptionsAttendee(bool resetSessionDisplay)
 {
 	if (m_displayOptionsAttendee > CONST_ATTENDEE_ID_HOST && m_displayOptionsChannel.isOpen())
 		m_displayOptionsChannel.setAccess(m_displayOptionsAttendee, false);
 	m_displayOptionsAttendee = CONST_ATTENDEE_ID_HOST;
 	m_hasSentHostCursor = false;
 	(void)setHostCursorHidden(false);
+	if (!resetSessionDisplay)
+		return;
 	(void)setWallpaperHidden(false);
 	if (m_modernCapture)
 	{
+		m_legacyViewerMode = false;
+		applyModernColorDepth(DEFAULT_HOST_COLOR_DEPTH);
 		if (setDisplayQualityMode(RDSDisplayQualityMode::Crisp) != S_OK)
 			restoreWindowAnimations();
 	}
@@ -1765,7 +1866,7 @@ HRESULT RDSSharingProbe::setHostCursorHidden(bool hidden)
 		{
 			mirrorStarted = m_cursorOverlay->startMirror(arrowImage);
 		}
-		const HCURSOR baseBlank = CreateHostTransparentCursor();
+		const HCURSOR baseBlank = CreateHostTransparentCursor(m_modernCapture);
 		if (baseBlank == nullptr)
 		{
 			if (m_cursorOverlay)
@@ -1828,10 +1929,53 @@ HRESULT RDSSharingProbe::applyCaptureInterval(long intervalMs)
 	m_capturePacingLastHr = result;
 	if (result == S_OK)
 		m_captureIntervalMs = intervalMs;
-	else if (m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS || result == S_FALSE
+	else if (!m_modernCapture || result == S_FALSE
 		|| IsCapturePacingUnsupportedResult(result) || result == E_ACCESSDENIED)
 		m_capturePacingSupported = false;
 	return result;
+}
+
+void RDSSharingProbe::applyModernColorDepth(long bitsPerPixel)
+{
+	if (!m_modernCapture || !m_isOpen || !m_session)
+		return;
+	if (m_actualColorDepth == bitsPerPixel)
+		return;
+	// On Win10/11 RDPSession, put_ColorDepth() returns S_FALSE (0x1, SUCCEEDED) and applies
+	// cleanly post-Open without triggering a legacy mirror-driver black flash.
+	if (SUCCEEDED(m_session->put_ColorDepth(bitsPerPixel)))
+	{
+		long currentDepth = 0;
+		if (SUCCEEDED(m_session->get_ColorDepth(&currentDepth)) && currentDepth > 0)
+			m_actualColorDepth = currentDepth;
+		else
+			m_actualColorDepth = bitsPerPixel;
+	}
+}
+
+void RDSSharingProbe::setLegacyViewerMode(bool legacy)
+{
+	if (!m_modernCapture || m_legacyViewerMode == legacy)
+		return;
+	m_legacyViewerMode = legacy;
+	if (m_isOpen && m_session)
+	{
+		if (legacy)
+		{
+			(void)setDisplayQualityMode(RDSDisplayQualityMode::Fast);
+		}
+		else
+		{
+			applyModernColorDepth(DEFAULT_HOST_COLOR_DEPTH);
+			if (setDisplayQualityMode(RDSDisplayQualityMode::Crisp) != S_OK)
+				restoreWindowAnimations();
+		}
+	}
+}
+
+bool RDSSharingProbe::isLegacyViewerMode() const
+{
+	return m_legacyViewerMode;
 }
 
 HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
@@ -1840,29 +1984,52 @@ HRESULT RDSSharingProbe::setDisplayQualityMode(RDSDisplayQualityMode mode)
 	{
 		if (m_modernCapture)
 		{
-			const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode, true).baseMs);
+			const long targetDepth = (m_legacyViewerMode && mode != RDSDisplayQualityMode::Crisp)
+				? LEGACY_HOST_COLOR_DEPTH
+				: DEFAULT_HOST_COLOR_DEPTH;
+			applyModernColorDepth(targetDepth);
+			const long baseIntervalMs = (m_legacyViewerMode && mode == RDSDisplayQualityMode::Fast)
+				? LEGACY_VIEWER_BASE_INTERVAL_MS
+				: PacingProfileForMode(mode, true).baseMs;
+			const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, baseIntervalMs);
 			if (intervalMs != m_captureIntervalMs)
 			{
 				const HRESULT result = applyCaptureInterval(intervalMs);
 				if (result != S_OK)
 					return result;
 			}
-			if (mode == RDSDisplayQualityMode::Fast)
+			if (mode == RDSDisplayQualityMode::Fast
+				|| (m_legacyViewerMode && mode == RDSDisplayQualityMode::Balanced))
+			{
 				suppressWindowAnimations();
+			}
 			else
+			{
 				restoreWindowAnimations();
+			}
 		}
 		else
 		{
-			// On legacy Win7/8, NEVER call put_ColorDepth() after Open() and NEVER toggle
-			// SystemParametersInfoW repeatedly on quality cycling (keeps zero screen flicker).
-			// Keep the pre-Open color depth fixed, apply lightweight animation suppression once,
-			// and let ServerSessionController adjust KCP queue tightness per quality mode.
-			if (!m_animationsSuppressed)
+			// On legacy Win7/8, NEVER call put_ColorDepth() after Open(). On Win7, keep
+			// lightweight animation suppression fixed once to avoid Aero/Basic flicker; on Win8/8.1
+			// (always-on DWM), toggle animations cleanly per mode while adjusting capture pacing.
+			if (IsWindows8OrGreater() != FALSE)
+			{
+				if (mode == RDSDisplayQualityMode::Fast)
+					suppressWindowAnimations();
+				else
+					restoreWindowAnimations();
+			}
+			else if (!m_animationsSuppressed)
+			{
 				suppressWindowAnimations();
+			}
 			if (m_capturePacingSupported)
 			{
-				const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, PacingProfileForMode(mode, false).baseMs);
+				const long baseMs = (IsWindows8OrGreater() != FALSE && mode != RDSDisplayQualityMode::Fast)
+					? WIN8_CAPTURE_INTERVAL_MS
+					: PacingProfileForMode(mode, false).baseMs;
+				const long intervalMs = (std::max)(m_minimumCaptureIntervalMs, baseMs);
 				if (intervalMs != m_captureIntervalMs)
 					(void)applyCaptureInterval(intervalMs);
 			}
@@ -2028,6 +2195,7 @@ void RDSSharingProbe::close()
 		m_session->Close();
 	m_isOpen = false;
 	m_modernCapture = false;
+	m_legacyViewerMode = false;
 	m_qualityMode = RDSDisplayQualityMode::Crisp;
 	m_actualColorDepth = DEFAULT_HOST_COLOR_DEPTH;
 	m_animationsSuppressed = false;
@@ -2054,16 +2222,66 @@ HRESULT RDSSharingProbe::updateCapturePacing(std::uint64_t queuedMilliseconds)
 	if (!m_isOpen || !m_capturePacingSupported)
 		return S_FALSE;
 	const bool crisp = m_qualityMode == RDSDisplayQualityMode::Crisp;
-	const bool legacyCapture = !m_modernCapture || m_minimumCaptureIntervalMs == LEGACY_CAPTURE_INTERVAL_MS;
-	const auto profile = PacingProfileForMode(
-		legacyCapture && crisp ? RDSDisplayQualityMode::Balanced : m_qualityMode,
+	const bool legacyCapture = !m_modernCapture && m_minimumCaptureIntervalMs >= LEGACY_CAPTURE_INTERVAL_MS;
+	const bool win8Capture = !m_modernCapture && !legacyCapture;
+	RDSCapturePacingProfile profile = PacingProfileForMode(
+		(legacyCapture || m_legacyViewerMode) && crisp ? RDSDisplayQualityMode::Balanced : m_qualityMode,
 		!legacyCapture);
-	const bool fastCapture = crisp && !legacyCapture;
-	const std::uint64_t moderateThreshold = fastCapture ? 220U : 110U;
-	const std::uint64_t heavyThreshold = fastCapture ? 380U : 240U;
-	const std::uint64_t severeThreshold = fastCapture ? 580U : 420U;
+	if (m_modernCapture && m_legacyViewerMode && m_qualityMode == RDSDisplayQualityMode::Fast)
+	{
+		// True pre-Open 16bpp legacy-viewer mode (Win7 on Win10/11 host): allow up to 50 Hz (20 ms)
+		// for crisp typing/cursor/web scrolling, stepping smoothly to match actual wire drain rate
+		// via end-to-end RDP backlog feedback so full-screen video cannot pile stale frames inside
+		// rdpsharercom.dll and cause multi-second echo lag or horizontal band tearing.
+		profile = {LEGACY_VIEWER_BASE_INTERVAL_MS, 33, 60, 100};
+	}
+	else if (win8Capture && crisp)
+	{
+		profile = {WIN8_CAPTURE_INTERVAL_MS, 24, 38, 60};
+	}
+	const bool fastCapture = crisp && m_modernCapture && !m_legacyViewerMode;
+	std::uint64_t moderateThreshold = 110U;
+	std::uint64_t heavyThreshold = 240U;
+	std::uint64_t severeThreshold = 420U;
+	if (m_modernCapture && m_legacyViewerMode)
+	{
+		if (m_qualityMode == RDSDisplayQualityMode::Fast)
+		{
+			moderateThreshold = 50U;
+			heavyThreshold = 120U;
+			severeThreshold = 240U;
+		}
+		else
+		{
+			moderateThreshold = 60U;
+			heavyThreshold = 150U;
+			severeThreshold = 300U;
+		}
+	}
+	else if (fastCapture)
+	{
+		moderateThreshold = 120U;
+		heavyThreshold = 240U;
+		severeThreshold = 400U;
+	}
 	long interval = profile.baseMs;
-	if (queuedMilliseconds >= severeThreshold)
+	if (m_modernCapture && m_legacyViewerMode)
+	{
+		const bool legacyFast = m_qualityMode == RDSDisplayQualityMode::Fast;
+		if (queuedMilliseconds >= 1300U)
+			interval = (std::max)(profile.severeMs, legacyFast ? 270L : 210L);
+		else if (queuedMilliseconds >= 800U)
+			interval = (std::max)(profile.severeMs, legacyFast ? 210L : 145L);
+		else if (queuedMilliseconds >= 450U)
+			interval = (std::max)(profile.severeMs, legacyFast ? 150L : 110L);
+		else if (queuedMilliseconds >= severeThreshold)
+			interval = profile.severeMs;
+		else if (queuedMilliseconds >= heavyThreshold)
+			interval = profile.heavyMs;
+		else if (queuedMilliseconds >= moderateThreshold)
+			interval = profile.moderateMs;
+	}
+	else if (queuedMilliseconds >= severeThreshold)
 		interval = profile.severeMs;
 	else if (queuedMilliseconds >= heavyThreshold)
 		interval = profile.heavyMs;

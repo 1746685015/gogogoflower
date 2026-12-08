@@ -95,6 +95,8 @@ public:
 	std::uint64_t paintFrameCount() const;
 	bool hasPaintCounter() const;
 	bool isHardwareModeEnabled() const;
+	bool supportsGfxDecoding() const;
+	bool supportsAvcDecoding() const;
 	bool isSmartSizingActive() const;
 	ULONG appliedZoomLevel() const;
 	bool isViewportSmallerThanDesktop() const;
@@ -126,6 +128,7 @@ private:
 	bool m_isConnected;
 	bool m_smartSizingEnabled;
 	bool m_innerHardwareModeApplied = false;
+	bool m_innerLegacySettingsApplied = false;
 	bool m_wheelCoalescingEnabled = false;
 	UINT m_wheelCoalesceMs = 45U;
 	bool m_avoidSmallUpscale = false;

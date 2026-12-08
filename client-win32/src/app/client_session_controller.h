@@ -198,6 +198,8 @@ private:
 	long m_hostColorDepth = 32;
 	bool m_hostAnimationsSuppressed = false;
 	bool m_hostMirrorCursorSupported = false;
+	bool m_viewerCapabilitySent = false;
+	long m_lastRequestedColorDepth = 0;
 	bool m_hasHostControlPolicy = false;
 	bool m_hostRequiresControlApproval = false;
 	bool m_hostControlOccupied = false;

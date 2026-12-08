@@ -41,7 +41,7 @@ public:
 
 	HRESULT init();
 	HRESULT checkTransportStreamSupport() const;
-	HRESULT open();
+	HRESULT open(bool preferLegacyColorDepth = false);
 	HRESULT createInvitation(std::wstring *connectionString);
 	HRESULT createInvitation(
 		const std::wstring &groupName,
@@ -78,7 +78,7 @@ public:
 	void disableAudio();
 	const std::wstring &legacyOpenAudit() const { return m_legacyOpenAudit; }
 	void onControlEnded();
-	void resetDisplayOptionsAttendee();
+	void resetDisplayOptionsAttendee(bool resetSessionDisplay = true);
 	HRESULT setWallpaperHidden(bool hidden);
 	bool isWallpaperHidden() const;
 	HRESULT setHostCursorHidden(bool hidden);
@@ -86,6 +86,8 @@ public:
 	bool supportsCaptureExcludedCursor() const;
 	HRESULT setDisplayQualityMode(RDSDisplayQualityMode mode);
 	RDSDisplayQualityMode displayQualityMode() const;
+	void setLegacyViewerMode(bool legacy);
+	bool isLegacyViewerMode() const;
 	RDSDisplayTelemetryMessage buildHostDisplayStatus() const;
 	HRESULT lastCapturePacingResult() const;
 	HRESULT updateCapturePacing(std::uint64_t queuedMilliseconds);
@@ -103,11 +105,13 @@ private:
 		CTRL_LEVEL controlLevel, bool updateChannelAccess, int *changedAttendees);
 
 	HRESULT applyCaptureInterval(long intervalMs);
+	void applyModernColorDepth(long bitsPerPixel);
 
 	Microsoft::WRL::ComPtr<IRDPSRAPISharingSession> m_session;
 	std::wstring m_sharedDisplayDevice;
 	bool m_isOpen;
 	bool m_modernCapture;
+	bool m_legacyViewerMode = false;
 	RDSDisplayQualityMode m_qualityMode;
 	long m_actualColorDepth = 32;
 	bool m_animationsSuppressed = false;

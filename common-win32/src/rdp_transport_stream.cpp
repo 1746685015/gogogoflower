@@ -34,9 +34,15 @@ namespace
 constexpr long MAXIMUM_BUFFER_BYTES = 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_BYTES = 2 * 1024 * 1024;
 constexpr std::size_t MAXIMUM_QUEUED_REQUESTS = 32;
-constexpr std::size_t KCP_WRITE_CHUNK_BYTES = 32 * 1024;
+// Direct COM RDP sharing (Win10/11) can split one full-screen bitmap/AVC frame into 40-100+
+// small WriteBuffer calls; under multi-viewer load or high-loss KCP backpressure, keep
+// outbound write headroom bounded yet large enough to avoid spurious ERROR_BUFFER_OVERFLOW
+// drops while capture pacing drains pendingWriteBytes().
+constexpr std::size_t MAXIMUM_QUEUED_WRITE_BYTES = 8 * 1024 * 1024;
+constexpr std::size_t MAXIMUM_QUEUED_WRITE_REQUESTS = 256;
+constexpr std::size_t KCP_WRITE_CHUNK_BYTES = 16 * 1024;
 constexpr auto KCP_RETRY_INTERVAL = std::chrono::milliseconds(1);
-constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(32);
+constexpr auto KCP_WRITE_TIMEOUT = std::chrono::seconds(60);
 constexpr auto KCP_READ_POLL_INTERVAL = std::chrono::milliseconds(2);
 constexpr long MAXIMUM_DIRECT_TPKT_PREFIX_SCAN = 64;
 
@@ -390,8 +396,8 @@ HRESULT RDSRdpTransportStream::WriteBuffer(IRDPSRAPITransportStreamBuffer *buffe
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (!m_open || request.streamGeneration != m_streamGeneration)
 			return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
-		if (m_pendingWrites.size() >= MAXIMUM_QUEUED_REQUESTS
-			|| request.data.size() > MAXIMUM_QUEUED_BYTES - m_pendingWriteBytes)
+		if (m_pendingWrites.size() >= MAXIMUM_QUEUED_WRITE_REQUESTS
+			|| request.data.size() > MAXIMUM_QUEUED_WRITE_BYTES - m_pendingWriteBytes)
 		{
 			return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
 		}
@@ -496,6 +502,12 @@ std::uint64_t RDSRdpTransportStream::bytesSent() const
 std::uint64_t RDSRdpTransportStream::bytesReceived() const
 {
 	return m_bytesReceived.load();
+}
+
+std::size_t RDSRdpTransportStream::pendingWriteBytes() const
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_pendingWriteBytes;
 }
 
 void RDSRdpTransportStream::abort(HRESULT result)

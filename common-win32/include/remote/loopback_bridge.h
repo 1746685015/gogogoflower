@@ -36,6 +36,7 @@ public:
 	HRESULT result() const;
 	std::uint64_t currentSendBlockedMilliseconds() const;
 	std::uint64_t peakSendBlockedMilliseconds() const;
+	std::uint64_t currentWriteStalledMilliseconds() const;
 
 private:
 	class RDSLoopbackBridgeData;

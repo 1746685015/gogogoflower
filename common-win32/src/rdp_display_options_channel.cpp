@@ -25,6 +25,7 @@ constexpr std::wstring_view TELEMETRY_PROBE_PREFIX = L"3P";
 constexpr std::wstring_view TELEMETRY_REPLY_PREFIX = L"3A";
 constexpr std::wstring_view TELEMETRY_FOLDER_PREFIX = L"3F";
 constexpr std::wstring_view TELEMETRY_CONTROL_POLICY_PREFIX = L"3C";
+constexpr std::wstring_view TELEMETRY_SHARED_DISPLAY_PREFIX = L"3M";
 constexpr std::size_t MAXIMUM_BATCH_UNITS = CONST_MAX_CHANNEL_MESSAGE_SIZE / sizeof(wchar_t);
 constexpr std::size_t MAXIMUM_TELEMETRY_TEXT_UNITS = 96U;
 
@@ -202,6 +203,15 @@ bool EncodeDisplayOptionMessage(RDSDisplayOptionOperation operation, std::wstrin
 	case RDSDisplayOptionOperation::HostCursorCrossDisplayOption:
 		*encoded = L"1CA";
 		return true;
+	case RDSDisplayOptionOperation::ViewerLegacyDisplayOption:
+		*encoded = L"1V0";
+		return true;
+	case RDSDisplayOptionOperation::ViewerModernDisplayOption:
+		*encoded = L"1V1";
+		return true;
+	case RDSDisplayOptionOperation::CycleSharedDisplayOption:
+		*encoded = L"1M0";
+		return true;
 	default:
 		return false;
 	}
@@ -306,6 +316,21 @@ bool DecodeDisplayOptionMessage(std::wstring_view encoded, RDSDisplayOptionOpera
 		*operation = RDSDisplayOptionOperation::HostCursorCrossDisplayOption;
 		return true;
 	}
+	if (encoded == L"1V0")
+	{
+		*operation = RDSDisplayOptionOperation::ViewerLegacyDisplayOption;
+		return true;
+	}
+	if (encoded == L"1V1")
+	{
+		*operation = RDSDisplayOptionOperation::ViewerModernDisplayOption;
+		return true;
+	}
+	if (encoded == L"1M0")
+	{
+		*operation = RDSDisplayOptionOperation::CycleSharedDisplayOption;
+		return true;
+	}
 	return false;
 }
 
@@ -386,6 +411,8 @@ bool EncodeDisplayTelemetryMessage(const RDSDisplayTelemetryMessage &message, st
 		if (message.sequence == 0)
 			return false;
 		*encoded = std::wstring(TELEMETRY_PROBE_PREFIX) + std::to_wstring(message.sequence);
+		if (message.clientLagMs > 0)
+			*encoded += L"," + std::to_wstring(message.clientLagMs);
 		return true;
 	case RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry:
 		if (message.sequence == 0)
@@ -404,6 +431,11 @@ bool EncodeDisplayTelemetryMessage(const RDSDisplayTelemetryMessage &message, st
 		*encoded = std::wstring(TELEMETRY_CONTROL_POLICY_PREFIX)
 			+ (message.requireControlApproval ? L"1," : L"0,")
 			+ (message.controlOccupied ? L"1" : L"0");
+		return true;
+	case RDSDisplayTelemetryOperation::SharedDisplayStatusDisplayTelemetry:
+		if (message.text.size() > MAXIMUM_TELEMETRY_TEXT_UNITS || !IsBatchText(message.text))
+			return false;
+		*encoded = std::wstring(TELEMETRY_SHARED_DISPLAY_PREFIX) + message.text;
 		return true;
 	default:
 		return false;
@@ -464,8 +496,20 @@ bool DecodeDisplayTelemetryMessage(std::wstring_view encoded, RDSDisplayTelemetr
 	}
 	if (encoded.substr(0, TELEMETRY_PROBE_PREFIX.size()) == TELEMETRY_PROBE_PREFIX)
 	{
-		if (!ReadBatchNumber(encoded.substr(TELEMETRY_PROBE_PREFIX.size()), &parsed.sequence))
+		std::wstring_view rest = encoded.substr(TELEMETRY_PROBE_PREFIX.size());
+		std::wstring_view f0;
+		if (!nextField(rest, &f0) || !ReadBatchNumber(f0, &parsed.sequence))
 			return false;
+		if (!rest.empty())
+		{
+			std::wstring_view f1;
+			if (!nextField(rest, &f1) || !rest.empty()
+				|| !ReadUnsignedNumber(f1, &parsed.clientLagMs)
+				|| parsed.clientLagMs > 60000ULL)
+			{
+				return false;
+			}
+		}
 		parsed.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
 		*message = std::move(parsed);
 		return true;
@@ -513,6 +557,16 @@ bool DecodeDisplayTelemetryMessage(std::wstring_view encoded, RDSDisplayTelemetr
 		parsed.operation = RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry;
 		parsed.requireControlApproval = approval != 0;
 		parsed.controlOccupied = occupied != 0;
+		*message = std::move(parsed);
+		return true;
+	}
+	if (encoded.substr(0, TELEMETRY_SHARED_DISPLAY_PREFIX.size()) == TELEMETRY_SHARED_DISPLAY_PREFIX)
+	{
+		const std::wstring_view display = encoded.substr(TELEMETRY_SHARED_DISPLAY_PREFIX.size());
+		if (display.size() > MAXIMUM_TELEMETRY_TEXT_UNITS || !IsBatchText(display))
+			return false;
+		parsed.operation = RDSDisplayTelemetryOperation::SharedDisplayStatusDisplayTelemetry;
+		parsed.text.assign(display);
 		*message = std::move(parsed);
 		return true;
 	}

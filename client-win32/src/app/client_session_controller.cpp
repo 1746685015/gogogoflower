@@ -1344,8 +1344,12 @@ HRESULT RDSClientSessionController::updateControlLease(
 			|| bridgeBlockedMs >= 100ULL;
 	}
 	const bool legacyHost = m_hasHostDisplayStatus && !m_hostModernCapture;
-	const bool coalesceWheel = legacyHost || congested;
-	const UINT wheelWindowMs = legacyHost ? (congested ? 230U : 150U) : 45U;
+	const bool legacyViewerFallback = m_hasHostDisplayStatus && m_hostModernCapture
+		&& !m_viewer.supportsGfxDecoding();
+	const bool coalesceWheel = legacyHost || legacyViewerFallback || congested;
+	const UINT wheelWindowMs = legacyHost
+		? (congested ? 230U : 150U)
+		: (legacyViewerFallback ? (congested ? 120U : 50U) : 45U);
 	m_viewer.setWheelCoalescing(coalesceWheel, wheelWindowMs);
 	if (m_terminalState == RDSTerminalState::RequestingTerminalState
 		&& m_activeTerminalTaskId != 0
@@ -1847,10 +1851,17 @@ std::wstring RDSClientSessionController::buildHostDisplaySummary() const
 	std::wstring summary;
 	if (m_hasHostDisplayStatus)
 	{
-		summary = m_hostModernCapture ? L"Win10/11 " : L"Win7/旧系统 ";
-		summary += std::to_wstring(m_hostColorDepth) + L"位色";
+		const bool viewerSupportsGfx = m_viewer.supportsGfxDecoding();
+		const bool viewerSupportsAvc = m_viewer.supportsAvcDecoding();
+		const long effectiveDepth = (m_hostModernCapture && viewerSupportsGfx)
+			? 32
+			: ((m_hostModernCapture && !viewerSupportsGfx && m_viewer.colorDepth() > 0)
+				? (std::min)(m_hostColorDepth, m_viewer.colorDepth())
+				: m_hostColorDepth);
+		summary = m_hostModernCapture ? L"Win10/11 " : L"Win7/8 ";
+		summary += std::to_wstring(effectiveDepth) + L"位色";
 		if (m_hostModernCapture)
-			summary += L" AVC";
+			summary += viewerSupportsAvc ? L" AVC" : (viewerSupportsGfx ? L" GFX" : L" 位图回退");
 		summary += m_hostAnimationsSuppressed ? L" · 已关动画" : L" · 保留动画";
 		summary += m_hostPacingSupported ? L" · 支持动态限速" : L" · 不支持采集限速";
 	}
@@ -1891,6 +1902,17 @@ void RDSClientSessionController::pollLatencyProbe(std::chrono::steady_clock::tim
 	RDSDisplayTelemetryMessage probe;
 	probe.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
 	probe.sequence = m_nextLatencyProbeSeq++;
+	if (m_channelProbeTimedOut)
+	{
+		probe.clientLagMs = static_cast<std::uint64_t>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(CHANNEL_PROBE_TIMEOUT).count());
+	}
+	else if (m_measuredChannelRttMs > 0
+		&& m_lastProbeReplyAt != std::chrono::steady_clock::time_point{}
+		&& (now - m_lastProbeReplyAt) <= std::chrono::seconds(5))
+	{
+		probe.clientLagMs = static_cast<std::uint64_t>(m_measuredChannelRttMs);
+	}
 	if (SUCCEEDED(m_viewer.sendDisplayTelemetry(probe)))
 	{
 		m_pendingProbeSeq = probe.sequence;
@@ -1924,14 +1946,14 @@ void RDSClientSessionController::updateWeakNetworkStatus(std::chrono::steady_clo
 	const int recentRtt = now - m_lastProbeReplyAt < 2 * CHANNEL_PROBE_INTERVAL
 		? counters.channelRttMilliseconds : -1;
 	const int lagMs = (std::max)(recentRtt, counters.channelProbeWaitMilliseconds);
-	const bool severeNow = (rttMs >= 240) || (lossPct >= 6.0) || (lagMs >= 1000) || counters.channelProbeTimedOut;
+	const bool severeNow = (rttMs >= 240) || (lossPct >= 8.0) || (lagMs >= 1000) || counters.channelProbeTimedOut;
 	if (severeNow)
 		++m_severeNetworkStreak;
 	else
 		m_severeNetworkStreak = 0;
 
 	// Connection Details shows probe results without resizing the RDP viewport.
-	if (m_severeNetworkStreak < 3U || m_weakNetworkAutoDowngraded
+	if (m_severeNetworkStreak < 4U || m_weakNetworkAutoDowngraded
 		|| m_displayQualityPending || m_displayQualityLevel <= 16)
 		return;
 	const RDSDisplayOptionOperation operation = m_displayQualityLevel >= 32
@@ -2118,8 +2140,9 @@ bool RDSClientSessionController::supportsApplicationAction(
 		|| action == RDSApplicationAction::CycleScaleModeApplicationAction)
 		return !m_terminalOnlySession && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::CycleColorDepthApplicationAction
-		|| action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction)
-		return !m_terminalOnlySession && m_displayOptionsChannelReady && m_transportReadiness.isStreaming();
+		|| action == RDSApplicationAction::ToggleRemoteWallpaperApplicationAction
+		|| action == RDSApplicationAction::CycleSharedDisplayApplicationAction)
+		return !m_terminalOnlySession && !m_fileOnlySession && m_displayOptionsChannelReady && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::ToggleRemoteAudioApplicationAction)
 		return !m_terminalOnlySession && !m_fileOnlySession && m_audioChannelReady && m_transportReadiness.isStreaming();
 	if (action == RDSApplicationAction::SubmitRdpBatchApplicationAction)
@@ -2161,6 +2184,8 @@ void RDSClientSessionController::resetDisplayOptionState()
 	m_hostColorDepth = 32;
 	m_hostAnimationsSuppressed = false;
 	m_hostMirrorCursorSupported = false;
+	m_viewerCapabilitySent = false;
+	m_lastRequestedColorDepth = 0;
 	m_hasHostControlPolicy = false;
 	m_hostRequiresControlApproval = false;
 	m_hostControlOccupied = false;
@@ -2305,19 +2330,49 @@ void RDSClientSessionController::receiveDisplayTelemetry(long sender, RDSDisplay
 		m_hostColorDepth = message.colorDepth;
 		m_hostAnimationsSuppressed = message.animationsSuppressed;
 		m_hostMirrorCursorSupported = message.mirrorCursorSupported;
-		// Both 16bpp (~70 ms) and 24bpp (~23 ms) incur heavy CPU GDI StretchBlt penalties vs 1:1 BitBlt
-		// (~4.1 ms / ~1.7 ms) on Win10/11 viewers; skip tiny 101%-115% upscale on legacy hosts.
-		m_viewer.setAvoidSmallUpscale(!m_hostModernCapture && m_hostColorDepth <= 24);
+		const bool viewerSupportsGfx = m_viewer.supportsGfxDecoding();
+		const bool legacyBitmapPair = !m_hostModernCapture || !viewerSupportsGfx;
+		// Tell Win10/11 hosts whether this viewer can decode RDP8+ GFX/AVC. Legacy Win7 viewers
+		// (mstscax 7.0/7.1) fall back to bitmap tiles where pre-Open 16bpp + tuned pacing are needed;
+		// Win8/8.1/10/11 viewers negotiate GPU RDPGFX/AVC cleanly.
+		if (m_hostModernCapture && !m_viewerCapabilitySent)
+		{
+			const RDSDisplayOptionOperation capOp = viewerSupportsGfx
+				? RDSDisplayOptionOperation::ViewerModernDisplayOption
+				: RDSDisplayOptionOperation::ViewerLegacyDisplayOption;
+			if (SUCCEEDED(m_viewer.sendDisplayOption(capOp)))
+				m_viewerCapabilitySent = true;
+		}
 		if (!m_displayQualityPending)
 		{
 			m_displayQualityLevel = message.qualityMode == 0 ? 16
 				: (message.qualityMode == 1 ? 24 : 32);
 		}
-		if (!m_hostModernCapture && (m_hostColorDepth == 16 || m_hostColorDepth == 24 || m_hostColorDepth == 32)
-			&& m_viewer.colorDepth() != m_hostColorDepth)
+		long desiredViewerDepth = m_hostColorDepth;
+		if (m_hostModernCapture && !viewerSupportsGfx && m_lastRequestedColorDepth == 0 && desiredViewerDepth > 16)
+			desiredViewerDepth = 16;
+		if (legacyBitmapPair
+			&& (desiredViewerDepth == 16 || desiredViewerDepth == 24 || desiredViewerDepth == 32)
+			&& m_viewer.colorDepth() != desiredViewerDepth
+			&& m_lastRequestedColorDepth != desiredViewerDepth)
 		{
-			(void)m_viewer.requestColorDepth(m_hostColorDepth);
+			m_lastRequestedColorDepth = desiredViewerDepth;
+			(void)m_viewer.requestColorDepth(desiredViewerDepth);
 		}
+		else if (m_hostModernCapture && viewerSupportsGfx && m_viewer.colorDepth() != 32
+			&& m_lastRequestedColorDepth != 32)
+		{
+			m_lastRequestedColorDepth = 32;
+			(void)m_viewer.requestColorDepth(32);
+		}
+		const long effectiveDepth = (m_hostModernCapture && viewerSupportsGfx)
+			? 32
+			: ((m_hostModernCapture && !viewerSupportsGfx && m_viewer.colorDepth() > 0)
+				? (std::min)(m_hostColorDepth, m_viewer.colorDepth())
+				: m_hostColorDepth);
+		// Both 16bpp (~70 ms) and 24bpp (~23 ms) incur heavy CPU GDI StretchBlt penalties vs 1:1 BitBlt
+		// (~4.1 ms / ~1.7 ms); skip tiny 101%-115% upscale on legacy bitmap sessions.
+		m_viewer.setAvoidSmallUpscale(legacyBitmapPair && effectiveDepth <= 24);
 		if (mirrorChanged && m_controlGranted)
 			syncHostCursorVisibility(true);
 		notifyViewerOptionsState();
@@ -2344,6 +2399,15 @@ void RDSClientSessionController::receiveDisplayTelemetry(long sender, RDSDisplay
 	if (message.operation == RDSDisplayTelemetryOperation::ReceiveFolderDisplayTelemetry)
 	{
 		m_remoteReceiveFolder = std::move(message.text);
+		notifyViewerOptionsState();
+		return;
+	}
+	if (message.operation == RDSDisplayTelemetryOperation::SharedDisplayStatusDisplayTelemetry)
+	{
+		const std::wstring banner = L"当前共享屏幕：" + message.text;
+		setFlashBanner(RDSBannerTone::BlueBannerTone, banner, std::chrono::seconds(4));
+		m_viewer.resize(0, 0);
+		m_whiteboard.syncToSurface();
 		notifyViewerOptionsState();
 		return;
 	}
@@ -2683,6 +2747,23 @@ HRESULT RDSClientSessionController::performApplicationAction(
 		|| action == RDSApplicationAction::ClearWhiteboardApplicationAction)
 	{
 		return performWhiteboardAction(action, status);
+	}
+	if (action == RDSApplicationAction::CycleSharedDisplayApplicationAction)
+	{
+		if (!supportsApplicationAction(action))
+			return E_ACCESSDENIED;
+		const HRESULT result = m_viewer.sendDisplayOption(RDSDisplayOptionOperation::CycleSharedDisplayOption);
+		if (SUCCEEDED(result))
+		{
+			*status = L"已请求被控端切换共享显示器（将在单屏与全部显示器之间循环）。";
+			setFlashBanner(RDSBannerTone::BlueBannerTone, L"正在切换被控端共享显示器…", std::chrono::seconds(2));
+		}
+		else
+		{
+			*status = L"发送切屏请求失败，请确认两端已更新至支持远程切屏的版本。";
+		}
+		notifyViewerOptionsState();
+		return result;
 	}
 	if (action == RDSApplicationAction::CycleColorDepthApplicationAction)
 	{

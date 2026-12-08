@@ -58,7 +58,10 @@ bool CheckDisplayOptionsProtocol()
 		RDSDisplayOptionOperation::WallpaperFailedDisplayOption,
 		RDSDisplayOptionOperation::QualityFastDisplayOption,
 		RDSDisplayOptionOperation::QualityBalancedDisplayOption,
-		RDSDisplayOptionOperation::QualityCrispDisplayOption})
+		RDSDisplayOptionOperation::QualityCrispDisplayOption,
+		RDSDisplayOptionOperation::ViewerLegacyDisplayOption,
+		RDSDisplayOptionOperation::ViewerModernDisplayOption,
+		RDSDisplayOptionOperation::CycleSharedDisplayOption})
 	{
 		if (!EncodeDisplayOptionMessage(op, &encoded)
 			|| !DecodeDisplayOptionMessage(encoded, &decoded)
@@ -127,9 +130,21 @@ bool CheckDisplayTelemetryProtocol()
 	probe.operation = RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry;
 	probe.sequence = 42;
 	if (!EncodeDisplayTelemetryMessage(probe, &encoded)
+		|| encoded != L"3P42"
 		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
 		|| decoded.operation != probe.operation
-		|| decoded.sequence != 42)
+		|| decoded.sequence != 42
+		|| decoded.clientLagMs != 0)
+	{
+		return false;
+	}
+	probe.clientLagMs = 1180;
+	if (!EncodeDisplayTelemetryMessage(probe, &encoded)
+		|| encoded != L"3P42,1180"
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != probe.operation
+		|| decoded.sequence != 42
+		|| decoded.clientLagMs != 1180)
 	{
 		return false;
 	}
@@ -160,6 +175,17 @@ bool CheckDisplayTelemetryProtocol()
 		return false;
 	}
 
+	RDSDisplayTelemetryMessage sharedDisplay;
+	sharedDisplay.operation = RDSDisplayTelemetryOperation::SharedDisplayStatusDisplayTelemetry;
+	sharedDisplay.text = L"显示器 1（主屏） 1920x1080";
+	if (!EncodeDisplayTelemetryMessage(sharedDisplay, &encoded)
+		|| !DecodeDisplayTelemetryMessage(encoded, &decoded)
+		|| decoded.operation != sharedDisplay.operation
+		|| decoded.text != sharedDisplay.text)
+	{
+		return false;
+	}
+
 	RDSDisplayTelemetryMessage policy;
 	policy.operation = RDSDisplayTelemetryOperation::ControlPolicyDisplayTelemetry;
 	policy.requireControlApproval = true;
@@ -185,7 +211,8 @@ bool CheckDisplayTelemetryProtocol()
 	}
 
 	for (const auto *invalid : {L"", L"3", L"3S", L"3S0,0,16,1,0", L"3S0,0,99,1,0,0",
-		L"3P0", L"3A0,10,20", L"3A1,10", L"3F", L"3Fbad\nfolder",
+		L"3P0", L"3P42,", L"3P42,abc", L"3P42,10,20", L"3P42,99999",
+		L"3A0,10,20", L"3A1,10", L"3F", L"3Fbad\nfolder",
 		L"3C", L"3C1", L"3C2,0", L"3C0,1,0"})
 	{
 		if (DecodeDisplayTelemetryMessage(invalid, &decoded))

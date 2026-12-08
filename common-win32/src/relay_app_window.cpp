@@ -1114,6 +1114,7 @@ LRESULT RDSRelayAppWindow::handleMessage(
 		else if (command == QUICK_DISPLAY_CONTROL_ID)
 		{
 			performApplicationAction(RDSApplicationAction::CycleSharedDisplayApplicationAction);
+			updateViewerOptionControls();
 			restoreViewerFocus();
 		}
 		else if (command == QUICK_TERMINAL_CONTROL_ID)
@@ -2835,7 +2836,12 @@ void RDSRelayAppWindow::updateWindowedBasketVisibility()
 	if (m_controlButton != nullptr)
 		ShowWindow(m_controlButton, showControl ? SW_SHOWNA : SW_HIDE);
 	if (m_quickDisplayButton != nullptr)
-		ShowWindow(m_quickDisplayButton, showSecondary ? SW_SHOWNA : SW_HIDE);
+	{
+		const bool displayAvailable = m_controller != nullptr
+			&& m_controller->supportsApplicationAction(RDSApplicationAction::CycleSharedDisplayApplicationAction);
+		ShowWindow(m_quickDisplayButton, (showSecondary && displayAvailable) ? SW_SHOWNA : SW_HIDE);
+		EnableWindow(m_quickDisplayButton, displayAvailable ? TRUE : FALSE);
+	}
 	if (m_detailsButton != nullptr)
 		ShowWindow(m_detailsButton, showSecondary ? SW_SHOWNA : SW_HIDE);
 	if (m_drawerButton != nullptr)
@@ -2926,6 +2932,16 @@ void RDSRelayAppWindow::updateViewerOptionControls()
 			SetWindowTextW(control, text);
 	};
 	const bool basketOpen = !isManagedViewer() || m_windowedBasketExpanded;
+	if (m_quickDisplayButton != nullptr)
+	{
+		const bool available = m_controller->supportsApplicationAction(
+			RDSApplicationAction::CycleSharedDisplayApplicationAction);
+		const bool wantVisible = isManagedViewer()
+			? (!m_fullscreen && m_viewerStreaming && basketOpen && available)
+			: (!m_fullscreen && !isTerminalOnlyWindow() && available);
+		ShowWindow(m_quickDisplayButton, wantVisible ? SW_SHOWNA : SW_HIDE);
+		EnableWindow(m_quickDisplayButton, available ? TRUE : FALSE);
+	}
 	if (m_qualityButton != nullptr)
 	{
 		const bool available = m_viewerStreaming

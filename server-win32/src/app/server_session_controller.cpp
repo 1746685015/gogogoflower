@@ -460,7 +460,9 @@ HRESULT RDSServerSessionController::initialize(HWND sessionHost)
 	return S_OK;
 }
 
-HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
+HRESULT RDSServerSessionController::ensureSharingOpen(
+	bool directRequested,
+	bool preferLegacyColorDepth)
 {
 	m_sharingIdleCloseDeadline = {};
 	const bool wasOpen = m_sharing.isOpen();
@@ -473,7 +475,7 @@ HRESULT RDSServerSessionController::ensureSharingOpen(bool directRequested)
 	}
 	if (SUCCEEDED(result) && !wasOpen)
 	{
-		result = m_sharing.open();
+		result = m_sharing.open(preferLegacyColorDepth);
 		if (SUCCEEDED(result))
 		{
 			const auto hostStatus = m_sharing.buildHostDisplayStatus();
@@ -770,18 +772,66 @@ void RDSServerSessionController::drainPendingAudio()
 	}
 }
 
+namespace
+{
+std::uint64_t ComputeParticipantSendQueueMs(
+	const remote::RDSKcpUdpSessionMetrics &metrics,
+	std::size_t streamPendingBytes,
+	std::uint64_t bridgeBlockedMs)
+{
+	std::uint64_t totalMs = metrics.estimatedSendQueueMilliseconds();
+	if (streamPendingBytes > 0U)
+	{
+		const std::uint64_t bw = metrics.kcp.estimatedBandwidthBytesPerSecond > 0ULL
+			? metrics.kcp.estimatedBandwidthBytesPerSecond
+			: 256ULL * 1024ULL;
+		totalMs += (static_cast<std::uint64_t>(streamPendingBytes) * 1000ULL + bw - 1ULL) / bw;
+	}
+	return (std::max)(totalMs, bridgeBlockedMs);
+}
+}
+
 void RDSServerSessionController::applyLegacyQueueTargets()
 {
 	if (!m_sharing.isOpen())
 		return;
 	const auto hostStatus = m_sharing.buildHostDisplayStatus();
-	if (hostStatus.modernCapture)
-		return;
+	const bool legacyBitmapPair = !hostStatus.modernCapture || m_sharing.isLegacyViewerMode();
 	const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
-	std::uint64_t controllerQueueMs = active == RDSDisplayQualityMode::Fast
-		? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
-	if (!m_audioAttendees.empty())
-		controllerQueueMs = (std::min<std::uint64_t>)(controllerQueueMs, 24ULL);
+	std::uint64_t controllerQueueMs = 40ULL;
+	if (!hostStatus.modernCapture)
+	{
+		if (hostStatus.pacingSupported)
+		{
+			// Windows 8/8.1 DXGI host with dynamic capture pacing.
+			controllerQueueMs = active == RDSDisplayQualityMode::Fast
+				? 32ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 60ULL);
+		}
+		else
+		{
+			// Windows 7 mirror-driver host without capture pacing: keep tight 24 ms backpressure
+			// so rdpencom coalesces stale scroll regions instead of building multi-second queues.
+			controllerQueueMs = active == RDSDisplayQualityMode::Fast
+				? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
+		}
+		if (!m_audioAttendees.empty())
+			controllerQueueMs = (std::min<std::uint64_t>)(controllerQueueMs, 24ULL);
+	}
+	else if (legacyBitmapPair)
+	{
+		// Win10/11 host serving a legacy Win7 bitmap viewer (true pre-Open 16bpp + capture pacing):
+		// give a 36 ms KCP unsent window so ~80-150 KB 16bpp frames drain smoothly without stalling
+		// RDSRdpTransportStream on every frame, while staying tight when audio is active.
+		controllerQueueMs = active == RDSDisplayQualityMode::Fast
+			? 36ULL : (active == RDSDisplayQualityMode::Balanced ? 48ULL : 65ULL);
+		if (!m_audioAttendees.empty())
+			controllerQueueMs = (std::min<std::uint64_t>)(controllerQueueMs, 24ULL);
+	}
+	else
+	{
+		controllerQueueMs = active == RDSDisplayQualityMode::Fast
+			? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 32ULL : 40ULL);
+	}
 	const bool hasController = m_controllerSessionId != RDSRelaySessionId{};
 	for (auto &entry : m_participants)
 	{
@@ -804,14 +854,25 @@ void RDSServerSessionController::receiveDisplayTelemetry(long sender, RDSDisplay
 	}
 	if (message.operation == RDSDisplayTelemetryOperation::LatencyProbeDisplayTelemetry)
 	{
+		participant->second.lastClientChannelLagMs = message.clientLagMs;
+		participant->second.lastClientLagAt = std::chrono::steady_clock::now();
+		participant->second.lowQueueSince = {};
 		RDSDisplayTelemetryMessage reply;
 		reply.operation = RDSDisplayTelemetryOperation::LatencyReplyDisplayTelemetry;
 		reply.sequence = message.sequence;
 		if (participant->second.kcpSession)
 		{
 			const auto metrics = participant->second.kcpSession->metrics();
-			reply.hostQueueMs = metrics.estimatedSendQueueMilliseconds();
+			const std::size_t streamPendingBytes = participant->second.stream
+				? participant->second.stream->pendingWriteBytes() : 0U;
+			const std::uint64_t bridgeBlockedMs = participant->second.bridge
+				? (std::max)(
+					participant->second.bridge->currentSendBlockedMilliseconds(),
+					participant->second.bridge->currentWriteStalledMilliseconds())
+				: 0ULL;
+			reply.hostQueueMs = ComputeParticipantSendQueueMs(metrics, streamPendingBytes, bridgeBlockedMs);
 			const std::uint64_t unsentBytes = static_cast<std::uint64_t>(metrics.pendingWriteBytes)
+				+ static_cast<std::uint64_t>(streamPendingBytes)
 				+ static_cast<std::uint64_t>((std::max)(0, metrics.kcp.queuedSendSegments))
 					* KCP_MAXIMUM_DATAGRAM_SIZE;
 			reply.hostPendingKb = (unsentBytes + 512ULL) / 1024ULL;
@@ -822,12 +883,61 @@ void RDSServerSessionController::receiveDisplayTelemetry(long sender, RDSDisplay
 	}
 }
 
+void RDSServerSessionController::syncLegacyViewerMode()
+{
+	if (!m_sharing.isOpen() || !m_sharing.buildHostDisplayStatus().modernCapture)
+		return;
+	bool anyKnown = false;
+	bool anyLegacy = false;
+	for (const auto &entry : m_participants)
+	{
+		if (entry.second.fileOnly || entry.second.terminalOnly || !entry.second.legacyViewer.has_value())
+			continue;
+		anyKnown = true;
+		if (*entry.second.legacyViewer)
+		{
+			anyLegacy = true;
+			break;
+		}
+	}
+	if (!anyKnown || m_sharing.isLegacyViewerMode() == anyLegacy)
+		return;
+	m_sharing.setLegacyViewerMode(anyLegacy);
+	applyLegacyQueueTargets();
+	const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
+	m_sharing.sendDisplayOption(active == RDSDisplayQualityMode::Fast
+		? RDSDisplayOptionOperation::QualityFastDisplayOption
+		: (active == RDSDisplayQualityMode::Crisp
+			? RDSDisplayOptionOperation::QualityCrispDisplayOption
+			: RDSDisplayOptionOperation::QualityBalancedDisplayOption));
+	sendHostDisplayStatus();
+}
+
 void RDSServerSessionController::receiveDisplayOption(long sender, RDSDisplayOptionOperation operation)
 {
 	const auto participant = m_participants.find(m_displayOptionsSessionId);
 	if (participant == m_participants.end() || !participant->second.readiness.isStreaming()
 		|| !m_sharing.isDisplayOptionsAttendee(sender))
 	{
+		return;
+	}
+	if (operation == RDSDisplayOptionOperation::ViewerLegacyDisplayOption
+		|| operation == RDSDisplayOptionOperation::ViewerModernDisplayOption)
+	{
+		participant->second.legacyViewer = (operation == RDSDisplayOptionOperation::ViewerLegacyDisplayOption);
+		syncLegacyViewerMode();
+		return;
+	}
+	if (operation == RDSDisplayOptionOperation::CycleSharedDisplayOption)
+	{
+		std::wstring display;
+		const HRESULT result = m_sharing.selectNextSharedDisplay(&display);
+		RDSDisplayTelemetryMessage reply;
+		reply.operation = RDSDisplayTelemetryOperation::SharedDisplayStatusDisplayTelemetry;
+		reply.text = SUCCEEDED(result) && !display.empty()
+			? display
+			: L"切换共享显示器失败（请检查被控端多屏状态）";
+		(void)m_sharing.sendDisplayTelemetry(reply);
 		return;
 	}
 	if (operation == RDSDisplayOptionOperation::HideWallpaperDisplayOption
@@ -1058,9 +1168,22 @@ HRESULT RDSServerSessionController::openParticipant(
 	HRESULT result = E_FAIL;
 	for (int attempt = 0; attempt < 2; ++attempt)
 	{
+		if (!hasOtherDesktopParticipant && m_sharing.isOpen() && !m_screenRecorder.isRecording())
+		{
+			const auto existingStatus = m_sharing.buildHostDisplayStatus();
+			// Win10/11 RDPSession locks its legacy bitmap color depth at Open(): recycle an idle
+			// sharing session if its pre-Open depth does not match the incoming backend (loopback
+			// Win7/8 clients need pre-Open 16bpp, while Direct COM Win10/11 clients open at 32bpp).
+			if (existingStatus.modernCapture && (loopback != (existingStatus.colorDepth <= 16)))
+			{
+				stopRemoteAudioCapture();
+				m_sharingIdleCloseDeadline = {};
+				m_sharing.close();
+			}
+		}
 		const bool reusedWarmSharing = m_sharing.isOpen() && !hasOtherDesktopParticipant;
 		*operation = L"Open Windows RDP Sharing";
-		result = ensureSharingOpen(!loopback);
+		result = ensureSharingOpen(!loopback, loopback);
 		if (FAILED(result))
 		{
 			if (attempt == 0 && reusedWarmSharing && !m_screenRecorder.isRecording()
@@ -1134,22 +1257,6 @@ HRESULT RDSServerSessionController::openParticipant(
 		participant.reportedKcpState = RDSKcpUdpSessionState::StoppedKcpUdpSessionState;
 		if (participant.kcpSession)
 		{
-			const auto hostStatus = m_sharing.buildHostDisplayStatus();
-			if (!hostStatus.modernCapture)
-			{
-				const RDSDisplayQualityMode active = m_sharing.displayQualityMode();
-				std::uint64_t baseQueueMs = active == RDSDisplayQualityMode::Fast
-					? 24ULL : (active == RDSDisplayQualityMode::Balanced ? 42ULL : 65ULL);
-				if (!m_audioAttendees.empty())
-					baseQueueMs = (std::min<std::uint64_t>)(baseQueueMs, 24ULL);
-				const std::uint64_t targetQueueMs = (m_controllerSessionId != RDSRelaySessionId{}
-					&& sessionId != m_controllerSessionId)
-					? (std::max<std::uint64_t>)(baseQueueMs, 50ULL) : baseQueueMs;
-				participant.kcpSession->setTargetUnsentQueueMilliseconds(targetQueueMs);
-			}
-		}
-		if (participant.kcpSession)
-		{
 			participant.stream = Microsoft::WRL::Make<RDSRdpTransportStream>(
 				participant.kcpSession.get());
 		}
@@ -1217,6 +1324,7 @@ HRESULT RDSServerSessionController::openParticipant(
 		if (SUCCEEDED(result))
 		{
 			m_participants.emplace(sessionId, std::move(participant));
+			applyLegacyQueueTargets();
 			return S_OK;
 		}
 		if (participant.bridge)
@@ -1845,10 +1953,21 @@ bool RDSServerSessionController::onParticipantDisconnected(
 		m_controllerSessionId = RDSRelaySessionId();
 		m_controlLeaseExpires = std::chrono::steady_clock::time_point();
 	}
+	bool hasOtherDesktopParticipant = false;
+	for (const auto &entry : m_participants)
+	{
+		if (entry.first != sessionId && !entry.second.fileOnly && !entry.second.terminalOnly)
+		{
+			hasOtherDesktopParticipant = true;
+			break;
+		}
+	}
 	if (m_displayOptionsSessionId == sessionId)
 	{
 		m_displayOptionsSessionId = RDSRelaySessionId();
-		m_sharing.resetDisplayOptionsAttendee();
+		// Never flip host ColorDepth/wallpaper/animations while another viewer is still live.
+		m_sharing.resetDisplayOptionsAttendee(!hasOtherDesktopParticipant);
+		applyLegacyQueueTargets();
 	}
 	{
 		std::lock_guard<std::mutex> lock(m_commandMutex);
@@ -1920,6 +2039,7 @@ bool RDSServerSessionController::onParticipantDisconnected(
 				sendHostDisplayStatus();
 			}
 		}
+		syncLegacyViewerMode();
 		applyLegacyQueueTargets();
 	}
 	return controllerDisconnected;
@@ -3425,22 +3545,85 @@ HRESULT RDSServerSessionController::updateControlLease(
 			: L"录屏已结束。";
 		return FAILED(stopped) ? stopped : S_OK;
 	}
-	std::uint64_t queuedMilliseconds = 0;
-	for (const auto &entry : m_participants)
+	const auto pollNow = std::chrono::steady_clock::now();
+	std::uint64_t controllerQueue = 0;
+	bool hasControllerQueue = false;
+	std::uint64_t maxOtherQueue = 0;
+	bool slowViewerEmergency = false;
+	for (auto &entry : m_participants)
 	{
-		const auto &participant = entry.second;
+		auto &participant = entry.second;
 		if (!participant.readiness.isStreaming())
 			continue;
-		const std::uint64_t peerQueue = participant.kcpSession
-			? participant.kcpSession->metrics().estimatedSendQueueMilliseconds() : 0;
-		// Capture cadence is shared. Follow the interactive controller when present.
+		std::uint64_t peerQueue = 0ULL;
+		std::size_t streamPendingBytes = 0U;
+		std::uint64_t kcpRttMs = 60ULL;
+		const std::uint64_t bridgeWriteStalledMs = participant.bridge
+			? participant.bridge->currentWriteStalledMilliseconds() : 0ULL;
+		if (participant.kcpSession)
+		{
+			const auto metrics = participant.kcpSession->metrics();
+			if (metrics.kcp.smoothedRttMilliseconds > 0)
+				kcpRttMs = static_cast<std::uint64_t>(metrics.kcp.smoothedRttMilliseconds);
+			streamPendingBytes = participant.stream
+				? participant.stream->pendingWriteBytes() : 0U;
+			const std::uint64_t bridgeBlockedMs = participant.bridge
+				? (std::max)(participant.bridge->currentSendBlockedMilliseconds(), bridgeWriteStalledMs)
+				: 0ULL;
+			peerQueue = ComputeParticipantSendQueueMs(metrics, streamPendingBytes, bridgeBlockedMs);
+		}
+		else if (participant.bridge)
+		{
+			peerQueue = (std::max)(
+				participant.bridge->currentSendBlockedMilliseconds(),
+				bridgeWriteStalledMs);
+		}
+		else if (participant.stream)
+		{
+			streamPendingBytes = participant.stream->pendingWriteBytes();
+			peerQueue = (static_cast<std::uint64_t>(streamPendingBytes) * 1000ULL) / (256ULL * 1024ULL);
+		}
+		// Detect backlog accumulating inside rdpsharercom.dll / mstscax.dll beyond KCP's own
+		// shallow staging buffer (e.g. legacy 16bpp full-screen video feeding faster than wire rate).
+		// Snap back immediately once local send queues stay empty for 350 ms.
+		if (peerQueue < 25ULL && bridgeWriteStalledMs == 0ULL)
+		{
+			if (participant.lowQueueSince == std::chrono::steady_clock::time_point{})
+				participant.lowQueueSince = pollNow;
+			else if (pollNow - participant.lowQueueSince >= std::chrono::milliseconds(350))
+				participant.lastClientChannelLagMs = 0ULL;
+		}
+		else
+		{
+			participant.lowQueueSince = {};
+		}
+		if (participant.lastClientChannelLagMs > 0ULL
+			&& participant.lastClientLagAt != std::chrono::steady_clock::time_point{}
+			&& (pollNow - participant.lastClientLagAt) <= std::chrono::seconds(4))
+		{
+			const std::uint64_t baselineLag = kcpRttMs + 80ULL;
+			const std::uint64_t excessLag = participant.lastClientChannelLagMs > baselineLag
+				? (participant.lastClientChannelLagMs - baselineLag) : 0ULL;
+			if (m_sharing.isLegacyViewerMode() || excessLag >= 350ULL)
+				peerQueue = (std::max)(peerQueue, excessLag);
+		}
 		if (entry.first == m_controllerSessionId)
 		{
-			queuedMilliseconds = peerQueue;
-			break;
+			controllerQueue = peerQueue;
+			hasControllerQueue = true;
 		}
-		queuedMilliseconds = (std::max)(queuedMilliseconds, peerQueue);
+		else
+		{
+			maxOtherQueue = (std::max)(maxOtherQueue, peerQueue);
+			if (streamPendingBytes >= 512U * 1024U || peerQueue >= 800ULL)
+				slowViewerEmergency = true;
+		}
 	}
+	// Follow the interactive controller normally, but engage protective pacing if any
+	// concurrent viewer is deeply backed up so its transport stream cannot overflow and drop.
+	const std::uint64_t queuedMilliseconds = hasControllerQueue
+		? (slowViewerEmergency ? (std::max)(controllerQueue, maxOtherQueue) : controllerQueue)
+		: maxOtherQueue;
 	m_sharing.updateCapturePacing(queuedMilliseconds);
 	m_sharing.syncHostCursorShape();
 	if (!m_audioAttendees.empty() && !m_pendingAudioPacket.empty())

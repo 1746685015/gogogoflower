@@ -173,6 +173,72 @@ SIZE QueryUnscaledContainerSize(HWND hostWindow)
 	return (w > 16 && h > 16) ? SIZE{w, h} : SIZE{};
 }
 
+HRESULT PutDispatchIntProperty(IDispatch *dispatch, const wchar_t *propertyName, long propertyValue)
+{
+	if (dispatch == nullptr || propertyName == nullptr)
+		return E_POINTER;
+	LPOLESTR name = const_cast<LPOLESTR>(propertyName);
+	DISPID dispId = DISPID_UNKNOWN;
+	HRESULT hr = dispatch->GetIDsOfNames(IID_NULL, &name, 1U, LOCALE_USER_DEFAULT, &dispId);
+	if (FAILED(hr))
+		return hr;
+	DISPID putId = DISPID_PROPERTYPUT;
+	VARIANT arg{};
+	VariantInit(&arg);
+	arg.vt = VT_I4;
+	arg.lVal = propertyValue;
+	DISPPARAMS params{};
+	params.cArgs = 1U;
+	params.rgvarg = &arg;
+	params.cNamedArgs = 1U;
+	params.rgdispidNamedArgs = &putId;
+	return dispatch->Invoke(
+		dispId, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &params, nullptr, nullptr, nullptr);
+}
+
+HRESULT ApplyInnerMstscLegacySettings(HMODULE atlModule, HWND hostWindow)
+{
+	if (atlModule == nullptr || hostWindow == nullptr)
+		return E_POINTER;
+	const auto getControl = reinterpret_cast<RDSAtlAxGetControlFunction>(
+		GetProcAddress(atlModule, "AtlAxGetControl"));
+	if (getControl == nullptr)
+		return E_NOTIMPL;
+	const HWND innerAx = FindDescendantWindowByClass(hostWindow, L"AtlAxWin", true);
+	if (innerAx == nullptr)
+		return E_PENDING;
+	Microsoft::WRL::ComPtr<IUnknown> innerUnknown;
+	HRESULT hr = getControl(innerAx, innerUnknown.GetAddressOf());
+	if (FAILED(hr) || !innerUnknown)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	Microsoft::WRL::ComPtr<IDispatch> dispatch;
+	hr = innerUnknown.As(&dispatch);
+	if (FAILED(hr) || !dispatch)
+		return FAILED(hr) ? hr : E_NOINTERFACE;
+	// On Win7 (RDP 7.0/7.1 without RDPGFX/AVC), explicitly request 16bpp RGB565 in the initial
+	// MCS Connect-Initial handshake and enlarge the 16bpp persistent bitmap cache so even mixed
+	// multi-viewer Win10/11 sessions avoid 32bpp bitmap bloat. Never touch PerformanceFlags.
+	const HRESULT depthHr = PutDispatchIntProperty(dispatch.Get(), L"ColorDepth", 16L);
+	LPOLESTR advName = const_cast<LPOLESTR>(L"AdvancedSettings2");
+	DISPID advId = DISPID_UNKNOWN;
+	if (SUCCEEDED(dispatch->GetIDsOfNames(IID_NULL, &advName, 1U, LOCALE_USER_DEFAULT, &advId)))
+	{
+		VARIANT advVar{};
+		VariantInit(&advVar);
+		DISPPARAMS empty{};
+		if (SUCCEEDED(dispatch->Invoke(
+			advId, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &empty, &advVar, nullptr, nullptr))
+			&& advVar.vt == VT_DISPATCH && advVar.pdispVal != nullptr)
+		{
+			(void)PutDispatchIntProperty(advVar.pdispVal, L"Compress", 1L);
+			(void)PutDispatchIntProperty(advVar.pdispVal, L"BitmapPeristence", 1L);
+			(void)PutDispatchIntProperty(advVar.pdispVal, L"BitmapVirtualCache16BppSize", 32L);
+		}
+		VariantClear(&advVar);
+	}
+	return depthHr;
+}
+
 HRESULT ApplyInnerMstscBoolProperty(
 	HMODULE atlModule,
 	HWND hostWindow,
@@ -1184,7 +1250,10 @@ HRESULT RDSViewerProbe::configureViewer()
 	if (FAILED(result))
 		return result;
 	m_smartSizingEnabled = true;
-	m_colorDepth = 32;
+	const bool win8OrGreater = IsWindows8OrGreater() != FALSE;
+	const bool win8Point1OrGreater = IsWindows8Point1OrGreater() != FALSE;
+	const bool win10OrGreater = IsWindows10OrGreater() != FALSE;
+	m_colorDepth = win8OrGreater ? 32 : 16;
 	{
 		Microsoft::WRL::ComPtr<IRDPSRAPISessionProperties> properties;
 		if (SUCCEEDED(m_viewer->get_Properties(properties.GetAddressOf())) && properties)
@@ -1209,25 +1278,38 @@ HRESULT RDSViewerProbe::configureViewer()
 				value.lVal = propertyValue;
 				(void)properties->put_Property(propertyName.value(), value);
 			};
-			// Enable bulk compression, scaling optimization, and network detection on ALL Windows versions (Win7+).
+			// Enable bulk compression and scaling optimization on ALL Windows versions (Win7+).
+			// Keep EnableNetworkDetection=false (Microsoft's default) to prevent ~2.5 MB dummy
+			// bandwidth-probe bursts on every connection.
 			setBool(L"ForceScaleOptimization", true);
-			setBool(L"EnableNetworkDetection", true);
+			setBool(L"EnableNetworkDetection", false);
 			setInt(L"MaxCompressionLevel", 3);
-			if (IsWindows10OrGreater() != FALSE)
+			if (win10OrGreater)
 			{
 				// Prefer GPU hardware AVC/H.264 full-screen decoding on Windows 10 / 11.
 				setBool(L"EnableAvcCodecFullScreenMode", true);
 				setBool(L"DisableDWMConfiguration", true);
 			}
+			else if (win8Point1OrGreater)
+			{
+				// Enable RDP 8.1 AVC420 decoding when supported on Windows 8.1.
+				setBool(L"EnableAvcCodecFullScreenMode", true);
+			}
 		}
 	}
 	m_innerHardwareModeApplied = false;
-	if (IsWindows8OrGreater() != FALSE && m_hostWindow != nullptr)
+	m_innerLegacySettingsApplied = false;
+	if (win8OrGreater && m_hostWindow != nullptr)
 	{
 		// Outer RDPViewer::get_Properties() rejects EnableHardwareMode with E_INVALIDARG (0x80070057).
 		// Setting it directly on the embedded mstscax IMsRdpExtendedSettings succeeds pre-connect.
 		m_innerHardwareModeApplied = SUCCEEDED(
 			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
+	}
+	else if (!win8OrGreater && m_hostWindow != nullptr)
+	{
+		m_innerLegacySettingsApplied = SUCCEEDED(
+			ApplyInnerMstscLegacySettings(m_atlModule, m_hostWindow));
 	}
 	resetCursorState();
 	m_cursorState = new RDSViewerCursorSharedState();
@@ -1279,6 +1361,11 @@ HRESULT RDSViewerProbe::connect(const std::wstring &connectionString, const std:
 	{
 		m_innerHardwareModeApplied = SUCCEEDED(
 			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
+	}
+	else if (!m_innerLegacySettingsApplied && m_hostWindow != nullptr && IsWindows8OrGreater() == FALSE)
+	{
+		m_innerLegacySettingsApplied = SUCCEEDED(
+			ApplyInnerMstscLegacySettings(m_atlModule, m_hostWindow));
 	}
 	m_events->beginConnection();
 	HRESULT result = m_viewer->Connect(
@@ -1337,6 +1424,11 @@ HRESULT RDSViewerProbe::connectUsingTransportStream(
 	{
 		m_innerHardwareModeApplied = SUCCEEDED(
 			ApplyInnerMstscBoolProperty(m_atlModule, m_hostWindow, L"EnableHardwareMode", true));
+	}
+	else if (!m_innerLegacySettingsApplied && m_hostWindow != nullptr && IsWindows8OrGreater() == FALSE)
+	{
+		m_innerLegacySettingsApplied = SUCCEEDED(
+			ApplyInnerMstscLegacySettings(m_atlModule, m_hostWindow));
 	}
 	m_events->beginConnection();
 	result = m_viewer->Connect(
@@ -1671,6 +1763,7 @@ void RDSViewerProbe::disconnect()
 	m_isConnected = false;
 	m_smartSizingEnabled = true;
 	m_innerHardwareModeApplied = false;
+	m_innerLegacySettingsApplied = false;
 	m_wheelCoalescingEnabled = false;
 	m_wheelCoalesceMs = VIEWER_WHEEL_COALESCE_MS;
 	m_avoidSmallUpscale = false;
@@ -1955,6 +2048,16 @@ bool RDSViewerProbe::hasPaintCounter() const
 bool RDSViewerProbe::isHardwareModeEnabled() const
 {
 	return m_innerHardwareModeApplied;
+}
+
+bool RDSViewerProbe::supportsGfxDecoding() const
+{
+	return IsWindows8OrGreater() != FALSE;
+}
+
+bool RDSViewerProbe::supportsAvcDecoding() const
+{
+	return IsWindows10OrGreater() != FALSE;
 }
 
 bool RDSViewerProbe::isSmartSizingActive() const

@@ -133,6 +133,10 @@ private:
 		bool deviceAccess = false;
 		bool fileOnly = false;
 		bool terminalOnly = false;
+		std::optional<bool> legacyViewer;
+		std::uint64_t lastClientChannelLagMs = 0;
+		std::chrono::steady_clock::time_point lastClientLagAt{};
+		std::chrono::steady_clock::time_point lowQueueSince{};
 		RDSKcpUdpSessionState reportedKcpState;
 		RDSTransportReadiness readiness;
 		std::wstring peerFingerprint;
@@ -182,12 +186,13 @@ private:
 		bool timedOut = false;
 		int lastDisplayedSeconds = -1;
 	};
-	HRESULT ensureSharingOpen(bool directRequested);
+	HRESULT ensureSharingOpen(bool directRequested, bool preferLegacyColorDepth = false);
 	void receiveWhiteboard(long sender, const RDSWhiteboardMessage &message);
 	void receiveDisplayOption(long sender, RDSDisplayOptionOperation operation);
 	void receiveDisplayTelemetry(long sender, RDSDisplayTelemetryMessage message);
 	void sendHostDisplayStatus();
 	void applyLegacyQueueTargets();
+	void syncLegacyViewerMode();
 	void receiveRdpBatch(long sender, RDSRdpBatchMessage request);
 	bool canSubmitRdpBatch(const RDSRelaySessionId &sessionId, std::uint64_t controlGeneration) const;
 	void discardPendingRdpBatch();
