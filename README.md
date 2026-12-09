@@ -193,6 +193,7 @@ Relay 联调脚本会生成短期测试证书并启动本机 Go Relay，以独�
 
 ## 文档入口
 
+- **[远程桌面系统部署、架构设计与工程验收报告（交付项 2 / 3 / 4）](远程桌面系统部署与设计报告.md)**
 - [架构](docs/architecture.md)
 - [控制协议](docs/protocol.md)
 - [安全威胁模型](docs/security-threat-model.md)
