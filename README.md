@@ -175,29 +175,13 @@ Relay 联调脚本会生成短期测试证书并启动本机 Go Relay，以独�
 可同时启动。RDP transport 探针验证协议字节双向流动；UI 集成脚本进一步验证 Viewer ActiveX、
 已认证参与者、控制授权/撤回和优雅退出。测试配对凭证仅为固定的非秘密测试值，不会进入日志。
 
-## M3 可视证据
+## 界面展示（原生 Win32 UI）
 
-下图由同一套 UI 集成脚本生成；一次性令牌已由密码控件遮蔽。Client 图中的空白区域是 `PrintWindow` 对 ActiveX 图形表面的捕获限制，自动化测试另外验证了 `AtlAxWin` 子窗口和 Server 已认证参与者。
+统一桌面端 `remote_desktop.exe` 完全基于原生 Win32 API + GDI 自绘构建（零 Qt / MFC / 第三方 UI 库），集本机受控凭证管理（9 位识别码、6 位临时/长期验证码、键鼠本机同意开关）、三模式远程连接（远程桌面 / 文件传输 / 纯终端 AI）与左侧功能导航栏于一体（下图中识别码与验证码均已脱敏处理）：
 
-![Server permission evidence](docs/evidence/m3-server-permission.png)
+![远程桌面主界面](docs/evidence/ui-main-desktop.png)
 
-![Client Viewer evidence](docs/evidence/m3-client-viewer.png)
-
-## M4 可视证据
-
-双 Client 模式会验证两个 session 隔离、唯一控制者、冲突拒绝、释放后切换，以及一个 Client 退出不影响另一个。截图中的日志显示两个匿名 session 派生的 Viewer 名称；测试令牌仍被遮蔽。
-
-![Server multi-client arbitration evidence](docs/evidence/m4-server-multi-client.png)
-
-![Client controller evidence](docs/evidence/m4-client-controller.png)
-
-## M5 可视证据
-
-命令任务必须由 Server 用户逐次确认；自动化使用显式测试开关代替弹窗点击。审计日志只记录时间、角色、匿名 session 前缀、请求 ID 和结果，不记录命令内容或文件内容。
-
-![Server task approval evidence](docs/evidence/m5-server-task-approval.png)
-
-![Client task result evidence](docs/evidence/m5-client-task-result.png)
+![侧边栏导航与本机控制面板](docs/evidence/ui-sidebar-navigation.png)
 
 ## 已验证环境
 
